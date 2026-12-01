@@ -1,4 +1,4 @@
-//! VBAN-Bridge / KlangDeck Server Entry Point (Rust port — Step 3).
+//! VBAN-Bridge / KlangDeck Server Entry Point (Rust port — Step 4).
 //!
 //! Current status:
 //! - [x] Config & `.env` loading (`config.rs`)
@@ -6,9 +6,10 @@
 //! - [x] Cloudflare tunnel manager (`tunnel.rs`)
 //! - [x] Database schema & SQLite pool (`database/`)
 //! - [x] Security, RBAC, rate limiter, MP3 validator (`security/`)
-//! - [ ] Audio player & downloader (`audio/`)
+//! - [x] Audio player & downloader (`audio/`)
 //! - [ ] Axum web server, routes, WebSocket DJ mic, MiniJinja templates (`web/`)
 
+mod audio;
 mod config;
 mod database;
 mod security;
@@ -91,6 +92,15 @@ async fn main() -> anyhow::Result<()> {
     }
     info!("🎧 VBAN Audio Engine started.");
 
+    // Initialize audio player (stopped on shutdown)
+    let player = audio::player::AudioPlayer::new(
+        Arc::clone(&engine),
+        cfg.ffmpeg_path.clone(),
+        cfg.ffprobe_path.clone(),
+        cfg.udp_port,
+        cfg.downloader_proxies.clone(),
+    );
+
     // Optional Cloudflare Tunnel
     if args.tunnel {
         let token = cfg.cloudflare_tunnel_token.clone();
@@ -100,15 +110,17 @@ async fn main() -> anyhow::Result<()> {
         info!("🌐 Cloudflare Tunnel starting...");
     }
 
-    // Minimal placeholder HTTP server until `security/`, `audio/`, and `web/` are ported
+    // Minimal placeholder HTTP server until `web/` is ported
     let app_engine = Arc::clone(&engine);
     let app_db = db_pool.clone();
+    let app_player = player.clone();
     let udp_port = cfg.udp_port;
     let app = Router::new().route(
         "/health",
         get(move || {
             let routes_len = app_engine.get_routes().len();
             let pool = app_db.clone();
+            let _is_playing = app_player.get_status().is_playing;
             async move {
                 let db_ok = sqlx::query_scalar::<_, i64>("SELECT 1")
                     .fetch_one(&pool)
@@ -116,7 +128,7 @@ async fn main() -> anyhow::Result<()> {
                     .is_ok();
                 Json(HealthResponse {
                     status: "ok",
-                    runtime: "rust-step3",
+                    runtime: "rust-step4",
                     udp_port,
                     route_groups: routes_len,
                     db_ok,
@@ -133,6 +145,7 @@ async fn main() -> anyhow::Result<()> {
         .with_graceful_shutdown(shutdown_signal())
         .await?;
 
+    player.stop();
     tunnel::stop_tunnel();
     db_pool.close().await;
     info!("🛑 Server shutting down.");
