@@ -1,2 +1,8 @@
 /target
 Cargo.lock
+.env
+vban_config.json
+/data/
+/uploads/mp3/*.mp3
+/uploads/quarantine/*
+!.gitkeep

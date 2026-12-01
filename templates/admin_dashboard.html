@@ -1,0 +1,1276 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>VBAN Bridge - Admin Dashboard</title>
+    <link rel="icon" type="image/x-icon" href="/favicon.ico">
+    <link rel="stylesheet" href="/static/css/style.css?v=12">
+    <style>
+        .dashboard-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 15px 20px;
+            background-color: var(--bg-card);
+            border-bottom: 1px solid var(--border-color);
+            margin-bottom: 20px;
+        }
+        .user-info {
+            display: flex;
+            align-items: center;
+            gap: 15px;
+        }
+        .player-bar {
+            position: fixed;
+            bottom: 0;
+            left: 0;
+            width: 100%;
+            height: 90px;
+            background: rgba(15, 16, 20, 0.95);
+            backdrop-filter: blur(20px);
+            border-top: 1px solid rgba(255,255,255,0.05);
+            padding: 0 32px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            z-index: 1000;
+            box-shadow: 0 -10px 40px rgba(0, 0, 0, 0.6);
+        }
+        .sc-track-info {
+            display: flex;
+            align-items: center;
+            gap: 16px;
+            width: 30%;
+            min-width: 200px;
+        }
+        .sc-art {
+            width: 56px;
+            height: 56px;
+            background: rgba(255,255,255,0.05);
+            border-radius: 8px;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: var(--text-secondary);
+        }
+        .sc-track-text {
+            display: flex;
+            flex-direction: column;
+            overflow: hidden;
+        }
+        .sc-track-title {
+            font-weight: 600;
+            font-size: 0.95rem;
+            color: var(--text-primary);
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .sc-track-artist {
+            font-size: 0.8rem;
+            color: var(--text-secondary);
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            margin-top: 2px;
+        }
+        .sc-middle-section {
+            width: 40%;
+            max-width: 722px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 8px;
+        }
+        .sc-controls {
+            display: flex;
+            align-items: center;
+            gap: 20px;
+        }
+        .sc-btn {
+            background: transparent;
+            border: none;
+            color: var(--text-secondary);
+            width: 32px;
+            height: 32px;
+            border-radius: 50%;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            cursor: pointer;
+            transition: all 0.2s ease;
+        }
+        .sc-btn:hover {
+            color: var(--text-primary);
+            background: rgba(255, 255, 255, 0.1);
+        }
+        .sc-btn.active {
+            color: var(--accent-blue);
+        }
+        .sc-btn.play-pause {
+            width: 40px;
+            height: 40px;
+            background: var(--text-primary);
+            color: var(--bg-main);
+        }
+        .sc-btn.play-pause:hover {
+            transform: scale(1.05);
+            background: #fff;
+            color: var(--bg-main);
+        }
+        .sc-btn svg {
+            width: 18px;
+            height: 18px;
+        }
+        .sc-progress-section {
+            width: 100%;
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            font-size: 12px;
+            color: var(--text-secondary);
+        }
+        .sc-time {
+            min-width: 40px;
+            text-align: center;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            font-variant-numeric: tabular-nums;
+        }
+        .sc-volume {
+            display: flex;
+            align-items: center;
+            justify-content: flex-end;
+            gap: 12px;
+            width: 30%;
+            min-width: 200px;
+        }
+        .sc-volume-icon {
+            width: 20px;
+            height: 20px;
+            color: var(--text-secondary);
+        }
+    </style>
+</head>
+<body>
+    <div class="dashboard-header">
+        <h2>VBAN Bridge Admin 🎛️</h2>
+        <div class="user-info">
+            <span>Logged in as <strong>{{ user.username if user else 'Admin' }}</strong> ({{ user.role if user else 'Role' }})</span>
+            <a href="/request" class="btn btn-primary btn-sm" style="margin-right: 8px;">Request Page</a>
+            <a href="/logout" class="btn btn-secondary btn-sm">Logout</a>
+        </div>
+    </div>
+
+    <div class="container">
+        <div class="tabs-nav">
+            <button class="tab-btn active" onclick="switchAdminTab(event, 'queue')">Music Queue</button>
+            <button class="tab-btn" onclick="switchAdminTab(event, 'channels')">Audio Channels</button>
+            <button class="tab-btn" onclick="switchAdminTab(event, 'links')">Access Links</button>
+            <button class="tab-btn" onclick="switchAdminTab(event, 'invite')">Invite Codes</button>
+            <button class="tab-btn" onclick="switchAdminTab(event, 'users')">Users</button>
+            <button class="tab-btn" onclick="switchAdminTab(event, 'bans')">Bans</button>
+            <button class="tab-btn" onclick="switchAdminTab(event, 'audit')">Audit Log</button>
+        </div>
+
+        <!-- Music Queue Tab -->
+        <div id="tab-queue" class="tab-pane active card">
+            <div class="card-header" style="border:none;">
+                <h3>Manage Music Queue</h3>
+                <button class="btn btn-secondary btn-sm" onclick="fetchQueue()">Refresh</button>
+            </div>
+            <div class="table-responsive">
+                <table class="table" id="queue-table">
+                    <thead>
+                        <tr>
+                            <th>#</th>
+                            <th>Title</th>
+                            <th>Artist</th>
+                            <th>Type</th>
+                            <th>Status</th>
+                            <th>Requested By</th>
+                            <th>Time</th>
+                            <th>Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody id="queue-tbody">
+                        <tr><td colspan="8" class="text-center">Loading...</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        <!-- Audio Channels Tab -->
+        <div id="tab-channels" class="tab-pane card">
+            <h3>Audio Channels (VBAN)</h3>
+            <div class="card" style="background-color: var(--bg-element); margin-top:15px;">
+                <h4>Add Route</h4>
+                <form action="/api/vban/add" method="POST" class="form-box">
+                    <div class="row">
+                        <div class="col-md-3 mb-3">
+                            <label>Stream Name</label>
+                            <input type="text" class="form-control" id="route_stream" name="stream_name" placeholder="CableAS1" required>
+                        </div>
+                        <div class="col-md-3 mb-3">
+                            <label>Source IP (Sender)</label>
+                            <input type="text" class="form-control" id="route_src_ip" name="source_ip" placeholder="127.0.0.1" required>
+                        </div>
+                        <div class="col-md-3 mb-3">
+                            <label>Destination IP</label>
+                            <input type="text" class="form-control" id="route_dest_ip" name="dest_ip" placeholder="127.0.0.1" required>
+                        </div>
+                        <div class="col-md-3 mb-3">
+                            <label>Display Name (optional)</label>
+                            <input type="text" class="form-control" id="route_name" name="new_name" placeholder="Living Room">
+                        </div>
+                    </div>
+                    <button type="submit" class="btn btn-primary">➕ Add Route</button>
+                </form>
+            </div>
+            
+            <div class="table-responsive">
+                <table class="table">
+                    <thead>
+                        <tr>
+                            <th>Stream Name</th>
+                            <th>Source</th>
+                            <th>Destination</th>
+                            <th>Status</th>
+                            <th>Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody id="channels-tbody">
+                        <tr><td colspan="5" class="text-center">Loading...</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        <!-- Access Links Tab -->
+        <div id="tab-links" class="tab-pane card">
+            <h3>Access Links</h3>
+            <div class="card" style="background-color: var(--bg-element); margin-top:15px;">
+                <h4>Generate New Links</h4>
+                <form id="generate-links-form" onsubmit="generateLinks(event)" class="flex-row" style="align-items: flex-end; flex-wrap: wrap; gap: 14px;">
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label>Count</label>
+                        <input type="number" id="link_count" class="form-control" value="1" min="1" max="50" style="width: 100px;">
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label>Expires In</label>
+                        <select id="link_expiry" class="form-control">
+                            <option value="24">24 Hours</option>
+                            <option value="48">48 Hours</option>
+                            <option value="168">7 Days</option>
+                            <option value="0">Never</option>
+                        </select>
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label>Purpose</label>
+                        <select id="link_purpose" class="form-control" style="width: 130px;">
+                            <option value="upload">Upload</option>
+                            <option value="login">Login</option>
+                        </select>
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label>Max Uses</label>
+                        <input type="number" id="link_max_uses" class="form-control" value="1" min="1" max="1000" style="width: 90px;">
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label>Per User</label>
+                        <input type="number" id="link_per_user_limit" class="form-control" value="1" min="1" max="1000" style="width: 90px;">
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label>Cooldown</label>
+                        <input type="number" id="link_cooldown" class="form-control" value="0" min="0" max="1440" style="width: 90px;">
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label>Max / Window</label>
+                        <input type="number" id="link_max_uploads" class="form-control" value="1" min="1" max="1000" style="width: 90px;">
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label>Window (min)</label>
+                        <input type="number" id="link_window" class="form-control" value="60" min="1" max="10080" style="width: 90px;">
+                    </div>
+                    <button type="submit" class="btn btn-success">Generate</button>
+                </form>
+                <div id="generated-links-result" class="mt-2" style="display:none; padding:10px; background:var(--bg-main); border-radius:6px; font-family:monospace;"></div>
+            </div>
+
+            <div class="table-responsive mt-2">
+                <table class="table">
+                    <thead>
+                        <tr>
+                            <th>Token</th>
+                            <th>Status</th>
+                            <th>Created By</th>
+                            <th>Created At</th>
+                            <th>Used At</th>
+                            <th>Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody id="links-tbody">
+                        <tr><td colspan="6" class="text-center">Loading...</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        <!-- Invite Codes Tab -->
+        <div id="tab-invite" class="tab-pane card">
+            <h3>Invite Codes</h3>
+            <div class="card" style="background-color: var(--bg-element); margin-top:15px;">
+                <h4>Create Invite Code</h4>
+                <form id="generate-invite-form" onsubmit="generateInviteCode(event)" class="flex-row" style="align-items: flex-end; flex-wrap: wrap; gap: 14px;">
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label>Code</label>
+                        <input type="text" id="invite_code" class="form-control" placeholder="ACCESS-42" style="width: 150px;">
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label>Role</label>
+                        <select id="invite_role" class="form-control" style="width: 120px;">
+                            <option value="guest">Guest</option>
+                            <option value="user">User</option>
+                            <option value="moderator">Moderator</option>
+                        </select>
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label>Expires (min)</label>
+                        <input type="number" id="invite_expiry" class="form-control" value="60" min="1" max="10080" style="width: 100px;">
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label>Max Uses</label>
+                        <input type="number" id="invite_max_uses" class="form-control" value="1" min="1" max="1000" style="width: 90px;">
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label><input type="checkbox" id="invite_allow_uploads" checked> Upload</label>
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label><input type="checkbox" id="invite_allow_urls" checked> URLs</label>
+                    </div>
+                    <button type="submit" class="btn btn-success">Generate</button>
+                </form>
+                <div id="generated-invite-result" class="mt-2" style="display:none; padding:10px; background:var(--bg-main); border-radius:6px; font-family:monospace;"></div>
+            </div>
+
+            <div class="table-responsive mt-2">
+                <table class="table">
+                    <thead>
+                        <tr>
+                            <th>Code</th>
+                            <th>Role</th>
+                            <th>Uses</th>
+                            <th>Expires</th>
+                            <th>Permissions</th>
+                            <th>Created</th>
+                        </tr>
+                    </thead>
+                    <tbody id="invite-codes-tbody">
+                        <tr><td colspan="6" class="text-center">Loading...</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        <!-- Users Tab -->
+        <div id="tab-users" class="tab-pane card">
+            <h3>User Management</h3>
+            <div class="card" style="background-color: var(--bg-element); margin-top:15px;">
+                <h4>Create User</h4>
+                <form id="create-user-form" onsubmit="createUser(event)" class="flex-row" style="align-items: flex-end;">
+                    <div class="form-group" style="margin-bottom:0; flex:1;">
+                        <label>Username</label>
+                        <input type="text" id="new_username" class="form-control" required>
+                    </div>
+                    <div class="form-group" style="margin-bottom:0; flex:1;">
+                        <label>Password</label>
+                        <input type="password" id="new_password" class="form-control" required>
+                    </div>
+                    <div class="form-group" style="margin-bottom:0; flex:1;">
+                        <label>Role</label>
+                        <select id="new_role" class="form-control">
+                            <option value="user">User</option>
+                            <option value="moderator">Moderator</option>
+                            <option value="admin">Admin</option>
+                        </select>
+                    </div>
+                    <button type="submit" class="btn btn-primary">Create User</button>
+                </form>
+            </div>
+
+            <div class="table-responsive mt-2">
+                <table class="table">
+                    <thead>
+                        <tr>
+                            <th>Username</th>
+                            <th>Role</th>
+                            <th>Status</th>
+                            <th>Created At</th>
+                            <th>Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody id="users-tbody">
+                        <tr><td colspan="5" class="text-center">Loading...</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        <!-- Bans Tab -->
+        <div id="tab-bans" class="tab-pane card">
+            <div class="card-header" style="border:none;">
+                <h3>Access Bans</h3>
+                <button class="btn btn-secondary btn-sm" onclick="fetchBans()">Refresh</button>
+            </div>
+            <div class="table-responsive">
+                <table class="table">
+                    <thead>
+                        <tr>
+                            <th>User</th>
+                            <th>IP</th>
+                            <th>Reason</th>
+                            <th>Until</th>
+                            <th>Status</th>
+                        </tr>
+                    </thead>
+                    <tbody id="bans-tbody">
+                        <tr><td colspan="5" class="text-center">Loading...</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        <!-- Audit Log Tab -->
+        <div id="tab-audit" class="tab-pane card">
+            <div class="card-header" style="border:none;">
+                <h3>System Audit Log</h3>
+                <div class="flex-row" style="gap: 8px; flex-wrap: wrap;">
+                    <select id="audit-category" class="form-control" aria-label="Filter audit category">
+                        <option value="">All categories</option>
+                        <option value="authentication">Authentication</option>
+                        <option value="security">Security</option>
+                        <option value="access">Access</option>
+                        <option value="media">Media</option>
+                        <option value="administration">Administration</option>
+                        <option value="system">System</option>
+                    </select>
+                    <input id="audit-search" class="form-control" type="search" placeholder="Search events, IPs, or paths" aria-label="Search audit log">
+                    <button class="btn btn-secondary btn-sm" onclick="fetchAudit()">Filter</button>
+                </div>
+            </div>
+            <div class="table-responsive">
+                <table class="table">
+                    <thead>
+                        <tr>
+                            <th>Time</th>
+                            <th>Category</th>
+                            <th>User</th>
+                            <th>Action</th>
+                            <th>Details</th>
+                            <th>IP Address</th>
+                            <th>Request</th>
+                            <th>User Agent</th>
+                        </tr>
+                    </thead>
+                    <tbody id="audit-tbody">
+                        <tr><td colspan="8" class="text-center">Loading...</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <div id="player-bar" class="player-bar" style="display: none;">
+        <!-- Track info -->
+        <div class="sc-track-info">
+            <div class="sc-art" id="player-art">
+                <svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/></svg>
+            </div>
+            <div class="sc-track-text">
+                <span class="sc-track-title" id="player-title">-</span>
+                <span class="sc-track-artist" id="player-artist">-</span>
+            </div>
+        </div>
+
+        <!-- Transport controls & Progress -->
+        <div class="sc-middle-section">
+            <div class="sc-controls">
+                <button class="sc-btn" id="player-repeat-btn" title="Repeat">
+                    <svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4z"/></svg>
+                </button>
+                <button class="sc-btn" id="player-prev-btn" title="Previous (Unskip)">
+                    <svg viewBox="0 0 24 24" fill="currentColor"><path d="M6 6h2v12H6zm3.5 6l8.5 6V6z"/></svg>
+                </button>
+                <button class="sc-btn play-pause" id="player-pause-btn" title="Pause/Resume">
+                    <svg viewBox="0 0 24 24" fill="currentColor" width="24" height="24">
+                        <path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z" id="pause-icon"/>
+                        <path d="M8 5v14l11-7z" id="play-icon" style="display: none;"/>
+                    </svg>
+                </button>
+                <button class="sc-btn" id="player-next-btn" title="Next (Skip)">
+                    <svg viewBox="0 0 24 24" fill="currentColor"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg>
+                </button>
+                <button class="sc-btn" id="player-stop-btn" title="Stop">
+                    <svg viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12"/></svg>
+                </button>
+            </div>
+            <div class="sc-progress-section">
+                <span class="sc-time" id="player-elapsed" style="text-align: right;">0:00</span>
+                <div class="sc-progress-bar" style="flex: 1; height: 4px; background: rgba(255,255,255,0.15); border-radius: 2px; cursor: pointer; transition: height 0.1s; position: relative;">
+                    <div class="sc-progress-fill" id="player-progress-fill" style="height: 100%; background: var(--text-primary); border-radius: 2px; width: 0%; position: absolute; left: 0; top: 0;"></div>
+                </div>
+                <span class="sc-time" id="player-duration" style="text-align: left;">0:00</span>
+            </div>
+        </div>
+
+        <!-- Volume & Monitor -->
+        <div class="sc-volume">
+            <button class="sc-btn" id="monitor-btn" title="Listen Locally" style="width: 32px; height: 32px;">
+                <svg viewBox="0 0 24 24" fill="currentColor" width="18" height="18"><path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/></svg>
+            </button>
+            <svg class="sc-volume-icon" viewBox="0 0 24 24" fill="currentColor"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/></svg>
+            <div class="sc-volume-bar" style="width: 100px; height: 4px; background: rgba(255,255,255,0.15); border-radius: 2px; cursor: pointer; position: relative;">
+                <div class="sc-volume-fill" style="height: 100%; background: var(--text-primary); border-radius: 2px; width: 80%; position: absolute; left: 0; top: 0;"></div>
+            </div>
+        </div>
+    </div>
+    <audio id="local-monitor-audio" style="display: none;"></audio>
+
+    <div id="toast-container"></div>
+
+    <script>
+        // Tab Management
+        function switchAdminTab(event, tabId) {
+            document.querySelectorAll('.tab-btn').forEach(btn => btn.classList.remove('active'));
+            document.querySelectorAll('.tab-pane').forEach(pane => pane.classList.remove('active'));
+            
+            if (event && event.currentTarget) {
+                event.currentTarget.classList.add('active');
+            } else if (event && event.target) {
+                event.target.classList.add('active');
+            }
+            document.getElementById('tab-' + tabId).classList.add('active');
+
+            // Fetch data based on tab
+            if (tabId === 'queue') fetchQueue();
+            if (tabId === 'channels') fetchChannels();
+            if (tabId === 'links') fetchLinks();
+            if (tabId === 'invite') fetchInviteCodes();
+            if (tabId === 'users') fetchUsers();
+            if (tabId === 'bans') fetchBans();
+            if (tabId === 'audit') fetchAudit();
+        }
+
+        // Utils
+        function showToast(message, type = 'success') {
+            const container = document.getElementById('toast-container');
+            const toast = document.createElement('div');
+            toast.className = `toast ${type}`;
+            toast.innerHTML = type === 'success' ? `✅ ${message}` : `❌ ${message}`;
+            container.appendChild(toast);
+            setTimeout(() => { if (toast.parentNode) toast.parentNode.removeChild(toast); }, 5000);
+        }
+
+        function getBadgeClass(status) {
+            if (!status) return 'badge-played';
+            switch(status.toLowerCase()) {
+                case 'pending': return 'badge-pending';
+                case 'approved': return 'badge-approved';
+                case 'playing': return 'badge-playing';
+                case 'played': return 'badge-played';
+                case 'rejected': return 'badge-rejected';
+                case 'active': return 'badge-approved';
+                case 'used': return 'badge-played';
+                case 'expired': return 'badge-rejected';
+                default: return 'badge-played';
+            }
+        }
+
+        async function fetchAPI(url, method = 'GET', body = null) {
+            const options = { method, headers: {} };
+            if (body) {
+                options.headers['Content-Type'] = 'application/json';
+                options.body = JSON.stringify(body);
+            }
+            const res = await fetch(url, options);
+            if (!res.ok) {
+                const data = await res.json().catch(() => ({}));
+                throw new Error(data.detail || 'API Error');
+            }
+            return await res.json();
+        }
+
+        // Queue Management
+        async function fetchQueue() {
+            try {
+                const data = await fetchAPI('/admin/api/requests');
+                const tbody = document.getElementById('queue-tbody');
+                if (!data || data.length === 0) {
+                    tbody.innerHTML = '<tr><td colspan="8" class="text-center">No requests found.</td></tr>';
+                    if (typeof updatePlayerBar === 'function') updatePlayerBar(null);
+                    return;
+                }
+                
+                let playingItem = null;
+                window.currentQueue = data;
+                tbody.innerHTML = data.map((item, i) => {
+                    const status = (item.status || '').toLowerCase();
+                    if (status === 'playing') {
+                        playingItem = item;
+                    }
+                    return `
+                    <tr style="transition: all 0.2s; background: ${status === 'playing' ? 'rgba(29, 185, 84, 0.1)' : 'transparent'};">
+                        <td style="color: var(--text-secondary); width: 40px; text-align: center;">${item.id}</td>
+                        <td style="font-weight: 600; color: ${status === 'playing' ? 'var(--accent-green)' : 'var(--text-primary)'}; cursor: pointer;" onclick="updateReq('${item.id}', 'play')" title="Click to play">${item.title || '-'}</td>
+                        <td style="color: var(--text-secondary); cursor: pointer;" onclick="updateReq('${item.id}', 'play')" title="Click to play">${item.artist || '-'}</td>
+                        <td style="color: var(--text-secondary); font-size: 0.9em;">${item.source_url ? 'Live stream' : (item.source_type || '-')}</td>
+                        <td><span class="badge ${getBadgeClass(item.status)}">${item.status}</span></td>
+                        <td style="color: var(--text-secondary); font-size: 0.9em;">${item.requested_by || 'Unknown'}</td>
+                        <td style="color: var(--text-secondary); font-size: 0.85em;">${new Date(item.created_at).toLocaleString()}</td>
+                        <td>${getQueueActions(item)}</td>
+                    </tr>
+                `}).join('');
+                if (typeof updatePlayerBar === 'function') updatePlayerBar(playingItem);
+            } catch (e) {
+                console.error(e);
+            }
+        }
+
+        function getQueueActions(item) {
+            let btns = '<div style="display: flex; gap: 4px;">';
+            const status = (item.status || '').toLowerCase();
+            const isLooping = item.is_looping === 1;
+            const loopStyle = isLooping ? 'btn-info active' : 'btn-outline-info';
+            const loopText = isLooping ? '🔁 Looping' : '🔁 Loop';
+            
+            if (status === 'pending') {
+                btns += `<button class="btn btn-success btn-sm" onclick="updateReq(${item.id}, 'approve')">✅</button> `;
+                btns += `<button class="btn btn-warning btn-sm" onclick="rejectReq(${item.id})">❌</button> `;
+                btns += `<button class="btn btn-danger btn-sm" onclick="deleteReq(${item.id})">🗑️</button>`;
+            } else if (status === 'approved' || status === 'playing') {
+                if (status === 'approved') {
+                    btns += `<button class="btn btn-primary btn-sm" onclick="updateReq(${item.id}, 'play')">▶️ Play</button> `;
+                } else if (status === 'playing') {
+                    btns += `<button class="btn btn-secondary btn-sm" onclick="updateReq(${item.id}, 'stop')">⏹️ Stop</button> `;
+                }
+                btns += `<button class="btn ${loopStyle} btn-sm" onclick="toggleLoop(${item.id})">${loopText}</button> `;
+                btns += `<button class="btn btn-danger btn-sm" onclick="deleteReq(${item.id})">🗑️</button>`;
+            } else {
+                btns += `<button class="btn btn-primary btn-sm" onclick="updateReq(${item.id}, 'play')">▶️ Replay</button> `;
+                btns += `<button class="btn ${loopStyle} btn-sm" onclick="toggleLoop(${item.id})">${loopText}</button> `;
+                btns += `<button class="btn btn-danger btn-sm" onclick="deleteReq(${item.id})">🗑️</button>`;
+            }
+            btns += '</div>';
+            return btns;
+        }
+
+        async function toggleLoop(id) {
+            try {
+                await fetchAPI(`/admin/api/requests/${id}/toggle_loop`, 'POST');
+                fetchQueue();
+            } catch (e) {
+                showToast(e.message, 'error');
+            }
+        }
+
+        async function updateReq(id, action, silent = false) {
+            try {
+                await fetchAPI(`/admin/api/requests/${id}/${action}`, 'POST');
+                if (!silent) showToast(`Request ${action}d successfully`);
+                fetchQueue();
+            } catch (e) { if (!silent) showToast(e.message, 'error'); }
+        }
+
+        async function rejectReq(id) {
+            const reason = prompt("Reason for rejection:");
+            if (reason === null) return;
+            try {
+                await fetchAPI(`/admin/api/requests/${id}/reject`, 'POST', { reason });
+                showToast('Request rejected');
+                fetchQueue();
+            } catch (e) { showToast(e.message, 'error'); }
+        }
+
+        async function deleteReq(id) {
+            if (!confirm('Are you sure you want to delete this request?')) return;
+            try {
+                await fetchAPI(`/admin/api/requests/${id}`, 'DELETE');
+                showToast('Request deleted');
+                fetchQueue();
+            } catch (e) { showToast(e.message, 'error'); }
+        }
+
+        // Channels (Placeholders matching typical endpoints)
+        async function fetchChannels() {
+            try {
+                const data = await fetchAPI('/api/vban/status');
+                const tbody = document.getElementById('channels-tbody');
+                if (!data || data.length === 0) {
+                    tbody.innerHTML = '<tr><td colspan="5" class="text-center">No routes configured.</td></tr>';
+                    return;
+                }
+                tbody.innerHTML = data.map(item => `
+                    <tr>
+                        <td>${item.stream_name}</td>
+                        <td>${item.source_ip}</td>
+                        <td>${item.dest_ip}</td>
+                        <td><span class="badge ${item.active ? 'badge-approved' : 'badge-played'}">${item.active ? 'ON' : 'OFF'}</span></td>
+                        <td>
+                            <button class="btn btn-secondary btn-sm" onclick="toggleRoute('${item.source_ip}', '${item.stream_name}', '${item.dest_ip}')">Toggle</button>
+                            <button class="btn btn-danger btn-sm" onclick="deleteRoute('${item.source_ip}', '${item.stream_name}', '${item.dest_ip}')">🗑️</button>
+                        </td>
+                    </tr>
+                `).join('');
+            } catch (e) { document.getElementById('channels-tbody').innerHTML = '<tr><td colspan="5" class="text-center">Failed to load channels</td></tr>'; }
+        }
+        
+        async function toggleRoute(sourceIp, streamName, destIp) {
+            try {
+                await fetch(`/api/vban/toggle/${sourceIp}/${streamName}/${destIp}`, { method: 'POST' });
+                showToast('Route toggled');
+                fetchChannels();
+            } catch (e) { showToast(e.message, 'error'); }
+        }
+
+        async function deleteRoute(sourceIp, streamName, destIp) {
+            if (!confirm('Are you sure you want to delete this route?')) return;
+            try {
+                await fetch(`/api/vban/delete/${sourceIp}/${streamName}/${destIp}`, { method: 'DELETE' });
+                showToast('Route deleted');
+                fetchChannels();
+            } catch (e) { showToast(e.message, 'error'); }
+        }
+
+        // Links
+        async function fetchLinks() {
+            try {
+                const data = await fetchAPI('/admin/api/links');
+                const tbody = document.getElementById('links-tbody');
+                if (!data || data.length === 0) {
+                    tbody.innerHTML = '<tr><td colspan="6" class="text-center">No links found.</td></tr>';
+                    return;
+                }
+                tbody.innerHTML = data.map(item => `
+                    <tr>
+                        <td><code style="background: var(--bg-main); padding: 2px 6px; border-radius: 4px;">${item.token}</code></td>
+                        <td><span class="badge ${getBadgeClass(item.status)}">${item.status}</span></td>
+                        <td>${item.created_by || 'System'}</td>
+                        <td>${new Date(item.created_at).toLocaleString()}</td>
+                        <td>${item.used_at ? new Date(item.used_at).toLocaleString() : '-'}</td>
+                        <td>
+                            <div style="display:flex; flex-direction:column; gap:4px;">
+                                <small>${item.purpose || 'login'} · max ${item.max_uses || 1}</small>
+                                <small>user ${item.per_user_limit || 1} · cooldown ${item.cooldown_minutes || 0}m</small>
+                                <small>${item.max_uploads_per_window || 1}/${item.upload_window_minutes || 60}m</small>
+                                ${item.status === 'active' ? `<button class="btn btn-warning btn-sm" onclick="revokeLink('${item.id}')">Revoke</button>` : ''}
+                            </div>
+                        </td>
+                    </tr>
+                `).join('');
+            } catch (e) { console.error(e); }
+        }
+
+        async function generateLinks(e) {
+            e.preventDefault();
+            const count = document.getElementById('link_count').value;
+            const hours = document.getElementById('link_expiry').value;
+            const purpose = document.getElementById('link_purpose').value;
+            const maxUses = document.getElementById('link_max_uses').value;
+            const perUserLimit = document.getElementById('link_per_user_limit').value;
+            const cooldownMinutes = document.getElementById('link_cooldown').value;
+            const maxUploads = document.getElementById('link_max_uploads').value;
+            const windowMinutes = document.getElementById('link_window').value;
+            try {
+                const res = await fetchAPI('/admin/api/links/generate', 'POST', {
+                    count: parseInt(count),
+                    expiry_minutes: parseInt(hours) * 60,
+                    purpose,
+                    max_uses: parseInt(maxUses),
+                    per_user_limit: parseInt(perUserLimit),
+                    cooldown_minutes: parseInt(cooldownMinutes),
+                    max_uploads_per_window: parseInt(maxUploads),
+                    upload_window_minutes: parseInt(windowMinutes),
+                    per_ip_limit: 1,
+                    per_user_agent_limit: 1,
+                    quota_window_minutes: parseInt(windowMinutes),
+                    is_public: true
+                });
+                const resultDiv = document.getElementById('generated-links-result');
+                resultDiv.style.display = 'block';
+                resultDiv.innerHTML = res.urls.map(url => `<div><a href="${url}" target="_blank" style="color: inherit;">${url}</a></div>`).join('');
+                showToast(`${res.urls.length} links generated`);
+                fetchLinks();
+            } catch (e) { showToast(e.message, 'error'); }
+        }
+
+        async function revokeLink(id) {
+            try {
+                await fetchAPI(`/admin/api/links/${id}`, 'DELETE');
+                showToast('Link revoked');
+                fetchLinks();
+            } catch (e) { showToast(e.message, 'error'); }
+        }
+
+        async function fetchInviteCodes() {
+            try {
+                const data = await fetchAPI('/admin/api/invite-codes');
+                const tbody = document.getElementById('invite-codes-tbody');
+                if (!data || data.length === 0) {
+                    tbody.innerHTML = '<tr><td colspan="6" class="text-center">No invite codes found.</td></tr>';
+                    return;
+                }
+                tbody.innerHTML = data.map(item => `
+                    <tr>
+                        <td><code style="background: var(--bg-main); padding: 2px 6px; border-radius: 4px;">${item.code}</code></td>
+                        <td><span class="badge badge-played">${item.role || 'guest'}</span></td>
+                        <td>${item.used_count || 0}/${item.max_uses || 1}</td>
+                        <td>${item.expires_at ? new Date(item.expires_at).toLocaleString() : '-'}</td>
+                        <td>${(Number(item.allow_uploads) ? 'Upload' : '')}${(Number(item.allow_uploads) && Number(item.allow_urls) ? ' · ' : '')}${(Number(item.allow_urls) ? 'URL' : '') || 'None'}</td>
+                        <td>${item.created_at ? new Date(item.created_at).toLocaleString() : '-'}</td>
+                    </tr>
+                `).join('');
+            } catch (e) { console.error(e); }
+        }
+
+        async function generateInviteCode(e) {
+            e.preventDefault();
+            const body = {
+                code: document.getElementById('invite_code').value.trim(),
+                role: document.getElementById('invite_role').value,
+                expires_minutes: parseInt(document.getElementById('invite_expiry').value || '60', 10),
+                max_uses: parseInt(document.getElementById('invite_max_uses').value || '1', 10),
+                allow_uploads: document.getElementById('invite_allow_uploads').checked,
+                allow_urls: document.getElementById('invite_allow_urls').checked
+            };
+            try {
+                const res = await fetchAPI('/admin/api/invite-codes/generate', 'POST', body);
+                const resultDiv = document.getElementById('generated-invite-result');
+                resultDiv.style.display = 'block';
+                resultDiv.innerHTML = `<div><strong>Invite Code:</strong> <code>${res.code}</code></div><div>Role: ${res.role} · ${res.max_uses} uses · ${res.expires_minutes} min</div>`;
+                showToast('Invite code generated');
+                fetchInviteCodes();
+            } catch (e) { showToast(e.message, 'error'); }
+        }
+
+        // Users
+        async function fetchUsers() {
+            try {
+                const data = await fetchAPI('/admin/api/users');
+                const tbody = document.getElementById('users-tbody');
+                if (!data || data.length === 0) return;
+                tbody.innerHTML = data.map(item => `
+                    <tr>
+                        <td>${item.username}</td>
+                        <td><span class="badge badge-played">${item.role}</span></td>
+                        <td><span class="badge ${item.is_active ? 'badge-approved' : 'badge-rejected'}">${item.is_active ? 'Active' : 'Inactive'}</span></td>
+                        <td>${new Date(item.created_at).toLocaleString()}</td>
+                        <td>
+                            ${item.is_active ? `<button class="btn btn-danger btn-sm" onclick="deactivateUser('${item.id}')">Deactivate</button>` : ''}
+                        </td>
+                    </tr>
+                `).join('');
+            } catch (e) { console.error(e); }
+        }
+
+        async function createUser(e) {
+            e.preventDefault();
+            const body = {
+                username: document.getElementById('new_username').value,
+                password: document.getElementById('new_password').value,
+                role: document.getElementById('new_role').value
+            };
+            try {
+                await fetchAPI('/admin/api/users', 'POST', body);
+                showToast('User created');
+                e.target.reset();
+                fetchUsers();
+            } catch (e) { showToast(e.message, 'error'); }
+        }
+
+        async function deactivateUser(id) {
+            if (!confirm("Deactivate this user?")) return;
+            try {
+                await fetchAPI(`/admin/api/users/${id}`, 'DELETE');
+                showToast('User deactivated');
+                fetchUsers();
+            } catch (e) { showToast(e.message, 'error'); }
+        }
+
+        // Audit Log
+        async function fetchBans() {
+            try {
+                const data = await fetchAPI('/admin/api/bans');
+                const tbody = document.getElementById('bans-tbody');
+                if (!data || data.length === 0) {
+                    tbody.innerHTML = '<tr><td colspan="5" class="text-center">No active bans.</td></tr>';
+                    return;
+                }
+                tbody.innerHTML = data.map(item => `
+                    <tr>
+                        <td>${item.username || item.user_id || 'Unknown'}</td>
+                        <td>${item.ip_address || '-'}</td>
+                        <td>${item.reason || 'security_violation'}</td>
+                        <td>${item.banned_until ? new Date(item.banned_until).toLocaleString() : '-'}</td>
+                        <td><span class="badge ${item.is_active ? 'badge-approved' : 'badge-rejected'}">${item.is_active ? 'Active' : 'Expired'}</span></td>
+                    </tr>
+                `).join('');
+            } catch (e) { console.error(e); }
+        }
+        async function fetchAudit() {
+            try {
+                const filters = new URLSearchParams({
+                    category: document.getElementById('audit-category').value,
+                    search: document.getElementById('audit-search').value,
+                    limit: '200'
+                });
+                const data = await fetchAPI(`/admin/api/audit-log?${filters.toString()}`);
+                const tbody = document.getElementById('audit-tbody');
+                if (!data || data.length === 0) {
+                    tbody.innerHTML = '<tr><td colspan="8" class="text-center">No matching audit events.</td></tr>';
+                    return;
+                }
+                const escapeAudit = value => String(value ?? '').replace(/[&<>"']/g, char => ({
+                    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+                })[char]);
+                tbody.innerHTML = data.map(item => `
+                    <tr>
+                        <td>${escapeAudit(new Date(item.timestamp).toLocaleString())}</td>
+                        <td>${escapeAudit(item.category || 'system')}</td>
+                        <td>${escapeAudit(item.username || 'System')}</td>
+                        <td><strong>${escapeAudit(item.action || '-')}</strong></td>
+                        <td>${escapeAudit(item.details || '-')}</td>
+                        <td>${escapeAudit(item.ip_address || '-')}</td>
+                        <td>${escapeAudit(`${item.request_method || ''} ${item.request_path || ''}`.trim() || '-')}</td>
+                        <td title="${escapeAudit(item.user_agent || '')}">${escapeAudit((item.user_agent || '-').slice(0, 48))}</td>
+                    </tr>
+                `).join('');
+            } catch (e) { console.error(e); }
+        }
+
+        // Init
+        fetchQueue();
+        setInterval(() => {
+            const activeTab = document.querySelector('.tab-pane.active').id;
+            if (activeTab === 'tab-queue') fetchQueue();
+        }, 5000);
+
+        // Player bar state
+        let _playerElapsedInterval = null;
+        let _playerElapsedSeconds = 0;
+        let _playerCurrentId = null;
+        let _playerDuration = 0;
+        let _playerStatusInterval = null;
+        let _repeatEnabled = false;
+        let _wasPlaying = false;
+        let _monitorEnabled = false;
+        const _monitorAudio = document.getElementById('local-monitor-audio');
+
+        function formatTime(totalSeconds) {
+            const m = Math.floor(totalSeconds / 60);
+            const s = totalSeconds % 60;
+            return m + ':' + (s < 10 ? '0' : '') + s;
+        }
+
+        async function fetchPlayerStatus() {
+            try {
+                const res = await fetchAPI('/admin/api/player/status');
+                _playerDuration = res.duration || 0;
+                document.getElementById('player-duration').textContent = res.is_live ? 'LIVE' : formatTime(Math.floor(_playerDuration));
+                
+                if (res.elapsed !== undefined) {
+                    // Sync the client side elapsed time with the server
+                    if (typeof isDraggingProgress === 'undefined' || !isDraggingProgress) {
+                        _playerElapsedSeconds = Math.floor(res.elapsed);
+                        document.getElementById('player-elapsed').textContent = formatTime(_playerElapsedSeconds);
+                        if (_playerDuration > 0) {
+                            let pct = (_playerElapsedSeconds / _playerDuration) * 100;
+                            if (pct > 100) pct = 100;
+                            document.getElementById('player-progress-fill').style.width = pct + '%';
+                        }
+                    }
+                    
+                    if (_monitorEnabled && res.is_playing) {
+                        if (!res.is_live && Math.abs(_monitorAudio.currentTime - res.elapsed) > 2.0) {
+                            _monitorAudio.currentTime = res.elapsed;
+                        }
+                    }
+                }
+                
+                // Keep UI in sync with backend state
+                if (res.volume !== undefined) {
+                    if (typeof isDraggingVolume === 'undefined' || !isDraggingVolume) {
+                        const volumeFill = document.querySelector('.sc-volume-fill');
+                        if (volumeFill) {
+                            volumeFill.style.width = (res.volume * 100) + '%';
+                        }
+                        _monitorAudio.volume = res.volume;
+                    }
+                }
+                
+                if (_wasPlaying && !res.is_playing && _playerCurrentId) {
+                    // Only advance/repeat if the track naturally ended
+                    if (res.is_live || (_playerDuration > 0 && _playerElapsedSeconds >= _playerDuration - 3)) {
+                        if (_repeatEnabled) {
+                            updateReq(_playerCurrentId, 'play', true);
+                        } else {
+                            try {
+                                await fetchAPI(`/admin/api/player/advance`, 'POST');
+                                fetchQueue();
+                            } catch (e) { console.error(e); }
+                        }
+                    }
+                }
+                _wasPlaying = res.is_playing;
+                
+                const pauseIcon = document.getElementById('pause-icon');
+                const playIcon = document.getElementById('play-icon');
+                _isPausedState = res.is_paused;
+                if (_isPausedState || !res.is_playing) {
+                    pauseIcon.style.display = 'none';
+                    playIcon.style.display = '';
+                    if (_monitorEnabled) _monitorAudio.pause();
+                } else {
+                    pauseIcon.style.display = '';
+                    playIcon.style.display = 'none';
+                    if (_monitorEnabled && _monitorAudio.paused) _monitorAudio.play().catch(e=>console.log(e));
+                }
+            } catch (err) {
+                console.error("Status fetch error", err);
+            }
+        }
+
+        function updatePlayerBar(item) {
+            const bar = document.getElementById('player-bar');
+            if (!item) {
+                bar.style.display = 'none';
+                if (_playerElapsedInterval) {
+                    clearInterval(_playerElapsedInterval);
+                    _playerElapsedInterval = null;
+                }
+                if (_playerStatusInterval) {
+                    clearInterval(_playerStatusInterval);
+                    _playerStatusInterval = null;
+                }
+                _playerCurrentId = null;
+                _playerElapsedSeconds = 0;
+                return;
+            }
+
+            bar.style.display = '';
+
+            // Update track details, artwork, and timers only if track changed
+            if (_playerCurrentId !== item.id) {
+                _playerCurrentId = item.id;
+                document.getElementById('player-title').textContent = item.title || 'Unknown Title';
+                document.getElementById('player-artist').textContent = item.artist || 'Unknown Artist';
+                
+                const artEl = document.getElementById('player-art');
+                if (item.thumbnail_url) {
+                    artEl.innerHTML = `<img src="${item.thumbnail_url}" referrerpolicy="no-referrer" style="width: 100%; height: 100%; object-fit: cover; border-radius: inherit;" alt="Cover Art" onerror="this.outerHTML='<svg width=\\'24\\' height=\\'24\\' viewBox=\\'0 0 24 24\\' fill=\\'currentColor\\'><path d=\\'M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z\\'/></svg>'" />`;
+                } else {
+                    artEl.innerHTML = `<svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/></svg>`;
+                }
+
+                // Wire up stop button
+                document.getElementById('player-stop-btn').onclick = function() {
+                    updateReq(item.id, 'stop');
+                };
+
+                _monitorAudio.src = `/admin/api/requests/${item.id}/audio`;
+                if (_monitorEnabled && !_isPausedState) {
+                    _monitorAudio.play().catch(e => console.log(e));
+                }
+                _playerElapsedSeconds = 0;
+                _playerDuration = 0;
+                document.getElementById('player-elapsed').textContent = '0:00';
+                document.getElementById('player-progress-fill').style.width = '0%';
+                
+                _isPausedState = false;
+                document.getElementById('pause-icon').style.display = '';
+                document.getElementById('play-icon').style.display = 'none';
+
+                fetchPlayerStatus(); // get initial duration and volume
+
+                if (_playerElapsedInterval) clearInterval(_playerElapsedInterval);
+                if (_playerStatusInterval) clearInterval(_playerStatusInterval);
+                
+                _playerStatusInterval = setInterval(fetchPlayerStatus, 5000); // Poll status every 5s
+
+                _playerElapsedInterval = setInterval(function() {
+                    if (!_isPausedState && typeof isDraggingProgress !== 'undefined' && !isDraggingProgress) {
+                        _playerElapsedSeconds++;
+                        document.getElementById('player-elapsed').textContent = formatTime(_playerElapsedSeconds);
+                        
+                        if (_playerDuration > 0) {
+                            let pct = (_playerElapsedSeconds / _playerDuration) * 100;
+                            if (pct > 100) pct = 100;
+                            document.getElementById('player-progress-fill').style.width = pct + '%';
+                        }
+                    } else if (!_isPausedState && typeof isDraggingProgress === 'undefined') {
+                        // Fallback just in case
+                        _playerElapsedSeconds++;
+                        document.getElementById('player-elapsed').textContent = formatTime(_playerElapsedSeconds);
+                    }
+                }, 1000);
+            }
+        }
+
+        let _isPausedState = false;
+        
+        document.getElementById('monitor-btn').addEventListener('click', () => {
+            _monitorEnabled = !_monitorEnabled;
+            const btn = document.getElementById('monitor-btn');
+            btn.style.color = _monitorEnabled ? 'var(--accent-blue)' : 'var(--text-secondary)';
+            
+            if (_monitorEnabled && !_isPausedState && _playerCurrentId) {
+                _monitorAudio.play().catch(e => {
+                    console.log("Autoplay blocked", e);
+                    _monitorEnabled = false;
+                    btn.style.color = 'var(--text-secondary)';
+                    showToast("Playback blocked by browser. Please interact with the page first.", "error");
+                });
+            } else {
+                _monitorAudio.pause();
+            }
+        });
+
+        document.getElementById('player-repeat-btn').addEventListener('click', () => {
+            _repeatEnabled = !_repeatEnabled;
+            document.getElementById('player-repeat-btn').classList.toggle('active', _repeatEnabled);
+        });
+
+        document.getElementById('player-prev-btn').addEventListener('click', async () => {
+            if (!window.currentQueue) return;
+            const currentIdx = window.currentQueue.findIndex(i => i.id === _playerCurrentId);
+            if (currentIdx > 0) {
+                _playerElapsedSeconds = 0;
+                await updateReq(window.currentQueue[currentIdx - 1].id, 'play', false);
+            }
+        });
+
+        document.getElementById('player-next-btn').addEventListener('click', async () => {
+            if (!window.currentQueue) return;
+            try {
+                await fetchAPI('/admin/api/player/advance', 'POST');
+                fetchQueue();
+            } catch (err) {
+                console.error('Advance error', err);
+                showToast(err.message, 'error');
+            }
+        });
+
+        document.getElementById('player-pause-btn').addEventListener('click', async () => {
+            try {
+                const res = await fetchAPI('/admin/api/player/pause', 'POST');
+                _isPausedState = res.is_paused;
+                const pauseIcon = document.getElementById('pause-icon');
+                const playIcon = document.getElementById('play-icon');
+                if (_isPausedState) {
+                    pauseIcon.style.display = 'none';
+                    playIcon.style.display = '';
+                } else {
+                    pauseIcon.style.display = '';
+                    playIcon.style.display = 'none';
+                }
+            } catch (err) {
+                console.error(err);
+                showToast(err.message, 'error');
+            }
+        });
+
+        // Volume bar
+        const volumeBar = document.querySelector('.sc-volume-bar');
+        const volumeFill = document.querySelector('.sc-volume-fill');
+        
+        let isDraggingVolume = false;
+        
+        function updateVolumeUI(e) {
+            const rect = volumeBar.getBoundingClientRect();
+            let p = (e.clientX - rect.left) / rect.width;
+            p = Math.max(0, Math.min(1, p));
+            volumeFill.style.width = (p * 100) + '%';
+            return p;
+        }
+        
+        volumeBar.addEventListener('mousedown', (e) => {
+            isDraggingVolume = true;
+            updateVolumeUI(e);
+        });
+        
+        window.addEventListener('mousemove', (e) => {
+            if (isDraggingVolume) {
+                updateVolumeUI(e);
+            }
+        });
+        
+        window.addEventListener('mouseup', async (e) => {
+            if (isDraggingVolume) {
+                isDraggingVolume = false;
+                let p = updateVolumeUI(e);
+                try {
+                    await fetchAPI('/admin/api/player/volume', 'POST', { volume: p });
+                } catch (err) {
+                    console.error('Volume error', err);
+                    showToast(err.message, 'error');
+                }
+            }
+        });
+
+        // Progress bar
+        const progressBar = document.querySelector('.sc-progress-bar');
+        let isDraggingProgress = false;
+
+        function updateProgressUI(e) {
+            if (!_playerDuration) return 0;
+            const rect = progressBar.getBoundingClientRect();
+            let p = (e.clientX - rect.left) / rect.width;
+            p = Math.max(0, Math.min(1, p));
+            
+            // Optimistic UI update
+            document.getElementById('player-progress-fill').style.width = (p * 100) + '%';
+            _playerElapsedSeconds = Math.floor(p * _playerDuration);
+            document.getElementById('player-elapsed').textContent = formatTime(_playerElapsedSeconds);
+            return p;
+        }
+
+        progressBar.addEventListener('mousemove', (e) => {
+            if (!_playerDuration) return;
+            const rect = progressBar.getBoundingClientRect();
+            let p = (e.clientX - rect.left) / rect.width;
+            p = Math.max(0, Math.min(1, p));
+        });
+
+        progressBar.addEventListener('mousedown', (e) => {
+            isDraggingProgress = true;
+            progressBar.classList.add('dragging');
+            updateProgressUI(e);
+        });
+
+        window.addEventListener('mousemove', (e) => {
+            if (isDraggingProgress) {
+                updateProgressUI(e);
+            }
+        });
+
+        window.addEventListener('mouseup', async (e) => {
+            if (isDraggingProgress) {
+                isDraggingProgress = false;
+                progressBar.classList.remove('dragging');
+                if (!_playerDuration) return;
+                let p = updateProgressUI(e);
+                let targetTime = p * _playerDuration;
+                if (_monitorEnabled && _monitorAudio) {
+                    _monitorAudio.currentTime = targetTime;
+                }
+                try {
+                    await fetchAPI('/admin/api/player/seek', 'POST', { time: targetTime });
+                } catch (err) {
+                    console.error('Seek error', err);
+                    showToast(err.message, 'error');
+                }
+            }
+        });
+    </script>
+</body>
+</html>
