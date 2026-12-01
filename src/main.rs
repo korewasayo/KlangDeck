@@ -1,16 +1,17 @@
-//! VBAN-Bridge / KlangDeck Server Entry Point (Rust port — Step 2).
+//! VBAN-Bridge / KlangDeck Server Entry Point (Rust port — Step 3).
 //!
 //! Current status:
 //! - [x] Config & `.env` loading (`config.rs`)
 //! - [x] VBAN UDP routing engine (`vban_engine.rs`)
 //! - [x] Cloudflare tunnel manager (`tunnel.rs`)
 //! - [x] Database schema & SQLite pool (`database/`)
-//! - [ ] Security, RBAC, rate limiter, MP3 validator (`security/`)
+//! - [x] Security, RBAC, rate limiter, MP3 validator (`security/`)
 //! - [ ] Audio player & downloader (`audio/`)
 //! - [ ] Axum web server, routes, WebSocket DJ mic, MiniJinja templates (`web/`)
 
 mod config;
 mod database;
+mod security;
 mod tunnel;
 mod vban_engine;
 
@@ -74,7 +75,7 @@ async fn main() -> anyhow::Result<()> {
     info!("🗄️  Initializing database...");
     let db_pool = database::db::connect(&cfg.database_path).await?;
     database::models::init_db(&db_pool).await?;
-    let pw_hash = bcrypt::hash(&cfg.super_admin_password, bcrypt::DEFAULT_COST)?;
+    let pw_hash = security::passwords::hash_password(&cfg.super_admin_password)?;
     database::models::seed_super_admin(&db_pool, &cfg.super_admin_username, &pw_hash).await?;
     info!("👑 Super admin '{}' ready.", cfg.super_admin_username);
 
@@ -115,7 +116,7 @@ async fn main() -> anyhow::Result<()> {
                     .is_ok();
                 Json(HealthResponse {
                     status: "ok",
-                    runtime: "rust-step2",
+                    runtime: "rust-step3",
                     udp_port,
                     route_groups: routes_len,
                     db_ok,
