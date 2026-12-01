@@ -46,11 +46,20 @@ fn proxy_attempts(proxies: &[String]) -> Vec<Option<&str>> {
 }
 
 /// Resolve a webpage URL to a direct playable audio URL and its HTTP headers via `yt-dlp`.
-pub fn extract_media_url(source_url: &str, proxies: &[String]) -> Result<ExtractedMedia, String> {
+pub fn extract_media_url(
+    source_url: &str,
+    ytdlp_path: &str,
+    proxies: &[String],
+) -> Result<ExtractedMedia, String> {
+    let ytdlp_bin = if ytdlp_path.is_empty() {
+        "yt-dlp"
+    } else {
+        ytdlp_path
+    };
     let mut last_error = "Media URL resolution failed.".to_string();
 
     for proxy in proxy_attempts(proxies) {
-        let mut cmd = Command::new("yt-dlp");
+        let mut cmd = Command::new(ytdlp_bin);
         cmd.args([
             "--dump-single-json",
             "--no-playlist",
@@ -155,8 +164,20 @@ pub fn download_audio_sync(
     query: &str,
     upload_dir: &Path,
     ffmpeg_location: &str,
+    ytdlp_path: &str,
+    spotdl_path: &str,
     proxies: &[String],
 ) -> Result<DownloadOutcome, String> {
+    let ytdlp_bin = if ytdlp_path.is_empty() {
+        "yt-dlp"
+    } else {
+        ytdlp_path
+    };
+    let spotdl_bin = if spotdl_path.is_empty() {
+        "spotdl"
+    } else {
+        spotdl_path
+    };
     fs::create_dir_all(upload_dir).map_err(|e| format!("Failed to create upload dir: {e}"))?;
     let file_id = random_urlsafe_token(12).replace(['-', '_'], "");
 
@@ -168,7 +189,7 @@ pub fn download_audio_sync(
         let mut last_error = "Failed to download from Spotify.".to_string();
 
         for proxy in proxy_attempts(proxies) {
-            let mut cmd = Command::new("spotdl");
+            let mut cmd = Command::new(spotdl_bin);
             cmd.args([query, "--output", &output_template, "--format", "mp3"]);
             if let Some(p) = proxy {
                 cmd.args(["--proxy", p]);
@@ -223,7 +244,7 @@ pub fn download_audio_sync(
     let mut last_error = "Audio download failed.".to_string();
 
     for proxy in proxy_attempts(proxies) {
-        let mut probe_cmd = Command::new("yt-dlp");
+        let mut probe_cmd = Command::new(ytdlp_bin);
         probe_cmd.args([
             "--dump-single-json",
             "--no-download",
@@ -290,7 +311,7 @@ pub fn download_audio_sync(
             });
         }
 
-        let mut dl_cmd = Command::new("yt-dlp");
+        let mut dl_cmd = Command::new(ytdlp_bin);
         dl_cmd.args([
             "--format",
             "bestaudio/best",
@@ -431,11 +452,20 @@ pub async fn download_audio_task(
 ) {
     let upload_dir = cfg.upload_dir.clone();
     let ffmpeg_location = cfg.ffmpeg_location.clone();
+    let ytdlp_path = cfg.ytdlp_path.clone();
+    let spotdl_path = cfg.spotdl_path.clone();
     let proxies = cfg.downloader_proxies.clone();
     let query_clone = query.clone();
 
     let result = tokio::task::spawn_blocking(move || {
-        download_audio_sync(&query_clone, &upload_dir, &ffmpeg_location, &proxies)
+        download_audio_sync(
+            &query_clone,
+            &upload_dir,
+            &ffmpeg_location,
+            &ytdlp_path,
+            &spotdl_path,
+            &proxies,
+        )
     })
     .await;
 

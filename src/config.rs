@@ -35,6 +35,8 @@ pub struct AppConfig {
     pub ffprobe_path: String,
     pub ffplay_path: String,
     pub ffmpeg_location: String,
+    pub ytdlp_path: String,
+    pub spotdl_path: String,
 
     // Security
     pub session_timeout_minutes: i64,
@@ -114,6 +116,8 @@ impl AppConfig {
 
         let (ffmpeg_path, ffprobe_path, ffplay_path, ffmpeg_location) =
             resolve_ffmpeg_binaries(&base_dir);
+        let ytdlp_path = resolve_downloader_binary("YTDLP_PATH", "yt-dlp", &base_dir);
+        let spotdl_path = resolve_downloader_binary("SPOTDL_PATH", "spotdl", &base_dir);
 
         let session_timeout_minutes = env_parse("SESSION_TIMEOUT_MINUTES", 30);
         let max_requests_per_minute = env_parse("MAX_REQUESTS_PER_MINUTE", 60);
@@ -151,6 +155,8 @@ impl AppConfig {
             ffprobe_path,
             ffplay_path,
             ffmpeg_location,
+            ytdlp_path,
+            spotdl_path,
             session_timeout_minutes,
             max_requests_per_minute,
             link_expiry_minutes,
@@ -358,4 +364,66 @@ fn find_file_recursive(dir: &Path, target: &str, max_depth: usize) -> Option<Pat
         }
     }
     None
+}
+
+fn resolve_downloader_binary(env_key: &str, name: &str, base_dir: &Path) -> String {
+    let bin_name = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    };
+
+    if let Ok(val) = env::var(env_key) {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() && Path::new(trimmed).exists() {
+            return trimmed.to_string();
+        }
+    }
+
+    if let Ok(found) = which::which(name) {
+        return found.to_string_lossy().into_owned();
+    }
+
+    let venv_rel = if cfg!(windows) {
+        PathBuf::from("venv").join("Scripts").join(&bin_name)
+    } else {
+        PathBuf::from("venv").join("bin").join(&bin_name)
+    };
+
+    let mut candidates = vec![
+        base_dir.join("bin").join(&bin_name),
+        base_dir.join(&venv_rel),
+    ];
+    if let Some(parent) = base_dir.parent() {
+        candidates.push(parent.join("VBAN-bridge").join(&venv_rel));
+    }
+
+    if cfg!(windows) {
+        if let Ok(local_app_data) = env::var("LOCALAPPDATA") {
+            candidates.push(
+                PathBuf::from(local_app_data)
+                    .join("Microsoft")
+                    .join("WinGet")
+                    .join("Links")
+                    .join(&bin_name),
+            );
+        }
+        if let Ok(user_profile) = env::var("USERPROFILE") {
+            candidates.push(
+                PathBuf::from(user_profile)
+                    .join("scoop")
+                    .join("shims")
+                    .join(&bin_name),
+            );
+        }
+        candidates.push(PathBuf::from(r"C:\ProgramData\chocolatey\bin").join(&bin_name));
+    }
+
+    for cand in candidates {
+        if cand.exists() {
+            return cand.to_string_lossy().into_owned();
+        }
+    }
+
+    name.to_string()
 }

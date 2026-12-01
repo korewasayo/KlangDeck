@@ -637,12 +637,15 @@ async fn stream_audio_request(
 
     if let Some(source_url) = req.source_url.filter(|s| !s.is_empty()) {
         let proxies = state.config.downloader_proxies.clone();
-        let media = tokio::task::spawn_blocking(move || extract_media_url(&source_url, &proxies))
-            .await
-            .map_err(|e| ApiError::bad_gateway(format!("Could not open live audio monitor: {e}")))?
-            .map_err(|e| {
-                ApiError::bad_gateway(format!("Could not open live audio monitor: {e}"))
-            })?;
+        let ytdlp_path = state.config.ytdlp_path.clone();
+        let media = tokio::task::spawn_blocking(move || {
+            extract_media_url(&source_url, &ytdlp_path, &proxies)
+        })
+        .await
+        .map_err(|e| ApiError::bad_gateway(format!("Could not open live audio monitor: {e}")))?
+        .map_err(|e| {
+            ApiError::bad_gateway(format!("Could not open live audio monitor: {e}"))
+        })?;
 
         let ffmpeg_bin = if state.config.ffmpeg_path.is_empty() {
             "ffmpeg"

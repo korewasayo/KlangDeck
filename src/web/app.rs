@@ -462,6 +462,7 @@ mod tests {
             Arc::clone(&vban),
             "ffmpeg".to_string(),
             "ffprobe".to_string(),
+            "yt-dlp".to_string(),
             6980,
             vec![],
         );

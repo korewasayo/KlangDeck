@@ -84,6 +84,7 @@ async fn main() -> anyhow::Result<()> {
         Arc::clone(&engine),
         cfg.ffmpeg_path.clone(),
         cfg.ffprobe_path.clone(),
+        cfg.ytdlp_path.clone(),
         cfg.udp_port,
         cfg.downloader_proxies.clone(),
     );

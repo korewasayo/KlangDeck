@@ -71,6 +71,7 @@ pub struct AudioPlayer {
     vban_engine: Arc<VbanEngine>,
     ffmpeg_path: String,
     ffprobe_path: String,
+    ytdlp_path: String,
     udp_port: u16,
     downloader_proxies: Vec<String>,
 }
@@ -80,6 +81,7 @@ impl AudioPlayer {
         vban_engine: Arc<VbanEngine>,
         ffmpeg_path: String,
         ffprobe_path: String,
+        ytdlp_path: String,
         udp_port: u16,
         downloader_proxies: Vec<String>,
     ) -> Self {
@@ -88,6 +90,7 @@ impl AudioPlayer {
             vban_engine,
             ffmpeg_path,
             ffprobe_path,
+            ytdlp_path,
             udp_port,
             downloader_proxies,
         }
@@ -261,7 +264,7 @@ impl AudioPlayer {
 
         let mut cmd = Command::new(ffmpeg_bin);
         if is_live {
-            match extract_media_url(&source, &self.downloader_proxies) {
+            match extract_media_url(&source, &self.ytdlp_path, &self.downloader_proxies) {
                 Ok(media) => {
                     if !media.http_headers.is_empty() {
                         let headers: String = media
@@ -486,6 +489,7 @@ mod tests {
             engine,
             "ffmpeg".to_string(),
             "ffprobe".to_string(),
+            "yt-dlp".to_string(),
             6980,
             vec![],
         );
