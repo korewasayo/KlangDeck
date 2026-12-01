@@ -5,7 +5,7 @@
 
 use axum::{
     body::Body,
-    extract::{ConnectInfo, Form, Multipart, Path, Query, State},
+    extract::{ConnectInfo, Form, FromRequest, Multipart, Path, Query, Request, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Redirect, Response},
     routing::{delete, get, post},
@@ -155,19 +155,54 @@ async fn request_page(
 async fn submit_request(
     State(state): State<Arc<AppState>>,
     connect_info: Option<ConnectInfo<SocketAddr>>,
-    headers: HeaderMap,
-    Form(form): Form<SubmitRequestForm>,
+    req: Request,
 ) -> Result<Json<Value>, ApiError> {
     let peer = peer_ip_from_opt(connect_info);
+    let headers = req.headers().clone();
     let user = state
         .require_permission(&headers, peer, "submit_request")
         .await?;
 
-    let mut safe_title = sanitize_metadata_value(Some(&form.title), 200);
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let (raw_title, raw_artist) = if content_type.starts_with("multipart/form-data") {
+        let mut multipart = Multipart::from_request(req, &state)
+            .await
+            .map_err(|e| ApiError::bad_request(format!("Invalid multipart form: {e}")))?;
+        let mut t = String::new();
+        let mut a = String::new();
+        while let Some(field) = multipart
+            .next_field()
+            .await
+            .map_err(|e| ApiError::bad_request(format!("Invalid multipart field: {e}")))?
+        {
+            match field.name() {
+                Some("title") => t = field.text().await.unwrap_or_default(),
+                Some("artist") => a = field.text().await.unwrap_or_default(),
+                _ => {}
+            }
+        }
+        (t, a)
+    } else {
+        let Form(form) = Form::<SubmitRequestForm>::from_request(req, &state)
+            .await
+            .map_err(|e| ApiError::bad_request(format!("Invalid form body: {e}")))?;
+        (form.title, form.artist)
+    };
+
+    if raw_title.trim().is_empty() {
+        return Err(ApiError::bad_request("Song title or link is required"));
+    }
+
+    let mut safe_title = sanitize_metadata_value(Some(&raw_title), 200);
     if safe_title.is_empty() {
         safe_title = "Untitled Song".to_string();
     }
-    let mut safe_artist = sanitize_metadata_value(Some(&form.artist), 200);
+    let mut safe_artist = sanitize_metadata_value(Some(&raw_artist), 200);
     if safe_artist.is_empty() {
         safe_artist = "Unknown Artist".to_string();
     }
@@ -200,7 +235,7 @@ async fn submit_request(
 
     let pool = state.db.clone();
     let cfg = state.config.clone();
-    let query_str = form.title;
+    let query_str = raw_title;
     let uid = Some(user.id);
     tokio::spawn(async move {
         download_audio_task(pool, cfg, query_str, request_id, uid, ip).await;
