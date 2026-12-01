@@ -85,7 +85,7 @@ async fn main() -> anyhow::Result<()> {
         cfg.ffmpeg_path.clone(),
         cfg.ffprobe_path.clone(),
         cfg.ytdlp_path.clone(),
-        cfg.udp_port,
+        cfg.vban_dest_port,
         cfg.downloader_proxies.clone(),
     );
 

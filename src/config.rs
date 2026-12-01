@@ -11,6 +11,7 @@ pub struct AppConfig {
     // Server
     pub udp_ip: String,
     pub udp_port: u16,
+    pub vban_dest_port: u16,
     pub web_host: String,
     pub web_port: u16,
     pub config_file: PathBuf,
@@ -72,6 +73,7 @@ impl AppConfig {
 
         let udp_ip = "0.0.0.0".to_string();
         let udp_port = env_parse("UDP_PORT", 6980);
+        let vban_dest_port = env_parse("VBAN_DEST_PORT", 6980);
         let web_port = env_parse("WEB_PORT", 8000);
         let web_host = env_string("WEB_HOST", "127.0.0.1");
         let config_file = base_dir.join("vban_config.json");
@@ -137,6 +139,7 @@ impl AppConfig {
         Self {
             udp_ip,
             udp_port,
+            vban_dest_port,
             web_host,
             web_port,
             config_file,

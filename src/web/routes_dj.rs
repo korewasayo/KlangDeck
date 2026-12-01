@@ -136,7 +136,7 @@ async fn handle_dj_socket(
 
     let mut frame_counter: u32 = 0;
     let stream_name = &state.config.dj_stream_name;
-    let udp_port = state.config.udp_port;
+    let udp_port = state.config.vban_dest_port;
     let sr_byte: u8 = 3; // 48000 Hz index in VBAN spec
 
     while let Some(msg_res) = socket.recv().await {
