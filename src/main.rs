@@ -1,15 +1,16 @@
-//! VBAN-Bridge Server Entry Point (Rust port — Step 1).
+//! VBAN-Bridge / KlangDeck Server Entry Point (Rust port — Step 2).
 //!
 //! Current status:
 //! - [x] Config & `.env` loading (`config.rs`)
 //! - [x] VBAN UDP routing engine (`vban_engine.rs`)
 //! - [x] Cloudflare tunnel manager (`tunnel.rs`)
-//! - [ ] Database schema & SQLite pool (`database/`)
+//! - [x] Database schema & SQLite pool (`database/`)
 //! - [ ] Security, RBAC, rate limiter, MP3 validator (`security/`)
 //! - [ ] Audio player & downloader (`audio/`)
 //! - [ ] Axum web server, routes, WebSocket DJ mic, MiniJinja templates (`web/`)
 
 mod config;
+mod database;
 mod tunnel;
 mod vban_engine;
 
@@ -42,6 +43,7 @@ struct HealthResponse {
     runtime: &'static str,
     udp_port: u16,
     route_groups: usize,
+    db_ok: bool,
 }
 
 #[tokio::main]
@@ -68,6 +70,14 @@ async fn main() -> anyhow::Result<()> {
     fs::create_dir_all(&cfg.upload_dir)?;
     fs::create_dir_all(&cfg.quarantine_dir)?;
 
+    // Initialize SQLite database and seed super admin
+    info!("🗄️  Initializing database...");
+    let db_pool = database::db::connect(&cfg.database_path).await?;
+    database::models::init_db(&db_pool).await?;
+    let pw_hash = bcrypt::hash(&cfg.super_admin_password, bcrypt::DEFAULT_COST)?;
+    database::models::seed_super_admin(&db_pool, &cfg.super_admin_username, &pw_hash).await?;
+    info!("👑 Super admin '{}' ready.", cfg.super_admin_username);
+
     // Start VBAN UDP engine in a dedicated OS thread
     let engine = Arc::new(VbanEngine::new(&cfg.config_file));
     {
@@ -89,19 +99,26 @@ async fn main() -> anyhow::Result<()> {
         info!("🌐 Cloudflare Tunnel starting...");
     }
 
-    // Minimal placeholder HTTP server until `web/`, `database/`, `security/`, and `audio/` are ported
+    // Minimal placeholder HTTP server until `security/`, `audio/`, and `web/` are ported
     let app_engine = Arc::clone(&engine);
+    let app_db = db_pool.clone();
     let udp_port = cfg.udp_port;
     let app = Router::new().route(
         "/health",
         get(move || {
             let routes_len = app_engine.get_routes().len();
+            let pool = app_db.clone();
             async move {
+                let db_ok = sqlx::query_scalar::<_, i64>("SELECT 1")
+                    .fetch_one(&pool)
+                    .await
+                    .is_ok();
                 Json(HealthResponse {
                     status: "ok",
-                    runtime: "rust-step1",
+                    runtime: "rust-step2",
                     udp_port,
                     route_groups: routes_len,
+                    db_ok,
                 })
             }
         }),
@@ -116,6 +133,7 @@ async fn main() -> anyhow::Result<()> {
         .await?;
 
     tunnel::stop_tunnel();
+    db_pool.close().await;
     info!("🛑 Server shutting down.");
     Ok(())
 }
