@@ -1,0 +1,361 @@
+//! Application configuration loaded from `.env` and environment variables.
+//!
+//! Mirrors the settings and binary discovery behavior of `config.py`.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone)]
+pub struct AppConfig {
+    // Server
+    pub udp_ip: String,
+    pub udp_port: u16,
+    pub web_host: String,
+    pub web_port: u16,
+    pub config_file: PathBuf,
+
+    // Paths
+    pub base_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub database_path: PathBuf,
+    pub templates_dir: PathBuf,
+    pub static_dir: PathBuf,
+    pub upload_base: PathBuf,
+    pub upload_dir: PathBuf,
+    pub quarantine_dir: PathBuf,
+
+    // Uploads
+    pub max_upload_size_mb: u64,
+    pub max_upload_size_bytes: usize,
+
+    // Audio / FFmpeg / Downloader
+    pub downloader_proxies: Vec<String>,
+    pub ffmpeg_path: String,
+    pub ffprobe_path: String,
+    pub ffplay_path: String,
+    pub ffmpeg_location: String,
+
+    // Security
+    pub session_timeout_minutes: i64,
+    pub max_requests_per_minute: usize,
+    pub link_expiry_minutes: i64,
+
+    // Admin credentials
+    pub admin_secret: String,
+    pub super_admin_username: String,
+    pub super_admin_password: String,
+
+    // Cloudflare
+    pub cloudflare_tunnel_token: String,
+    pub domain: String,
+
+    // DJ Live Mic
+    pub dj_stream_name: String,
+    pub dj_sample_rate: u32,
+}
+
+impl AppConfig {
+    /// Load configuration from `.env` (if present) and environment variables.
+    pub fn load() -> Self {
+        let base_dir = resolve_base_dir();
+
+        // Load .env from base_dir if it exists, otherwise fall back to standard dotenvy search.
+        let env_path = base_dir.join(".env");
+        if env_path.is_file() {
+            let _ = dotenvy::from_path(&env_path);
+        } else {
+            let _ = dotenvy::dotenv();
+        }
+
+        let udp_ip = "0.0.0.0".to_string();
+        let udp_port = env_parse("UDP_PORT", 6980);
+        let web_port = env_parse("WEB_PORT", 8000);
+        let web_host = env_string("WEB_HOST", "127.0.0.1");
+        let config_file = base_dir.join("vban_config.json");
+
+        let data_dir = base_dir.join("data");
+        let database_path = data_dir.join("vban_bridge.db");
+        let templates_dir = base_dir.join("templates");
+        let static_dir = base_dir.join("static");
+
+        let default_upload_base = base_dir
+            .parent()
+            .unwrap_or(&base_dir)
+            .join("vban_data_uploads");
+        let upload_base = env::var("UPLOAD_BASE")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or(default_upload_base);
+        let upload_dir = upload_base.join("mp3");
+        let quarantine_dir = upload_base.join("quarantine");
+
+        let max_upload_size_mb: u64 = env_parse("MAX_UPLOAD_SIZE_MB", 50);
+        let max_upload_size_bytes = (max_upload_size_mb as usize) * 1024 * 1024;
+
+        let raw_proxies = env::var("DOWNLOADER_PROXIES")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                env::var("DOWNLOADER_PROXY")
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+            })
+            .unwrap_or_default();
+        let downloader_proxies = raw_proxies
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let (ffmpeg_path, ffprobe_path, ffplay_path, ffmpeg_location) =
+            resolve_ffmpeg_binaries(&base_dir);
+
+        let session_timeout_minutes = env_parse("SESSION_TIMEOUT_MINUTES", 30);
+        let max_requests_per_minute = env_parse("MAX_REQUESTS_PER_MINUTE", 60);
+        let link_expiry_minutes = env_parse("LINK_EXPIRY_MINUTES", 10);
+
+        let admin_secret = env_string("ADMIN_SECRET", "");
+        let super_admin_username = env_string("SUPER_ADMIN_USERNAME", "admin");
+        let super_admin_password = env_string("SUPER_ADMIN_PASSWORD", "");
+
+        let cloudflare_tunnel_token = env_string("CLOUDFLARE_TUNNEL_TOKEN", "");
+        let domain = env_string("DOMAIN", "localhost");
+
+        let raw_dj_name = env_string("DJ_STREAM_NAME", "DJLive");
+        let dj_stream_name: String = raw_dj_name.chars().take(16).collect();
+        let dj_sample_rate = env_parse("DJ_SAMPLE_RATE", 48000);
+
+        Self {
+            udp_ip,
+            udp_port,
+            web_host,
+            web_port,
+            config_file,
+            base_dir,
+            data_dir,
+            database_path,
+            templates_dir,
+            static_dir,
+            upload_base,
+            upload_dir,
+            quarantine_dir,
+            max_upload_size_mb,
+            max_upload_size_bytes,
+            downloader_proxies,
+            ffmpeg_path,
+            ffprobe_path,
+            ffplay_path,
+            ffmpeg_location,
+            session_timeout_minutes,
+            max_requests_per_minute,
+            link_expiry_minutes,
+            admin_secret,
+            super_admin_username,
+            super_admin_password,
+            cloudflare_tunnel_token,
+            domain,
+            dj_stream_name,
+            dj_sample_rate,
+        }
+    }
+
+    /// Validate that `SUPER_ADMIN_PASSWORD` is configured securely before startup.
+    pub fn validate_startup(&self) -> Result<(), String> {
+        let lower = self.super_admin_password.to_lowercase();
+        if self.super_admin_password.len() < 12
+            || matches!(
+                lower.as_str(),
+                "changeme123" | "change-me" | "replace-with-a-unique-password"
+            )
+        {
+            return Err(
+                "Set SUPER_ADMIN_PASSWORD to a unique password with at least 12 characters before starting."
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Resolve the project root directory.
+///
+/// Supports launching either from the repo root (`VBAN-bridge/`) or from `VBAN-bridge/rust/`.
+fn resolve_base_dir() -> PathBuf {
+    if let Ok(explicit) = env::var("VBAN_BASE_DIR") {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_dir() {
+            return p;
+        }
+    }
+
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    // If running inside `<repo>/rust`, step up to `<repo>` when sibling markers exist.
+    if cwd.file_name().and_then(|n| n.to_str()) == Some("rust") {
+        if let Some(parent) = cwd.parent() {
+            if parent.join("templates").is_dir() || parent.join(".env").is_file() {
+                return parent.to_path_buf();
+            }
+        }
+    }
+    cwd
+}
+
+fn env_string(key: &str, default: &str) -> String {
+    env::var(key).unwrap_or_else(|_| default.to_string())
+}
+
+fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> T {
+    env::var(key)
+        .ok()
+        .and_then(|v| v.trim().parse::<T>().ok())
+        .unwrap_or(default)
+}
+
+fn resolve_ffmpeg_binaries(base_dir: &Path) -> (String, String, String, String) {
+    let exe_name = |stem: &str| {
+        if cfg!(windows) {
+            format!("{stem}.exe")
+        } else {
+            stem.to_string()
+        }
+    };
+
+    let mut ffmpeg_bin: Option<PathBuf> = None;
+    let mut ffmpeg_dir: Option<PathBuf> = None;
+
+    if let Ok(ffmpeg_env) = env::var("FFMPEG_PATH") {
+        let trimmed = ffmpeg_env.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_dir() {
+                let cand = p.join(exe_name("ffmpeg"));
+                ffmpeg_dir = Some(p.clone());
+                ffmpeg_bin = Some(if cand.exists() { cand } else { p });
+            } else if p.exists() {
+                ffmpeg_dir = p.parent().map(Path::to_path_buf);
+                ffmpeg_bin = Some(p);
+            }
+        }
+    }
+
+    if ffmpeg_bin.is_none() {
+        if let Ok(found) = which::which("ffmpeg") {
+            ffmpeg_dir = found.parent().map(Path::to_path_buf);
+            ffmpeg_bin = Some(found);
+        }
+    }
+
+    if ffmpeg_bin.is_none() {
+        let local_app_data = env::var("LOCALAPPDATA").unwrap_or_default();
+        let user_profile = env::var("USERPROFILE").unwrap_or_default();
+        let mut candidates = vec![base_dir.join("bin").join(exe_name("ffmpeg"))];
+        if cfg!(windows) {
+            if !local_app_data.is_empty() {
+                candidates.push(
+                    PathBuf::from(&local_app_data)
+                        .join("Microsoft")
+                        .join("WinGet")
+                        .join("Links")
+                        .join("ffmpeg.exe"),
+                );
+            }
+            if !user_profile.is_empty() {
+                candidates.push(
+                    PathBuf::from(&user_profile)
+                        .join("scoop")
+                        .join("shims")
+                        .join("ffmpeg.exe"),
+                );
+            }
+            candidates.push(PathBuf::from(r"C:\ProgramData\chocolatey\bin\ffmpeg.exe"));
+            candidates.push(PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe"));
+        }
+
+        for c in candidates {
+            if c.exists() {
+                ffmpeg_dir = c.parent().map(Path::to_path_buf);
+                ffmpeg_bin = Some(c);
+                break;
+            }
+        }
+
+        if ffmpeg_bin.is_none() && cfg!(windows) && !local_app_data.is_empty() {
+            let winget_pkgs = PathBuf::from(&local_app_data)
+                .join("Microsoft")
+                .join("WinGet")
+                .join("Packages");
+            if winget_pkgs.is_dir() {
+                if let Some(found) = find_file_recursive(&winget_pkgs, "ffmpeg.exe", 4) {
+                    ffmpeg_dir = found.parent().map(Path::to_path_buf);
+                    ffmpeg_bin = Some(found);
+                }
+            }
+        }
+    }
+
+    let ffmpeg_str = ffmpeg_bin
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "ffmpeg".to_string());
+
+    let ffprobe_str = resolve_companion_binary("FFPROBE_PATH", "ffprobe", ffmpeg_dir.as_deref());
+    let ffplay_str = resolve_companion_binary("FFPLAY_PATH", "ffplay", ffmpeg_dir.as_deref());
+
+    let location = ffmpeg_dir
+        .as_ref()
+        .filter(|d| d.is_dir())
+        .map(|d| d.to_string_lossy().into_owned())
+        .unwrap_or_else(|| ffmpeg_str.clone());
+
+    (ffmpeg_str, ffprobe_str, ffplay_str, location)
+}
+
+fn resolve_companion_binary(env_key: &str, name: &str, ffmpeg_dir: Option<&Path>) -> String {
+    let bin_name = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    };
+
+    if let Ok(val) = env::var(env_key) {
+        let p = PathBuf::from(val.trim());
+        if !val.trim().is_empty() && p.exists() {
+            return p.to_string_lossy().into_owned();
+        }
+    }
+
+    if let Some(dir) = ffmpeg_dir {
+        let cand = dir.join(&bin_name);
+        if cand.exists() {
+            return cand.to_string_lossy().into_owned();
+        }
+    }
+
+    which::which(name)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| name.to_string())
+}
+
+fn find_file_recursive(dir: &Path, target: &str, max_depth: usize) -> Option<PathBuf> {
+    if max_depth == 0 {
+        return None;
+    }
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() && path.file_name().and_then(|n| n.to_str()) == Some(target) {
+            return Some(path);
+        }
+        if path.is_dir() {
+            if let Some(found) = find_file_recursive(&path, target, max_depth - 1) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
