@@ -139,15 +139,6 @@ pub fn stop_tunnel() {
     }
 }
 
-pub fn is_tunnel_running() -> bool {
-    if let Ok(mut guard) = TUNNEL_CHILD.lock() {
-        if let Some(ref mut child) = *guard {
-            return matches!(child.try_wait(), Ok(None));
-        }
-    }
-    false
-}
-
 fn log_tunnel_line(raw: &str) {
     let line = raw.trim();
     if line.is_empty() {

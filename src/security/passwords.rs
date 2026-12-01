@@ -2,7 +2,9 @@
 //!
 //! Mirrors `security/passwords.py`.
 
+#[cfg(test)]
 use rand::seq::SliceRandom;
+#[cfg(test)]
 use rand::Rng;
 
 /// Hash a plaintext password using bcrypt (`DEFAULT_COST = 12`).
@@ -16,6 +18,7 @@ pub fn verify_password(plain: &str, hashed: &str) -> bool {
 }
 
 /// Generate a cryptographically random password containing upper, lower, digit, and special chars.
+#[cfg(test)]
 pub fn generate_random_password(length: usize) -> String {
     const UPPER: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     const LOWER: &[u8] = b"abcdefghijklmnopqrstuvwxyz";

@@ -17,24 +17,20 @@ pub struct AppConfig {
     pub config_file: PathBuf,
 
     // Paths
-    pub base_dir: PathBuf,
     pub data_dir: PathBuf,
     pub database_path: PathBuf,
     pub templates_dir: PathBuf,
     pub static_dir: PathBuf,
-    pub upload_base: PathBuf,
     pub upload_dir: PathBuf,
     pub quarantine_dir: PathBuf,
 
     // Uploads
-    pub max_upload_size_mb: u64,
     pub max_upload_size_bytes: usize,
 
     // Audio / FFmpeg / Downloader
     pub downloader_proxies: Vec<String>,
     pub ffmpeg_path: String,
     pub ffprobe_path: String,
-    pub ffplay_path: String,
     pub ffmpeg_location: String,
     pub ytdlp_path: String,
     pub spotdl_path: String,
@@ -45,7 +41,6 @@ pub struct AppConfig {
     pub link_expiry_minutes: i64,
 
     // Admin credentials
-    pub admin_secret: String,
     pub super_admin_username: String,
     pub super_admin_password: String,
 
@@ -116,8 +111,7 @@ impl AppConfig {
             .filter(|s| !s.is_empty())
             .collect();
 
-        let (ffmpeg_path, ffprobe_path, ffplay_path, ffmpeg_location) =
-            resolve_ffmpeg_binaries(&base_dir);
+        let (ffmpeg_path, ffprobe_path, ffmpeg_location) = resolve_ffmpeg_binaries(&base_dir);
         let ytdlp_path = resolve_downloader_binary("YTDLP_PATH", "yt-dlp", &base_dir);
         let spotdl_path = resolve_downloader_binary("SPOTDL_PATH", "spotdl", &base_dir);
 
@@ -125,7 +119,6 @@ impl AppConfig {
         let max_requests_per_minute = env_parse("MAX_REQUESTS_PER_MINUTE", 60);
         let link_expiry_minutes = env_parse("LINK_EXPIRY_MINUTES", 10);
 
-        let admin_secret = env_string("ADMIN_SECRET", "");
         let super_admin_username = env_string("SUPER_ADMIN_USERNAME", "admin");
         let super_admin_password = env_string("SUPER_ADMIN_PASSWORD", "");
 
@@ -143,27 +136,22 @@ impl AppConfig {
             web_host,
             web_port,
             config_file,
-            base_dir,
             data_dir,
             database_path,
             templates_dir,
             static_dir,
-            upload_base,
             upload_dir,
             quarantine_dir,
-            max_upload_size_mb,
             max_upload_size_bytes,
             downloader_proxies,
             ffmpeg_path,
             ffprobe_path,
-            ffplay_path,
             ffmpeg_location,
             ytdlp_path,
             spotdl_path,
             session_timeout_minutes,
             max_requests_per_minute,
             link_expiry_minutes,
-            admin_secret,
             super_admin_username,
             super_admin_password,
             cloudflare_tunnel_token,
@@ -225,7 +213,7 @@ fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> T {
         .unwrap_or(default)
 }
 
-fn resolve_ffmpeg_binaries(base_dir: &Path) -> (String, String, String, String) {
+fn resolve_ffmpeg_binaries(base_dir: &Path) -> (String, String, String) {
     let exe_name = |stem: &str| {
         if cfg!(windows) {
             format!("{stem}.exe")
@@ -313,7 +301,6 @@ fn resolve_ffmpeg_binaries(base_dir: &Path) -> (String, String, String, String) 
         .unwrap_or_else(|| "ffmpeg".to_string());
 
     let ffprobe_str = resolve_companion_binary("FFPROBE_PATH", "ffprobe", ffmpeg_dir.as_deref());
-    let ffplay_str = resolve_companion_binary("FFPLAY_PATH", "ffplay", ffmpeg_dir.as_deref());
 
     let location = ffmpeg_dir
         .as_ref()
@@ -321,7 +308,7 @@ fn resolve_ffmpeg_binaries(base_dir: &Path) -> (String, String, String, String) 
         .map(|d| d.to_string_lossy().into_owned())
         .unwrap_or_else(|| ffmpeg_str.clone());
 
-    (ffmpeg_str, ffprobe_str, ffplay_str, location)
+    (ffmpeg_str, ffprobe_str, location)
 }
 
 fn resolve_companion_binary(env_key: &str, name: &str, ffmpeg_dir: Option<&Path>) -> String {

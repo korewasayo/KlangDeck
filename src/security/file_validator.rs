@@ -56,14 +56,6 @@ pub fn sanitize_metadata_value(value: Option<&str>, max_length: usize) -> String
     escaped.chars().take(max_length).collect::<String>().trim().to_string()
 }
 
-pub fn format_duration_seconds(total_seconds: f64) -> String {
-    if !total_seconds.is_finite() || total_seconds < 0.0 {
-        return "0:00".to_string();
-    }
-    let total = total_seconds as u64;
-    format!("{}:{:02}", total / 60, total % 60)
-}
-
 /// Safely extract MP3 tags and duration via `ffprobe`.
 pub fn extract_mp3_metadata(ffprobe_path: &str, file_path: &Path) -> Mp3Metadata {
     if !file_path.exists() {
