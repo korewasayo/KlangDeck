@@ -1,0 +1,501 @@
+//! Axum application factory, shared state, middlewares, and auth helpers.
+//!
+//! Mirrors `web/app.py` and `security/rbac.py` FastAPI dependencies.
+
+use axum::{
+    body::Body,
+    extract::{ConnectInfo, DefaultBodyLimit, Request, State},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
+    routing::get,
+    Json, Router,
+};
+use minijinja::Environment;
+use serde::Serialize;
+use sqlx::SqlitePool;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use tower_http::services::{ServeDir, ServeFile};
+use tracing::{error, warn};
+
+use crate::audio::player::AudioPlayer;
+use crate::config::AppConfig;
+use crate::database::models::add_audit_log;
+use crate::security::auth::safe_log_field;
+use crate::security::client_ip::get_client_ip;
+use crate::security::rate_limiter::RateLimiter;
+use crate::security::rbac::{
+    extract_session_cookie, has_permission, is_role_allowed, AuthenticatedUser,
+};
+use crate::security::tokens::get_session_user;
+use crate::vban_engine::VbanEngine;
+use crate::web::{
+    routes_admin, routes_auth, routes_dj, routes_links, routes_requests, routes_vban,
+};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub config: AppConfig,
+    pub db: SqlitePool,
+    pub vban: Arc<VbanEngine>,
+    pub player: AudioPlayer,
+    pub rate_limiter: Arc<RateLimiter>,
+    pub templates: Arc<Environment<'static>>,
+    pub active_dj: Arc<Mutex<Option<AuthenticatedUser>>>,
+}
+
+impl AppState {
+    pub fn new(
+        config: AppConfig,
+        db: SqlitePool,
+        vban: Arc<VbanEngine>,
+        player: AudioPlayer,
+    ) -> Self {
+        let mut env = Environment::new();
+        env.set_loader(minijinja::path_loader(&config.templates_dir));
+
+        let rate_limiter = Arc::new(RateLimiter::new(
+            config.max_requests_per_minute,
+            60,
+            10_000,
+        ));
+
+        Self {
+            config,
+            db,
+            vban,
+            player,
+            rate_limiter,
+            templates: Arc::new(env),
+            active_dj: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn render_template(
+        &self,
+        name: &str,
+        ctx: minijinja::Value,
+    ) -> Result<Html<String>, ApiError> {
+        let tmpl = self.templates.get_template(name).map_err(|e| {
+            ApiError::internal(format!("Template '{name}' could not be loaded: {e}"))
+        })?;
+        let rendered = tmpl
+            .render(ctx)
+            .map_err(|e| ApiError::internal(format!("Template '{name}' render error: {e}")))?;
+        Ok(Html(rendered))
+    }
+
+    pub async fn current_user(
+        &self,
+        headers: &HeaderMap,
+        peer_ip: Option<IpAddr>,
+    ) -> Result<Option<AuthenticatedUser>, ApiError> {
+        let Some(token) =
+            extract_session_cookie(headers.get(header::COOKIE).and_then(|v| v.to_str().ok()))
+        else {
+            return Ok(None);
+        };
+        let ip = get_client_ip(peer_ip, headers);
+        get_session_user(
+            &self.db,
+            &token,
+            Some(&ip),
+            self.config.session_timeout_minutes,
+        )
+        .await
+        .map_err(|e| ApiError::internal(format!("Session lookup error: {e}")))
+    }
+
+    pub async fn require_auth(
+        &self,
+        headers: &HeaderMap,
+        peer_ip: Option<IpAddr>,
+    ) -> Result<AuthenticatedUser, ApiError> {
+        self.current_user(headers, peer_ip)
+            .await?
+            .ok_or_else(|| ApiError::unauthorized("Authentication required"))
+    }
+
+    pub async fn require_role(
+        &self,
+        headers: &HeaderMap,
+        peer_ip: Option<IpAddr>,
+        roles: &[&str],
+    ) -> Result<AuthenticatedUser, ApiError> {
+        let user = self.require_auth(headers, peer_ip).await?;
+        if !is_role_allowed(&user.role, roles) {
+            return Err(ApiError::forbidden("Insufficient permissions"));
+        }
+        Ok(user)
+    }
+
+    pub async fn require_permission(
+        &self,
+        headers: &HeaderMap,
+        peer_ip: Option<IpAddr>,
+        permission: &str,
+    ) -> Result<AuthenticatedUser, ApiError> {
+        let user = self.require_auth(headers, peer_ip).await?;
+        if !has_permission(&user.role, permission) {
+            return Err(ApiError::forbidden(format!(
+                "Permission '{permission}' required"
+            )));
+        }
+        Ok(user)
+    }
+}
+
+#[derive(Debug)]
+pub struct ApiError {
+    pub status: StatusCode,
+    pub detail: String,
+}
+
+impl ApiError {
+    pub fn bad_request(detail: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            detail: detail.into(),
+        }
+    }
+
+    pub fn unauthorized(detail: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::UNAUTHORIZED,
+            detail: detail.into(),
+        }
+    }
+
+    pub fn forbidden(detail: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            detail: detail.into(),
+        }
+    }
+
+    pub fn not_found(detail: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            detail: detail.into(),
+        }
+    }
+
+    pub fn conflict(detail: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            detail: detail.into(),
+        }
+    }
+
+    pub fn payload_too_large(detail: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::PAYLOAD_TOO_LARGE,
+            detail: detail.into(),
+        }
+    }
+
+    pub fn too_many_requests(detail: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            detail: detail.into(),
+        }
+    }
+
+    pub fn bad_gateway(detail: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_GATEWAY,
+            detail: detail.into(),
+        }
+    }
+
+    pub fn internal(detail: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            detail: detail.into(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ErrorBody {
+    detail: String,
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (
+            self.status,
+            Json(ErrorBody {
+                detail: self.detail,
+            }),
+        )
+            .into_response()
+    }
+}
+
+pub fn peer_ip_from_headers_or_ext(req: &Request) -> Option<IpAddr> {
+    req.extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip())
+}
+
+pub fn peer_ip_from_opt(connect_info: Option<ConnectInfo<SocketAddr>>) -> Option<IpAddr> {
+    connect_info.map(|c| c.0.ip())
+}
+
+#[derive(Serialize)]
+struct HealthResponse {
+    status: &'static str,
+    runtime: &'static str,
+    udp_port: u16,
+    route_groups: usize,
+    db_ok: bool,
+}
+
+pub fn create_application(state: Arc<AppState>) -> Router {
+    let favicon_path = state.config.static_dir.join("favicon.ico");
+    let static_dir = state.config.static_dir.clone();
+    let max_body = (state.config.max_upload_size_bytes + 1024 * 1024).max(64 * 1024 * 1024);
+
+    let mut router = Router::new()
+        .route("/health", get(health_handler))
+        .merge(routes_auth::router())
+        .merge(routes_admin::router())
+        .merge(routes_links::router())
+        .merge(routes_vban::router())
+        .merge(routes_requests::router())
+        .merge(routes_dj::router());
+
+    if favicon_path.is_file() {
+        router = router.route_service("/favicon.ico", ServeFile::new(favicon_path));
+    } else {
+        router = router.route("/favicon.ico", get(|| async { StatusCode::NO_CONTENT }));
+    }
+
+    router = router.nest_service("/static", ServeDir::new(static_dir));
+
+    router
+        .layer(DefaultBodyLimit::max(max_body))
+        .layer(middleware::from_fn(csrf_and_headers_middleware))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            rate_limit_middleware,
+        ))
+        .with_state(state)
+}
+
+async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
+    let db_ok = sqlx::query_scalar::<_, i64>("SELECT 1")
+        .fetch_one(&state.db)
+        .await
+        .is_ok();
+    Json(HealthResponse {
+        status: "ok",
+        runtime: "rust-klangdeck",
+        udp_port: state.config.udp_port,
+        route_groups: state.vban.get_routes().len(),
+        db_ok,
+    })
+}
+
+async fn rate_limit_middleware(
+    State(state): State<Arc<AppState>>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let peer_ip = peer_ip_from_headers_or_ext(&req);
+    let client_ip = get_client_ip(peer_ip, req.headers());
+
+    if !state.rate_limiter.is_allowed(&client_ip) {
+        if state.rate_limiter.should_log_rejection(&client_ip, 10) {
+            let method = req.method().as_str().to_string();
+            let path = req.uri().path().to_string();
+            let ua = req
+                .headers()
+                .get(header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .chars()
+                .take(512)
+                .collect::<String>();
+
+            warn!(
+                "SECURITY_EVENT category=rate_limit ip={} method={} path={} reason=request_limit",
+                safe_log_field(&client_ip, 200),
+                safe_log_field(&method, 200),
+                safe_log_field(&path, 200)
+            );
+
+            let method_trunc: String = method.chars().take(16).collect();
+            let path_trunc: String = path.chars().take(512).collect();
+            if let Err(err) = add_audit_log(
+                &state.db,
+                None,
+                "rate_limit",
+                Some("Request rejected by the IP rate limiter"),
+                Some(&client_ip),
+                Some("security"),
+                Some(&method_trunc),
+                Some(&path_trunc),
+                Some(&ua),
+            )
+            .await
+            {
+                error!("Could not persist rate-limit event: {err}");
+            }
+        }
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Html("Rate limit exceeded. Please wait."),
+        )
+            .into_response();
+    }
+
+    next.run(req).await
+}
+
+async fn csrf_and_headers_middleware(req: Request<Body>, next: Next) -> Response {
+    let method = req.method().clone();
+    if !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        let host = req
+            .headers()
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let origin = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok());
+        let referer = req
+            .headers()
+            .get(header::REFERER)
+            .and_then(|v| v.to_str().ok());
+
+        let mut allowed_origin = true;
+        if let Some(orig) = origin {
+            let trimmed = orig.trim_end_matches('/');
+            allowed_origin =
+                trimmed == format!("http://{host}") || trimmed == format!("https://{host}");
+        } else if let Some(ref_val) = referer {
+            allowed_origin = extract_authority(ref_val).is_some_and(|ref_host| ref_host == host);
+        }
+
+        if !allowed_origin {
+            return (StatusCode::FORBIDDEN, Html("Forbidden: invalid origin.")).into_response();
+        }
+    }
+
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("x-xss-protection"),
+        HeaderValue::from_static("1; mode=block"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("strict-origin-when-cross-origin"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache, must-revalidate, max-age=0"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("camera=(), microphone=(self), geolocation=()"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("cross-origin-resource-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("cross-origin-opener-policy"),
+        HeaderValue::from_static("same-origin"),
+    );
+    headers.insert(
+        header::VARY,
+        HeaderValue::from_static("Origin, Referer"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static(
+            "default-src 'self'; \
+             script-src 'self' 'unsafe-inline' 'unsafe-eval'; \
+             style-src 'self' 'unsafe-inline'; \
+             img-src 'self' data: blob: https:; \
+             media-src 'self' blob:; \
+             connect-src 'self' ws: wss:;",
+        ),
+    );
+    response
+}
+
+fn extract_authority(url_str: &str) -> Option<&str> {
+    let after_scheme = url_str
+        .strip_prefix("http://")
+        .or_else(|| url_str.strip_prefix("https://"))?;
+    Some(after_scheme.split('/').next().unwrap_or(after_scheme))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::db::connect_in_memory;
+    use crate::database::models::init_db;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn health_security_headers_and_csrf_middleware_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::load();
+        cfg.static_dir = dir.path().join("static");
+        cfg.templates_dir = dir.path().join("templates");
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+        let vban = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        let player = AudioPlayer::new(
+            Arc::clone(&vban),
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            6980,
+            vec![],
+        );
+        let state = Arc::new(AppState::new(cfg, pool, vban, player));
+        let app = create_application(state);
+
+        // GET /health includes CSP and hardening headers
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers().get("x-frame-options").unwrap(), "DENY");
+        assert!(res.headers().contains_key("content-security-policy"));
+
+        // Cross-origin POST is rejected by CSRF middleware
+        let csrf_res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/admin/login")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "https://evil.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(csrf_res.status(), StatusCode::FORBIDDEN);
+    }
+}

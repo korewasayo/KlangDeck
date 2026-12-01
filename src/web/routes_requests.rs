@@ -1,0 +1,984 @@
+//! Music request submission, MP3 upload, queue management, player controls,
+//! and HTTP Range / live-stream audio monitoring routes.
+//!
+//! Mirrors `web/routes_requests.py`.
+
+use axum::{
+    body::Body,
+    extract::{ConnectInfo, Form, Multipart, Path, Query, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Redirect, Response},
+    routing::{delete, get, post},
+    Json, Router,
+};
+use minijinja::context;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sqlx::FromRow;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::Path as StdPath;
+use std::process::Stdio;
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::process::Command;
+use tokio_util::io::ReaderStream;
+
+use crate::audio::downloader::{download_audio_task, extract_media_url};
+use crate::database::models::add_audit_log;
+use crate::security::auth::{can_user_upload_for_link, get_ban_status};
+use crate::security::client_ip::get_client_ip;
+use crate::security::file_validator::{
+    extract_mp3_metadata, quarantine_file, sanitize_metadata_value, save_mp3, validate_mp3,
+};
+use crate::web::app::{peer_ip_from_opt, ApiError, AppState};
+
+pub fn router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/request", get(request_page))
+        .route("/api/requests/submit", post(submit_request))
+        .route("/api/requests/upload", post(upload_request))
+        .route("/api/requests/queue", get(get_queue))
+        .route("/admin/api/requests", get(admin_get_requests))
+        .route("/admin/api/requests/:request_id/approve", post(approve_request))
+        .route("/admin/api/requests/:request_id/reject", post(reject_request))
+        .route("/admin/api/requests/:request_id/play", post(play_request))
+        .route("/admin/api/requests/:request_id/stop", post(stop_request))
+        .route(
+            "/admin/api/requests/:request_id/audio",
+            get(stream_audio_request),
+        )
+        .route("/admin/api/player/pause", post(pause_player))
+        .route("/admin/api/player/status", get(player_status))
+        .route("/admin/api/player/volume", post(set_player_volume))
+        .route("/admin/api/player/seek", post(seek_player))
+        .route("/admin/api/player/advance", post(advance_player))
+        .route(
+            "/admin/api/requests/:request_id/toggle_loop",
+            post(toggle_loop),
+        )
+        .route("/admin/api/requests/:request_id", delete(delete_request))
+}
+
+#[derive(Deserialize)]
+struct SubmitRequestForm {
+    title: String,
+    #[serde(default)]
+    artist: String,
+}
+
+#[derive(Deserialize)]
+struct AdminRequestsQuery {
+    status: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RejectPayload {
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct VolumePayload {
+    volume: Option<f32>,
+}
+
+#[derive(Deserialize)]
+struct SeekPayload {
+    time: Option<f64>,
+}
+
+#[derive(Serialize, FromRow)]
+struct QueueItem {
+    id: i64,
+    title: String,
+    artist: Option<String>,
+    duration_seconds: f64,
+    status: String,
+    source_type: String,
+    created_at: String,
+    is_looping: i64,
+    thumbnail_url: Option<String>,
+}
+
+#[derive(Serialize, FromRow)]
+struct AdminRequestItem {
+    id: i64,
+    title: String,
+    artist: Option<String>,
+    status: String,
+    source_type: String,
+    created_at: String,
+    mp3_path: Option<String>,
+    duration_seconds: f64,
+    is_looping: i64,
+    thumbnail_url: Option<String>,
+    source_url: Option<String>,
+    requested_by: Option<String>,
+}
+
+#[derive(FromRow)]
+struct AudioSourceRow {
+    mp3_path: Option<String>,
+    source_url: Option<String>,
+}
+
+#[derive(FromRow)]
+struct AdvanceCandidateRow {
+    id: i64,
+    mp3_path: Option<String>,
+    source_url: Option<String>,
+}
+
+#[derive(FromRow)]
+struct CurrentPlayingRow {
+    id: i64,
+    is_looping: i64,
+}
+
+async fn request_page(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let Some(user) = state
+        .current_user(&headers, peer_ip_from_opt(connect_info))
+        .await?
+    else {
+        return Ok(Redirect::to("/login").into_response());
+    };
+
+    Ok(state
+        .render_template("request_page.html", context!(user => user))?
+        .into_response())
+}
+
+async fn submit_request(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Form(form): Form<SubmitRequestForm>,
+) -> Result<Json<Value>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let user = state
+        .require_permission(&headers, peer, "submit_request")
+        .await?;
+
+    let mut safe_title = sanitize_metadata_value(Some(&form.title), 200);
+    if safe_title.is_empty() {
+        safe_title = "Untitled Song".to_string();
+    }
+    let mut safe_artist = sanitize_metadata_value(Some(&form.artist), 200);
+    if safe_artist.is_empty() {
+        safe_artist = "Unknown Artist".to_string();
+    }
+
+    let res = sqlx::query(
+        "INSERT INTO music_requests (user_id, title, artist, duration_seconds, status, source_type) VALUES (?, ?, ?, 0, 'pending', 'text_request')",
+    )
+    .bind(user.id)
+    .bind(&safe_title)
+    .bind(&safe_artist)
+    .execute(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let request_id = res.last_insert_rowid();
+    let ip = get_client_ip(peer, &headers);
+    let detail = format!("Submitted text request: {safe_title} by {safe_artist}");
+    let _ = add_audit_log(
+        &state.db,
+        Some(user.id),
+        "submit_request",
+        Some(&detail),
+        Some(&ip),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+
+    let pool = state.db.clone();
+    let cfg = state.config.clone();
+    let query_str = form.title;
+    let uid = Some(user.id);
+    tokio::spawn(async move {
+        download_audio_task(pool, cfg, query_str, request_id, uid, ip).await;
+    });
+
+    Ok(Json(json!({
+        "status": "success",
+        "request_id": request_id,
+    })))
+}
+
+async fn upload_request(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Result<Json<Value>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let user = state
+        .require_permission(&headers, peer, "upload_media")
+        .await?;
+    let ip = get_client_ip(peer, &headers);
+
+    if let Some(ban) = get_ban_status(&state.db, Some(user.id), Some(&ip))
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+    {
+        return Err(ApiError::forbidden(format!("Access blocked: {}", ban.reason)));
+    }
+
+    if let Some(link_id) = user.source_link_id {
+        let (can_upload, deny_reason) = can_user_upload_for_link(&state.db, user.id, link_id)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        if !can_upload {
+            return Err(ApiError::too_many_requests(deny_reason));
+        }
+    }
+
+    let mut title = String::new();
+    let mut artist = String::new();
+    let mut filename = String::new();
+    let mut file_data: Option<Vec<u8>> = None;
+
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| ApiError::bad_request(format!("Invalid multipart upload: {e}")))?
+    {
+        let name = field.name().unwrap_or("").to_string();
+        match name.as_str() {
+            "title" => {
+                title = field.text().await.unwrap_or_default();
+            }
+            "artist" => {
+                artist = field.text().await.unwrap_or_default();
+            }
+            "file" => {
+                filename = field.file_name().unwrap_or("upload.mp3").to_string();
+                let bytes = field
+                    .bytes()
+                    .await
+                    .map_err(|e| ApiError::bad_request(format!("Failed reading upload: {e}")))?;
+                file_data = Some(bytes.to_vec());
+            }
+            _ => {}
+        }
+    }
+
+    let file_bytes =
+        file_data.ok_or_else(|| ApiError::bad_request("Missing uploaded MP3 file"))?;
+    if file_bytes.len() > state.config.max_upload_size_bytes {
+        return Err(ApiError::payload_too_large("File too large"));
+    }
+
+    if let Err(err_msg) = validate_mp3(&filename, &file_bytes, state.config.max_upload_size_bytes) {
+        let _ = quarantine_file(&file_bytes, &filename, &err_msg, &state.config.quarantine_dir);
+        return Err(ApiError::bad_request(err_msg));
+    }
+
+    let saved_path = save_mp3(
+        &file_bytes,
+        &state.config.upload_dir,
+        &state.config.ffmpeg_path,
+    )
+    .map_err(ApiError::internal)?;
+
+    let metadata = extract_mp3_metadata(&state.config.ffprobe_path, &saved_path);
+    let mut safe_title = sanitize_metadata_value(Some(&title), 200);
+    if safe_title.is_empty() || safe_title == "Untitled Song" {
+        let meta_title = sanitize_metadata_value(Some(&metadata.title), 200);
+        safe_title = if meta_title.is_empty() {
+            "Untitled Song".to_string()
+        } else {
+            meta_title
+        };
+    }
+
+    let mut safe_artist = sanitize_metadata_value(Some(&artist), 200);
+    if safe_artist.is_empty() || safe_artist == "Unknown Artist" {
+        let meta_artist = sanitize_metadata_value(Some(&metadata.artist), 200);
+        safe_artist = if meta_artist.is_empty() {
+            "Unknown Artist".to_string()
+        } else {
+            meta_artist
+        };
+    }
+
+    let saved_path_str = saved_path.to_string_lossy().into_owned();
+    let res = sqlx::query(
+        "INSERT INTO music_requests (user_id, title, artist, status, source_type, mp3_path, duration_seconds) VALUES (?, ?, ?, 'pending', 'upload', ?, ?)",
+    )
+    .bind(user.id)
+    .bind(&safe_title)
+    .bind(&safe_artist)
+    .bind(&saved_path_str)
+    .bind(metadata.duration)
+    .execute(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let request_id = res.last_insert_rowid();
+    let detail = format!("Uploaded mp3 request: {safe_title} by {safe_artist}");
+    let _ = add_audit_log(
+        &state.db,
+        Some(user.id),
+        "submit_upload",
+        Some(&detail),
+        Some(&ip),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+
+    Ok(Json(json!({
+        "status": "success",
+        "request_id": request_id,
+    })))
+}
+
+async fn get_queue(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<QueueItem>>, ApiError> {
+    state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "view_queue")
+        .await?;
+
+    let rows: Vec<QueueItem> = sqlx::query_as(
+        "SELECT id, title, artist, duration_seconds, status, source_type, created_at, is_looping, thumbnail_url \
+         FROM music_requests WHERE status IN ('pending', 'approved', 'playing') ORDER BY created_at ASC",
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    Ok(Json(rows))
+}
+
+async fn admin_get_requests(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Query(query): Query<AdminRequestsQuery>,
+) -> Result<Json<Vec<AdminRequestItem>>, ApiError> {
+    state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "manage_requests")
+        .await?;
+
+    let rows: Vec<AdminRequestItem> = match query.status.filter(|s| !s.is_empty()) {
+        Some(status) => sqlx::query_as(
+            "SELECT r.id, r.title, r.artist, r.status, r.source_type, r.created_at, r.mp3_path, \
+                    r.duration_seconds, r.is_looping, r.thumbnail_url, r.source_url, \
+                    u.username as requested_by \
+             FROM music_requests r LEFT JOIN users u ON r.user_id = u.id \
+             WHERE r.status = ? ORDER BY r.created_at ASC",
+        )
+        .bind(status)
+        .fetch_all(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?,
+        None => sqlx::query_as(
+            "SELECT r.id, r.title, r.artist, r.status, r.source_type, r.created_at, r.mp3_path, \
+                    r.duration_seconds, r.is_looping, r.thumbnail_url, r.source_url, \
+                    u.username as requested_by \
+             FROM music_requests r LEFT JOIN users u ON r.user_id = u.id \
+             ORDER BY r.created_at ASC",
+        )
+        .fetch_all(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?,
+    };
+
+    Ok(Json(rows))
+}
+
+async fn approve_request(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Path(request_id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let user = state
+        .require_permission(&headers, peer, "manage_requests")
+        .await?;
+
+    sqlx::query(
+        "UPDATE music_requests SET status = 'approved', reviewed_by = ?, reviewed_at = datetime('now') WHERE id = ?",
+    )
+    .bind(user.id)
+    .bind(request_id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let ip = get_client_ip(peer, &headers);
+    let detail = format!("Approved request {request_id}");
+    let _ = add_audit_log(
+        &state.db,
+        Some(user.id),
+        "approve_request",
+        Some(&detail),
+        Some(&ip),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+
+    Ok(Json(json!({"status": "success"})))
+}
+
+async fn reject_request(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Path(request_id): Path<i64>,
+    Json(data): Json<RejectPayload>,
+) -> Result<Json<Value>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let user = state
+        .require_permission(&headers, peer, "manage_requests")
+        .await?;
+
+    let reason = data.reason.unwrap_or_default();
+    sqlx::query(
+        "UPDATE music_requests SET status = 'rejected', reviewed_by = ?, reviewed_at = datetime('now'), reject_reason = ? WHERE id = ?",
+    )
+    .bind(user.id)
+    .bind(&reason)
+    .bind(request_id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let ip = get_client_ip(peer, &headers);
+    let detail = format!("Rejected request {request_id}");
+    let _ = add_audit_log(
+        &state.db,
+        Some(user.id),
+        "reject_request",
+        Some(&detail),
+        Some(&ip),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+
+    Ok(Json(json!({"status": "success"})))
+}
+
+async fn play_request(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Path(request_id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let user = state
+        .require_permission(&headers, peer, "manage_requests")
+        .await?;
+
+    let req: Option<AudioSourceRow> =
+        sqlx::query_as("SELECT mp3_path, source_url FROM music_requests WHERE id = ?")
+            .bind(request_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let req = req.ok_or_else(|| ApiError::not_found("Request not found"))?;
+    let started = if let Some(ref url) = req.source_url.filter(|s| !s.is_empty()) {
+        state.player.play_live(url)
+    } else if let Some(ref path) = req.mp3_path.filter(|s| !s.is_empty()) {
+        state.player.play(path, 0.0)
+    } else {
+        false
+    };
+
+    if !started {
+        return Err(ApiError::bad_request(
+            "This request has no playable audio source",
+        ));
+    }
+
+    sqlx::query("UPDATE music_requests SET status = 'played' WHERE status = 'playing' AND id != ?")
+        .bind(request_id)
+        .execute(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    sqlx::query("UPDATE music_requests SET status = 'playing' WHERE id = ?")
+        .bind(request_id)
+        .execute(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let ip = get_client_ip(peer, &headers);
+    let detail = format!("Playing request {request_id}");
+    let _ = add_audit_log(
+        &state.db,
+        Some(user.id),
+        "play_request",
+        Some(&detail),
+        Some(&ip),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+
+    Ok(Json(json!({"status": "success"})))
+}
+
+async fn stop_request(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Path(request_id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let user = state
+        .require_permission(&headers, peer, "manage_requests")
+        .await?;
+
+    sqlx::query("UPDATE music_requests SET status = 'played' WHERE id = ?")
+        .bind(request_id)
+        .execute(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    state.player.stop();
+
+    let ip = get_client_ip(peer, &headers);
+    let detail = format!("Stopped request {request_id}");
+    let _ = add_audit_log(
+        &state.db,
+        Some(user.id),
+        "stop_request",
+        Some(&detail),
+        Some(&ip),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+
+    Ok(Json(json!({"status": "success"})))
+}
+
+async fn stream_audio_request(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Path(request_id): Path<i64>,
+) -> Result<Response, ApiError> {
+    state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "view_dashboard")
+        .await?;
+
+    let req: Option<AudioSourceRow> =
+        sqlx::query_as("SELECT mp3_path, source_url FROM music_requests WHERE id = ?")
+            .bind(request_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let Some(req) = req else {
+        return Err(ApiError::not_found("Audio file not found"));
+    };
+
+    if let Some(source_url) = req.source_url.filter(|s| !s.is_empty()) {
+        let proxies = state.config.downloader_proxies.clone();
+        let media = tokio::task::spawn_blocking(move || extract_media_url(&source_url, &proxies))
+            .await
+            .map_err(|e| ApiError::bad_gateway(format!("Could not open live audio monitor: {e}")))?
+            .map_err(|e| {
+                ApiError::bad_gateway(format!("Could not open live audio monitor: {e}"))
+            })?;
+
+        let ffmpeg_bin = if state.config.ffmpeg_path.is_empty() {
+            "ffmpeg"
+        } else {
+            &state.config.ffmpeg_path
+        };
+
+        let mut cmd = Command::new(ffmpeg_bin);
+        if !media.http_headers.is_empty() {
+            let hdrs: String = media
+                .http_headers
+                .iter()
+                .map(|(k, v)| format!("{k}: {v}\r\n"))
+                .collect();
+            cmd.args(["-headers", &hdrs]);
+        }
+        cmd.args([
+            "-i",
+            &media.url,
+            "-vn",
+            "-codec:a",
+            "libmp3lame",
+            "-b:a",
+            "128k",
+            "-f",
+            "mp3",
+            "pipe:1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+
+        let mut child = cmd.spawn().map_err(|e| {
+            ApiError::bad_gateway(format!("Could not open live audio monitor: {e}"))
+        })?;
+        let stdout = child.stdout.take().ok_or_else(|| {
+            ApiError::bad_gateway("Could not open live audio monitor: missing stdout")
+        })?;
+
+        // Keep child process alive until stream finishes or drops
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+        });
+
+        let stream = ReaderStream::new(stdout);
+        return Ok((
+            [(header::CONTENT_TYPE, "audio/mpeg")],
+            Body::from_stream(stream),
+        )
+            .into_response());
+    }
+
+    if let Some(mp3_path) = req.mp3_path.filter(|p| StdPath::new(p).exists()) {
+        return range_file_response(&headers, StdPath::new(&mp3_path), "audio/mpeg").await;
+    }
+
+    Err(ApiError::not_found("Audio file not found"))
+}
+
+async fn range_file_response(
+    headers: &HeaderMap,
+    file_path: &StdPath,
+    content_type: &str,
+) -> Result<Response, ApiError> {
+    let meta = tokio::fs::metadata(file_path)
+        .await
+        .map_err(|_| ApiError::not_found("Audio file not found"))?;
+    let file_size = meta.len();
+
+    let range_header = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let mut file = tokio::fs::File::open(file_path)
+        .await
+        .map_err(|_| ApiError::not_found("Audio file not found"))?;
+
+    let Some(range_raw) = range_header else {
+        let stream = ReaderStream::new(file);
+        let mut resp = Body::from_stream(stream).into_response();
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_str(content_type).unwrap(),
+        );
+        resp.headers_mut().insert(
+            header::ACCEPT_RANGES,
+            HeaderValue::from_static("bytes"),
+        );
+        resp.headers_mut().insert(
+            header::CONTENT_LENGTH,
+            HeaderValue::from_str(&file_size.to_string()).unwrap(),
+        );
+        return Ok(resp);
+    };
+
+    let Some((start, end)) = parse_byte_range(range_raw, file_size) else {
+        return Ok((StatusCode::RANGE_NOT_SATISFIABLE, "Range Not Satisfiable").into_response());
+    };
+
+    let chunk_size = end - start + 1;
+    file.seek(std::io::SeekFrom::Start(start))
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let limited = file.take(chunk_size);
+    let stream = ReaderStream::new(limited);
+
+    let mut resp = (StatusCode::PARTIAL_CONTENT, Body::from_stream(stream)).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_RANGE,
+        HeaderValue::from_str(&format!("bytes {start}-{end}/{file_size}")).unwrap(),
+    );
+    resp.headers_mut().insert(
+        header::ACCEPT_RANGES,
+        HeaderValue::from_static("bytes"),
+    );
+    resp.headers_mut().insert(
+        header::CONTENT_LENGTH,
+        HeaderValue::from_str(&chunk_size.to_string()).unwrap(),
+    );
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(content_type).unwrap(),
+    );
+    Ok(resp)
+}
+
+fn parse_byte_range(range_header: &str, file_size: u64) -> Option<(u64, u64)> {
+    if file_size == 0 {
+        return None;
+    }
+    let spec = range_header.strip_prefix("bytes=")?;
+    let (start_str, end_str) = spec.split_once('-')?;
+    let start: u64 = start_str.trim().parse().ok()?;
+    let end: u64 = if end_str.trim().is_empty() {
+        file_size - 1
+    } else {
+        end_str.trim().parse().ok()?
+    };
+    if start >= file_size || end >= file_size || start > end {
+        return None;
+    }
+    Some((start, end))
+}
+
+async fn pause_player(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "manage_requests")
+        .await?;
+    let is_paused = state.player.toggle_pause();
+    Ok(Json(json!({"status": "success", "is_paused": is_paused})))
+}
+
+async fn player_status(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "manage_requests")
+        .await?;
+    let status = state.player.get_status();
+    Ok(Json(serde_json::to_value(status).map_err(|e| ApiError::internal(e.to_string()))?))
+}
+
+async fn set_player_volume(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Json(data): Json<VolumePayload>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "manage_requests")
+        .await?;
+    let vol = data.volume.unwrap_or(0.8);
+    state.player.set_volume(vol);
+    Ok(Json(json!({"status": "success", "volume": state.player.get_status().volume})))
+}
+
+async fn seek_player(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Json(data): Json<SeekPayload>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "manage_requests")
+        .await?;
+    let target = data.time.unwrap_or(0.0);
+    if !state.player.seek(target) {
+        return Err(ApiError::bad_request("Could not seek to that time"));
+    }
+    Ok(Json(json!({"status": "success", "time": target})))
+}
+
+async fn advance_player(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "manage_requests")
+        .await?;
+
+    let current_playing: Option<CurrentPlayingRow> =
+        sqlx::query_as("SELECT id, is_looping FROM music_requests WHERE status = 'playing'")
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    if let Some(ref cur) = current_playing {
+        if cur.is_looping != 0 {
+            sqlx::query(
+                "UPDATE music_requests SET status = 'approved', created_at = datetime('now') WHERE id = ?",
+            )
+            .bind(cur.id)
+            .execute(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        } else {
+            sqlx::query("UPDATE music_requests SET status = 'played' WHERE id = ?")
+                .bind(cur.id)
+                .execute(&state.db)
+                .await
+                .map_err(|e| ApiError::internal(e.to_string()))?;
+        }
+    }
+
+    let mut next_req: Option<AdvanceCandidateRow> = sqlx::query_as(
+        "SELECT id, mp3_path, source_url FROM music_requests WHERE status = 'approved' ORDER BY created_at ASC LIMIT 1",
+    )
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    if next_req.is_none() {
+        if let Some(ref cur) = current_playing {
+            next_req = sqlx::query_as(
+                "SELECT id, mp3_path, source_url FROM music_requests WHERE id > ? AND status != 'rejected' ORDER BY id ASC LIMIT 1",
+            )
+            .bind(cur.id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        }
+    }
+
+    let Some(next) = next_req else {
+        state.player.stop();
+        return Ok(Json(json!({"status": "success", "playing_id": null})));
+    };
+
+    sqlx::query("UPDATE music_requests SET status = 'playing' WHERE id = ?")
+        .bind(next.id)
+        .execute(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let success = if let Some(ref url) = next.source_url.filter(|s| !s.is_empty()) {
+        state.player.play_live(url)
+    } else if let Some(ref path) = next.mp3_path.filter(|s| !s.is_empty()) {
+        state.player.play(path, 0.0)
+    } else {
+        false
+    };
+
+    if !success {
+        let _ = sqlx::query(
+            "UPDATE music_requests SET status = 'rejected', reject_reason = 'Failed to play audio' WHERE id = ?",
+        )
+        .bind(next.id)
+        .execute(&state.db)
+        .await;
+        return Err(ApiError::internal(
+            "Failed to play the next audio file via VBAN.",
+        ));
+    }
+
+    Ok(Json(json!({"status": "success", "playing_id": next.id})))
+}
+
+async fn toggle_loop(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Path(request_id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "manage_requests")
+        .await?;
+
+    let current: Option<i64> =
+        sqlx::query_scalar("SELECT is_looping FROM music_requests WHERE id = ?")
+            .bind(request_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let Some(cur) = current else {
+        return Err(ApiError::not_found("Request not found"));
+    };
+
+    let new_loop_status = if cur == 0 { 1 } else { 0 };
+    sqlx::query("UPDATE music_requests SET is_looping = ? WHERE id = ?")
+        .bind(new_loop_status)
+        .bind(request_id)
+        .execute(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    Ok(Json(json!({"status": "success", "is_looping": new_loop_status})))
+}
+
+async fn delete_request(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Path(request_id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let user = state
+        .require_permission(&headers, peer, "manage_requests")
+        .await?;
+
+    let mp3_path: Option<String> =
+        sqlx::query_scalar("SELECT mp3_path FROM music_requests WHERE id = ?")
+            .bind(request_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+            .flatten();
+
+    if let Some(path) = mp3_path {
+        if StdPath::new(&path).exists() {
+            let _ = fs::remove_file(&path);
+        }
+    }
+
+    sqlx::query("DELETE FROM music_requests WHERE id = ?")
+        .bind(request_id)
+        .execute(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let ip = get_client_ip(peer, &headers);
+    let detail = format!("Deleted request {request_id}");
+    let _ = add_audit_log(
+        &state.db,
+        Some(user.id),
+        "delete_request",
+        Some(&detail),
+        Some(&ip),
+        None,
+        None,
+        None,
+        None,
+    )
+    .await;
+
+    Ok(Json(json!({"status": "success"})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_valid_and_invalid_byte_ranges() {
+        assert_eq!(parse_byte_range("bytes=0-99", 1000), Some((0, 99)));
+        assert_eq!(parse_byte_range("bytes=500-", 1000), Some((500, 999)));
+        assert_eq!(parse_byte_range("bytes=1000-1010", 1000), None);
+        assert_eq!(parse_byte_range("bytes=200-100", 1000), None);
+    }
+}

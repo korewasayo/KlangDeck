@@ -7,6 +7,7 @@ description = "VBAN-Bridge Music Request System (Rust port)"
 [dependencies]
 # Async runtime & web stack (used across upcoming migration steps)
 tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io"] }
 axum = { version = "0.7", features = ["ws", "multipart"] }
 tower-http = { version = "0.5", features = ["fs", "trace"] }
 
@@ -37,3 +38,4 @@ minijinja = { version = "2", features = ["loader"] }
 
 [dev-dependencies]
 tempfile = "3"
+tower = { version = "0.5", features = ["util"] }

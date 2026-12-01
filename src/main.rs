@@ -1,13 +1,8 @@
-//! VBAN-Bridge / KlangDeck Server Entry Point (Rust port — Step 4).
+//! KlangDeck / VBAN-Bridge Server Entry Point (Full Rust Port).
 //!
-//! Current status:
-//! - [x] Config & `.env` loading (`config.rs`)
-//! - [x] VBAN UDP routing engine (`vban_engine.rs`)
-//! - [x] Cloudflare tunnel manager (`tunnel.rs`)
-//! - [x] Database schema & SQLite pool (`database/`)
-//! - [x] Security, RBAC, rate limiter, MP3 validator (`security/`)
-//! - [x] Audio player & downloader (`audio/`)
-//! - [ ] Axum web server, routes, WebSocket DJ mic, MiniJinja templates (`web/`)
+//! Starts the SQLite database, seeds the super admin, launches the VBAN UDP
+//! routing engine, optionally spawns a Cloudflare Tunnel, and serves the Axum
+//! web application (HTML dashboard, REST APIs, and `/ws/dj` live mic WebSocket).
 
 mod audio;
 mod config;
@@ -15,20 +10,21 @@ mod database;
 mod security;
 mod tunnel;
 mod vban_engine;
+mod web;
 
-use axum::{routing::get, Json, Router};
 use clap::Parser;
-use serde::Serialize;
 use std::fs;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tracing::{error, info};
 
+use crate::audio::player::AudioPlayer;
 use crate::config::AppConfig;
 use crate::vban_engine::VbanEngine;
+use crate::web::app::{create_application, AppState};
 
 #[derive(Parser, Debug)]
-#[command(name = "vban-bridge", about = "VBAN-Bridge Music Request System (Rust)")]
+#[command(name = "klangdeck", about = "VBAN-Bridge / KlangDeck Music Request System")]
 struct CliArgs {
     /// Start Cloudflare Tunnel alongside the server
     #[arg(long)]
@@ -37,15 +33,6 @@ struct CliArgs {
     /// Web server port (overrides WEB_PORT)
     #[arg(long)]
     port: Option<u16>,
-}
-
-#[derive(Serialize)]
-struct HealthResponse {
-    status: &'static str,
-    runtime: &'static str,
-    udp_port: u16,
-    route_groups: usize,
-    db_ok: bool,
 }
 
 #[tokio::main]
@@ -92,8 +79,8 @@ async fn main() -> anyhow::Result<()> {
     }
     info!("🎧 VBAN Audio Engine started.");
 
-    // Initialize audio player (stopped on shutdown)
-    let player = audio::player::AudioPlayer::new(
+    // Initialize audio player
+    let player = AudioPlayer::new(
         Arc::clone(&engine),
         cfg.ffmpeg_path.clone(),
         cfg.ffprobe_path.clone(),
@@ -110,40 +97,19 @@ async fn main() -> anyhow::Result<()> {
         info!("🌐 Cloudflare Tunnel starting...");
     }
 
-    // Minimal placeholder HTTP server until `web/` is ported
-    let app_engine = Arc::clone(&engine);
-    let app_db = db_pool.clone();
-    let app_player = player.clone();
-    let udp_port = cfg.udp_port;
-    let app = Router::new().route(
-        "/health",
-        get(move || {
-            let routes_len = app_engine.get_routes().len();
-            let pool = app_db.clone();
-            let _is_playing = app_player.get_status().is_playing;
-            async move {
-                let db_ok = sqlx::query_scalar::<_, i64>("SELECT 1")
-                    .fetch_one(&pool)
-                    .await
-                    .is_ok();
-                Json(HealthResponse {
-                    status: "ok",
-                    runtime: "rust-step4",
-                    udp_port,
-                    route_groups: routes_len,
-                    db_ok,
-                })
-            }
-        }),
-    );
-
     let bind_addr: SocketAddr = format!("{}:{}", cfg.web_host, web_port).parse()?;
-    info!("🌐 Starting Rust server scaffold on http://{bind_addr} (GET /health)");
+    let app_state = Arc::new(AppState::new(cfg, db_pool.clone(), engine, player.clone()));
+    let app = create_application(app_state);
+
+    info!("🌐 Starting KlangDeck Web Dashboard on http://{bind_addr}...");
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
 
     player.stop();
     tunnel::stop_tunnel();
