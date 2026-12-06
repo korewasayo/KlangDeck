@@ -270,5 +270,18 @@
     }
 
     fetchQueue();
-    setInterval(fetchQueue, 5000);
+
+    // Live updates via Server-Sent Events with a slow disconnected fallback
+    let eventSource = null;
+    if (typeof EventSource !== 'undefined') {
+        eventSource = new EventSource('/api/events');
+        eventSource.addEventListener('queue_updated', () => {
+            fetchQueue();
+        });
+    }
+    setInterval(() => {
+        if (!eventSource || eventSource.readyState !== EventSource.OPEN) {
+            fetchQueue();
+        }
+    }, 30000);
 })();

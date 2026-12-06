@@ -109,6 +109,7 @@ async fn main() -> anyhow::Result<()> {
         db_pool.clone(),
         player.clone(),
         Arc::clone(&app_state.advance_lock),
+        app_state.events.clone(),
     );
     let app = create_application(app_state);
 

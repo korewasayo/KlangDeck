@@ -10,14 +10,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Semaphore;
+use tokio::sync::{broadcast, Semaphore};
 use tracing::{error, info, warn};
 
 use crate::config::AppConfig;
 use crate::database::models::add_audit_log;
 use crate::security::file_validator::{extract_mp3_metadata, sanitize_metadata_value, Mp3Metadata};
 use crate::security::tokens::random_urlsafe_token;
-use crate::web::app::DownloadQueueGuard;
+use crate::web::app::{AppEvent, DownloadQueueGuard};
 
 #[derive(Debug, Clone)]
 pub struct ExtractedMedia {
@@ -756,6 +756,7 @@ pub async fn download_audio_task(
     ip: String,
     semaphore: Arc<Semaphore>,
     _queue_guard: DownloadQueueGuard,
+    events: broadcast::Sender<AppEvent>,
 ) {
     let Ok(_permit) = semaphore.acquire_owned().await else {
         return;
@@ -790,6 +791,7 @@ pub async fn download_audio_task(
         Ok(o) => o,
         Err(err) => {
             record_download_failure(&pool, request_id, user_id, &ip, &err).await;
+            let _ = events.send(AppEvent::QueueUpdated);
             return;
         }
     };
@@ -815,6 +817,7 @@ pub async fn download_audio_task(
                 error!("Failed to update live stream request {request_id}: {err}");
             } else {
                 info!("Prepared live stream request {request_id}: {source_url}");
+                let _ = events.send(AppEvent::QueueUpdated);
             }
         }
         DownloadOutcome::File {
@@ -850,6 +853,7 @@ pub async fn download_audio_task(
                 }
                 Ok(_) => {
                     info!("Successfully downloaded request {request_id} to {path_str}");
+                    let _ = events.send(AppEvent::QueueUpdated);
                 }
                 Err(err) => {
                     error!("Failed to update downloaded request {request_id}: {err}");

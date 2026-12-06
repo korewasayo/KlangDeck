@@ -6,12 +6,13 @@
 
 use sqlx::{FromRow, SqlitePool};
 use std::sync::Arc;
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
 use crate::audio::player::AudioPlayer;
+use crate::web::app::AppEvent;
 
 const MAX_AUTO_SKIP_BROKEN: usize = 5;
 
@@ -47,6 +48,7 @@ pub async fn advance_queue(
     db: &SqlitePool,
     player: &AudioPlayer,
     advance_lock: &Mutex<()>,
+    events: &broadcast::Sender<AppEvent>,
     expected_generation: Option<u64>,
     skip_broken: bool,
 ) -> Result<Option<i64>, StationAdvanceError> {
@@ -93,6 +95,8 @@ pub async fn advance_queue(
 
         let Some(next) = next_req else {
             player.stop();
+            let _ = events.send(AppEvent::QueueUpdated);
+            let _ = events.send(AppEvent::PlayerUpdated);
             return Ok(None);
         };
 
@@ -110,6 +114,8 @@ pub async fn advance_queue(
                 .execute(db)
                 .await
                 .map_err(StationAdvanceError::Db)?;
+            let _ = events.send(AppEvent::QueueUpdated);
+            let _ = events.send(AppEvent::PlayerUpdated);
             return Ok(Some(next.id));
         }
 
@@ -119,8 +125,10 @@ pub async fn advance_queue(
         .bind(next.id)
         .execute(db)
         .await;
+        let _ = events.send(AppEvent::QueueUpdated);
 
         if !skip_broken {
+            let _ = events.send(AppEvent::PlayerUpdated);
             return Err(StationAdvanceError::PlaybackFailed {
                 request_id: next.id,
             });
@@ -132,6 +140,8 @@ pub async fn advance_queue(
     }
 
     player.stop();
+    let _ = events.send(AppEvent::QueueUpdated);
+    let _ = events.send(AppEvent::PlayerUpdated);
     Ok(None)
 }
 
@@ -141,6 +151,7 @@ pub fn spawn_station_task(
     db: SqlitePool,
     player: AudioPlayer,
     advance_lock: Arc<Mutex<()>>,
+    events: broadcast::Sender<AppEvent>,
 ) -> JoinHandle<()> {
     let mut rx = player.subscribe_finished();
 
@@ -152,6 +163,7 @@ pub fn spawn_station_task(
                         &db,
                         &player,
                         &advance_lock,
+                        &events,
                         Some(finished.generation),
                         true,
                     )
@@ -171,7 +183,8 @@ pub fn spawn_station_task(
                 Err(RecvError::Lagged(skipped)) => {
                     warn!("Station event listener lagged by {skipped} event(s); reconciling.");
                     if !player.get_status().is_playing {
-                        let _ = advance_queue(&db, &player, &advance_lock, None, true).await;
+                        let _ =
+                            advance_queue(&db, &player, &advance_lock, &events, None, true).await;
                     }
                 }
                 Err(RecvError::Closed) => break,
@@ -232,7 +245,12 @@ mod tests {
         .unwrap()
         .last_insert_rowid();
 
-        let handle = spawn_station_task(pool.clone(), player.clone(), Arc::clone(&lock));
+        let handle = spawn_station_task(
+            pool.clone(),
+            player.clone(),
+            Arc::clone(&lock),
+            broadcast::channel(16).0,
+        );
 
         // Simulate natural track completion with zero browser tabs open
         player.trigger_finished_for_test();
@@ -300,7 +318,8 @@ mod tests {
         player.stop();
         assert_ne!(player.current_generation(), stale_gen);
 
-        let res = advance_queue(&pool, &player, &lock, Some(stale_gen), true)
+        let (events_tx, _) = broadcast::channel(16);
+        let res = advance_queue(&pool, &player, &lock, &events_tx, Some(stale_gen), true)
             .await
             .unwrap();
         assert_eq!(res, None);

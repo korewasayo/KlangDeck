@@ -17,7 +17,7 @@ use std::sync::Arc;
 use crate::database::models::add_audit_log;
 use crate::security::client_ip::get_client_ip;
 use crate::vban_engine::RouteError;
-use crate::web::app::{peer_ip_from_opt, ApiError, AppState};
+use crate::web::app::{peer_ip_from_opt, ApiError, AppEvent, AppState};
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -158,6 +158,7 @@ async fn toggle_route(
                 ua.as_deref(),
             )
             .await;
+            state.emit_event(AppEvent::RoutesUpdated);
             Ok(Json(json!({"status": "success", "new_state": new_state})))
         }
         Err(RouteError::NotFound) => Err(ApiError::not_found("Route not found")),
@@ -196,6 +197,7 @@ async fn delete_route(
                 ua.as_deref(),
             )
             .await;
+            state.emit_event(AppEvent::RoutesUpdated);
             Ok(Json(json!({"status": "success"})))
         }
         Err(RouteError::NotFound) => Err(ApiError::not_found("Route not found")),
@@ -249,6 +251,7 @@ async fn add_route(
                 ua.as_deref(),
             )
             .await;
+            state.emit_event(AppEvent::RoutesUpdated);
             Ok(Redirect::to("/admin/dashboard"))
         }
         Err(RouteError::DuplicateDestination) => {

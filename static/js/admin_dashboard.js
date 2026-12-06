@@ -981,7 +981,11 @@
             if (_playerElapsedInterval) clearInterval(_playerElapsedInterval);
             if (_playerStatusInterval) clearInterval(_playerStatusInterval);
 
-            _playerStatusInterval = setInterval(fetchPlayerStatus, 5000);
+            _playerStatusInterval = setInterval(() => {
+                if (!eventSource || eventSource.readyState !== EventSource.OPEN) {
+                    fetchPlayerStatus();
+                }
+            }, 30000);
 
             _playerElapsedInterval = setInterval(() => {
                 if (!_isPausedState && !isDraggingProgress) {
@@ -1150,12 +1154,32 @@
         }
     });
 
+    // Live updates via Server-Sent Events with a slow disconnected fallback
+    let eventSource = null;
+    if (typeof EventSource !== 'undefined') {
+        eventSource = new EventSource('/api/events');
+        eventSource.addEventListener('queue_updated', () => {
+            fetchQueue();
+        });
+        eventSource.addEventListener('player_updated', () => {
+            fetchPlayerStatus();
+        });
+        eventSource.addEventListener('routes_updated', () => {
+            const activePane = document.querySelector('.tab-pane.active');
+            if (activePane && activePane.id === 'tab-channels') {
+                fetchChannels();
+            }
+        });
+    }
+
     // Init
     fetchQueue();
     setInterval(() => {
-        const activePane = document.querySelector('.tab-pane.active');
-        if (activePane && activePane.id === 'tab-queue') {
-            fetchQueue();
+        if (!eventSource || eventSource.readyState !== EventSource.OPEN) {
+            const activePane = document.querySelector('.tab-pane.active');
+            if (activePane && activePane.id === 'tab-queue') {
+                fetchQueue();
+            }
         }
-    }, 5000);
+    }, 30000);
 })();

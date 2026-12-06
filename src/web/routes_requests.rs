@@ -20,8 +20,9 @@ use std::net::SocketAddr;
 use std::path::Path as StdPath;
 use std::process::Stdio;
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::process::Command;
+use tokio::sync::broadcast::error::RecvError;
 use tokio_util::io::ReaderStream;
 use tracing::warn;
 
@@ -34,11 +35,12 @@ use crate::security::file_validator::{
     extract_mp3_metadata, quarantine_file, sanitize_metadata_value, save_mp3, validate_mp3,
 };
 use crate::security::rbac::has_permission;
-use crate::web::app::{peer_ip_from_opt, ApiError, AppState};
+use crate::web::app::{peer_ip_from_opt, ApiError, AppEvent, AppState};
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/request", get(request_page))
+        .route("/api/events", get(sse_events))
         .route("/api/requests/submit", post(submit_request))
         .route("/api/requests/upload", post(upload_request))
         .route("/api/requests/queue", get(get_queue))
@@ -262,10 +264,23 @@ async fn submit_request(
     let query_str = raw_title;
     let uid = Some(user.id);
     let semaphore = Arc::clone(&state.download_semaphore);
+    let events = state.events.clone();
     tokio::spawn(async move {
-        download_audio_task(pool, cfg, query_str, request_id, uid, ip, semaphore, queue_guard)
-            .await;
+        download_audio_task(
+            pool,
+            cfg,
+            query_str,
+            request_id,
+            uid,
+            ip,
+            semaphore,
+            queue_guard,
+            events,
+        )
+        .await;
     });
+
+    state.emit_event(AppEvent::QueueUpdated);
 
     Ok(Json(json!({
         "status": "success",
@@ -407,10 +422,85 @@ async fn upload_request(
     )
     .await;
 
+    state.emit_event(AppEvent::QueueUpdated);
+
     Ok(Json(json!({
         "status": "success",
         "request_id": request_id,
     })))
+}
+
+async fn sse_events(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let user = state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "view_queue")
+        .await?;
+    let is_staff = has_permission(&user.role, "view_dashboard");
+
+    let mut rx = state.events.subscribe();
+    let (mut writer, reader) = tokio::io::duplex(4096);
+
+    tokio::spawn(async move {
+        if writer.write_all(b": connected\n\n").await.is_err() || writer.flush().await.is_err() {
+            return;
+        }
+        let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(20));
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        keepalive.tick().await; // consume immediate first tick
+
+        loop {
+            tokio::select! {
+                recv = rx.recv() => {
+                    match recv {
+                        Ok(ev) => {
+                            if !is_staff && !matches!(ev, AppEvent::QueueUpdated) {
+                                continue;
+                            }
+                            let payload = serde_json::to_string(&ev)
+                                .unwrap_or_else(|_| r#"{"type":"queue_updated"}"#.to_string());
+                            let frame = format!("event: {}\ndata: {payload}\n\n", ev.event_name());
+                            if writer.write_all(frame.as_bytes()).await.is_err()
+                                || writer.flush().await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(RecvError::Lagged(_)) => {
+                            let frame = "event: queue_updated\ndata: {\"type\":\"queue_updated\"}\n\n";
+                            if writer.write_all(frame.as_bytes()).await.is_err()
+                                || writer.flush().await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(RecvError::Closed) => break,
+                    }
+                }
+                _ = keepalive.tick() => {
+                    if writer.write_all(b": keep-alive\n\n").await.is_err()
+                        || writer.flush().await.is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let stream = ReaderStream::new(reader);
+    let mut resp = Body::from_stream(stream).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    resp.headers_mut().insert(
+        header::HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    Ok(resp)
 }
 
 async fn get_queue(
@@ -518,6 +608,7 @@ async fn approve_request(
     )
     .await;
 
+    state.emit_event(AppEvent::QueueUpdated);
     Ok(Json(json!({"status": "success"})))
 }
 
@@ -573,6 +664,7 @@ async fn reject_request(
     )
     .await;
 
+    state.emit_event(AppEvent::QueueUpdated);
     Ok(Json(json!({"status": "success"})))
 }
 
@@ -637,6 +729,8 @@ async fn play_request(
     )
     .await;
 
+    state.emit_event(AppEvent::QueueUpdated);
+    state.emit_event(AppEvent::PlayerUpdated);
     Ok(Json(json!({"status": "success"})))
 }
 
@@ -675,6 +769,8 @@ async fn stop_request(
     )
     .await;
 
+    state.emit_event(AppEvent::QueueUpdated);
+    state.emit_event(AppEvent::PlayerUpdated);
     Ok(Json(json!({"status": "success"})))
 }
 
@@ -919,6 +1015,7 @@ async fn pause_player(
         .require_permission(&headers, peer_ip_from_opt(connect_info), "manage_requests")
         .await?;
     let is_paused = state.player.toggle_pause();
+    state.emit_event(AppEvent::PlayerUpdated);
     Ok(Json(json!({"status": "success", "is_paused": is_paused})))
 }
 
@@ -945,6 +1042,7 @@ async fn set_player_volume(
         .await?;
     let vol = data.volume.unwrap_or(0.8);
     state.player.set_volume(vol);
+    state.emit_event(AppEvent::PlayerUpdated);
     Ok(Json(json!({"status": "success", "volume": state.player.get_status().volume})))
 }
 
@@ -961,6 +1059,7 @@ async fn seek_player(
     if !state.player.seek(target) {
         return Err(ApiError::bad_request("Could not seek to that time"));
     }
+    state.emit_event(AppEvent::PlayerUpdated);
     Ok(Json(json!({"status": "success", "time": target})))
 }
 
@@ -977,6 +1076,7 @@ async fn advance_player(
         &state.db,
         &state.player,
         &state.advance_lock,
+        &state.events,
         None,
         false,
     )
@@ -1022,6 +1122,7 @@ async fn toggle_loop(
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
 
+    state.emit_event(AppEvent::QueueUpdated);
     Ok(Json(json!({"status": "success", "is_looping": new_loop_status})))
 }
 
@@ -1071,6 +1172,7 @@ async fn delete_request(
     )
     .await;
 
+    state.emit_event(AppEvent::QueueUpdated);
     Ok(Json(json!({"status": "success"})))
 }
 
@@ -1527,5 +1629,132 @@ mod tests {
                 .unwrap();
         assert_eq!(status, "rejected");
         assert!(path.is_none());
+    }
+
+    #[tokio::test]
+    async fn sse_events_requires_auth_and_filters_admin_only_events() {
+        use axum::body::HttpBody;
+        use std::pin::Pin;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::load();
+        cfg.static_dir = dir.path().join("static");
+        cfg.templates_dir = dir.path().join("templates");
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+        seed_super_admin(&pool, "admin", "hash").await.unwrap();
+
+        let admin_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let guest_id = sqlx::query(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('sse_guest', '', 'guest', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        let admin_token = generate_session_token(&pool, admin_id, "unknown", 30)
+            .await
+            .unwrap();
+        let guest_token = generate_session_token(&pool, guest_id, "unknown", 30)
+            .await
+            .unwrap();
+
+        let vban = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        let player = AudioPlayer::new(
+            Arc::clone(&vban),
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            6980,
+            vec![],
+        );
+        let state = Arc::new(AppState::new(cfg, pool, vban, player));
+        let app = create_application(Arc::clone(&state));
+
+        // 1. Unauthenticated SSE request is rejected with 401
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/events")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Helper to read the next data frame from an Axum Body with a timeout
+        async fn next_chunk(body: &mut Body) -> String {
+            let frame = tokio::time::timeout(
+                Duration::from_secs(2),
+                std::future::poll_fn(|cx| Pin::new(&mut *body).poll_frame(cx)),
+            )
+            .await
+            .expect("timed out waiting for SSE chunk")
+            .expect("stream ended unexpectedly")
+            .expect("frame error");
+            let data = frame.into_data().expect("expected data frame");
+            String::from_utf8(data.to_vec()).unwrap()
+        }
+
+        // 2. Guest connects: receives ': connected', skips admin-only RoutesUpdated, receives QueueUpdated
+        let guest_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/events")
+                    .header(header::COOKIE, format!("session_token={guest_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(guest_resp.status(), StatusCode::OK);
+        assert!(guest_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("text/event-stream"));
+        assert_eq!(
+            guest_resp.headers().get("x-accel-buffering").unwrap(),
+            "no"
+        );
+        let mut guest_body = guest_resp.into_body();
+        let hello = next_chunk(&mut guest_body).await;
+        assert!(hello.contains(": connected"));
+
+        // Emit admin-only event first, then public QueueUpdated
+        state.emit_event(AppEvent::RoutesUpdated);
+        state.emit_event(AppEvent::QueueUpdated);
+
+        let guest_ev = next_chunk(&mut guest_body).await;
+        assert!(!guest_ev.contains("routes_updated"));
+        assert!(guest_ev.contains("event: queue_updated"));
+
+        // 3. Admin connects and receives admin-only RoutesUpdated
+        let admin_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/events")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admin_resp.status(), StatusCode::OK);
+        let mut admin_body = admin_resp.into_body();
+        let _ = next_chunk(&mut admin_body).await; // : connected
+        state.emit_event(AppEvent::RoutesUpdated);
+        let admin_ev = next_chunk(&mut admin_body).await;
+        assert!(admin_ev.contains("event: routes_updated"));
     }
 }

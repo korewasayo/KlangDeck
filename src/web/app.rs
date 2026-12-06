@@ -17,7 +17,7 @@ use sqlx::SqlitePool;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::sync::{broadcast, Mutex as AsyncMutex, Semaphore};
 use tower_http::services::{ServeDir, ServeFile};
 use tracing::{error, warn};
 
@@ -35,6 +35,28 @@ use crate::vban_engine::VbanEngine;
 use crate::web::{
     routes_admin, routes_auth, routes_dj, routes_links, routes_requests, routes_vban,
 };
+
+/// Real-time notification signals fanned out to connected SSE clients.
+///
+/// Payloads intentionally carry only event types (no titles or sensitive data);
+/// clients re-fetch their own role-filtered API endpoints on notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AppEvent {
+    QueueUpdated,
+    PlayerUpdated,
+    RoutesUpdated,
+}
+
+impl AppEvent {
+    pub fn event_name(self) -> &'static str {
+        match self {
+            Self::QueueUpdated => "queue_updated",
+            Self::PlayerUpdated => "player_updated",
+            Self::RoutesUpdated => "routes_updated",
+        }
+    }
+}
 
 /// RAII guard tracking an active or queued background download task.
 pub struct DownloadQueueGuard {
@@ -59,6 +81,7 @@ pub struct AppState {
     pub download_semaphore: Arc<Semaphore>,
     pub queued_downloads: Arc<AtomicUsize>,
     pub advance_lock: Arc<AsyncMutex<()>>,
+    pub events: broadcast::Sender<AppEvent>,
 }
 
 impl AppState {
@@ -77,6 +100,7 @@ impl AppState {
             10_000,
         ));
         let download_semaphore = Arc::new(Semaphore::new(config.max_concurrent_downloads.max(1)));
+        let (events, _) = broadcast::channel(64);
 
         Self {
             config,
@@ -89,7 +113,13 @@ impl AppState {
             download_semaphore,
             queued_downloads: Arc::new(AtomicUsize::new(0)),
             advance_lock: Arc::new(AsyncMutex::new(())),
+            events,
         }
+    }
+
+    /// Broadcast a live notification to all connected SSE clients (non-blocking).
+    pub fn emit_event(&self, event: AppEvent) {
+        let _ = self.events.send(event);
     }
 
     /// Reserve a slot in the bounded background download queue (capacity = `4 * max_concurrent_downloads`).
