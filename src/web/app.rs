@@ -748,6 +748,7 @@ mod tests {
             "/static/js/admin_dashboard.js",
             "/static/js/request_page.js",
             "/static/js/dj_live.js",
+            "/static/js/dj_pcm_processor.js",
         ] {
             let res = app
                 .clone()

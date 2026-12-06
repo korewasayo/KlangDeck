@@ -11,7 +11,7 @@
     let ws = null;
     let audioCtx = null;
     let micStream = null;
-    let scriptNode = null;
+    let captureNode = null;
     let analyser = null;
     let gainNode = null;
     let isStreaming = false;
@@ -83,22 +83,42 @@
             analyser = audioCtx.createAnalyser();
             analyser.fftSize = 256;
 
-            // ScriptProcessor to capture raw PCM (256 samples × 2 channels = 1024 bytes)
-            const createScriptProcessor = audioCtx.createScriptProcessor || audioCtx.createJavaScriptNode;
-            if (!createScriptProcessor) {
-                throw new Error('Web Audio ScriptProcessor is not supported in this browser.');
+            // Capture raw stereo s16le PCM via AudioWorklet (with legacy ScriptProcessor fallback)
+            if (audioCtx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
+                await audioCtx.audioWorklet.addModule('/static/js/dj_pcm_processor.js');
+                captureNode = new AudioWorkletNode(audioCtx, 'pcm-capture-processor', {
+                    numberOfInputs: 1,
+                    numberOfOutputs: 1,
+                    channelCount: 2,
+                    channelCountMode: 'explicit',
+                });
+                captureNode.port.onmessage = (event) => {
+                    if (!isStreaming || !ws || ws.readyState !== WebSocket.OPEN) return;
+                    const payload = event.data;
+                    if (payload && payload.buffer) {
+                        ws.send(payload.buffer);
+                    }
+                    if (payload && typeof payload.rms === 'number') {
+                        updateLevelMeterFromRms(payload.rms);
+                    }
+                };
+            } else {
+                const createScriptProcessor = audioCtx.createScriptProcessor || audioCtx.createJavaScriptNode;
+                if (!createScriptProcessor) {
+                    throw new Error('Neither AudioWorklet nor ScriptProcessor is supported in this browser.');
+                }
+                captureNode = createScriptProcessor.call(audioCtx, 256, 2, 2);
+                captureNode.onaudioprocess = onAudioProcess;
             }
-            scriptNode = createScriptProcessor.call(audioCtx, 256, 2, 2);
-            scriptNode.onaudioprocess = onAudioProcess;
 
-            // Connect: source -> gain -> analyser -> scriptNode -> muteNode -> destination
+            // Connect: source -> gain -> analyser -> captureNode -> muteNode -> destination
             const muteNode = audioCtx.createGain();
             muteNode.gain.value = 0;
 
             source.connect(gainNode);
             gainNode.connect(analyser);
-            analyser.connect(scriptNode);
-            scriptNode.connect(muteNode);
+            analyser.connect(captureNode);
+            captureNode.connect(muteNode);
             muteNode.connect(audioCtx.destination);
 
             // 3. Open WebSocket
@@ -165,14 +185,25 @@
     function stopStream() {
         isStreaming = false;
 
-        if (ws && ws.readyState <= WebSocket.OPEN) {
-            ws.close();
+        if (ws) {
+            ws.onclose = null;
+            ws.onerror = null;
+            if (ws.readyState <= WebSocket.OPEN) {
+                ws.close();
+            }
+            ws = null;
         }
-        ws = null;
 
-        if (scriptNode) {
-            scriptNode.disconnect();
-            scriptNode = null;
+        if (captureNode) {
+            if (captureNode.port) {
+                captureNode.port.onmessage = null;
+                captureNode.port.close();
+            }
+            if ('onaudioprocess' in captureNode) {
+                captureNode.onaudioprocess = null;
+            }
+            captureNode.disconnect();
+            captureNode = null;
         }
         if (gainNode) {
             gainNode.disconnect();
@@ -192,7 +223,9 @@
         }
 
         clearInterval(durationTimer);
+        durationTimer = null;
         cancelAnimationFrame(animFrameId);
+        animFrameId = null;
         setUI(false);
     }
 
@@ -237,7 +270,10 @@
         for (let i = 0; i < channelData.length; i++) {
             sum += channelData[i] * channelData[i];
         }
-        const rms = Math.sqrt(sum / channelData.length);
+        updateLevelMeterFromRms(Math.sqrt(sum / channelData.length));
+    }
+
+    function updateLevelMeterFromRms(rms) {
         const db = 20 * Math.log10(Math.max(rms, 1e-10));
         const pct = Math.min(100, Math.max(0, ((db + 60) / 60) * 100));
 
