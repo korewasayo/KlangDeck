@@ -4,8 +4,8 @@
 
 use axum::{
     extract::{ConnectInfo, Path, Query, State},
-    http::HeaderMap,
-    response::Html,
+    http::{header, HeaderMap, HeaderValue},
+    response::{Html, IntoResponse, Response},
     routing::{delete, get, patch, post},
     Json, Router,
 };
@@ -116,10 +116,17 @@ struct PasswordPayload {
 }
 
 #[derive(Deserialize)]
+struct UsersQuery {
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+#[derive(Deserialize)]
 struct AuditQuery {
     category: Option<String>,
     search: Option<String>,
     limit: Option<i64>,
+    offset: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -153,16 +160,36 @@ async fn get_users(
     State(state): State<Arc<AppState>>,
     connect_info: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
-) -> Result<Json<Vec<UserSummary>>, ApiError> {
+    Query(query): Query<UsersQuery>,
+) -> Result<Response, ApiError> {
     state
         .require_permission(&headers, peer_ip_from_opt(connect_info), "manage_users")
         .await?;
-    let rows: Vec<UserSummary> =
-        sqlx::query_as("SELECT id, username, role, is_active, created_at FROM users")
-            .fetch_all(&state.db)
-            .await
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-    Ok(Json(rows))
+
+    let limit = query.limit.unwrap_or(200).clamp(1, 500);
+    let offset = query.offset.unwrap_or(0).max(0);
+
+    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM users")
+        .fetch_one(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let rows: Vec<UserSummary> = sqlx::query_as(
+        "SELECT id, username, role, is_active, created_at FROM users \
+         ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+    )
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let mut resp = Json(rows).into_response();
+    if let Ok(val) = HeaderValue::from_str(&total.to_string()) {
+        resp.headers_mut()
+            .insert(header::HeaderName::from_static("x-total-count"), val);
+    }
+    Ok(resp)
 }
 
 async fn create_user(
@@ -349,7 +376,7 @@ async fn get_audit_log(
     connect_info: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Query(query): Query<AuditQuery>,
-) -> Result<Json<Vec<AuditLogJoinRow>>, ApiError> {
+) -> Result<Response, ApiError> {
     state
         .require_role(&headers, peer_ip_from_opt(connect_info), &["admin", "super_admin"])
         .await?;
@@ -372,40 +399,59 @@ async fn get_audit_log(
         .take(128)
         .collect();
     let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    let offset = query.offset.unwrap_or(0).max(0);
+
+    fn push_audit_filters(
+        qb: &mut QueryBuilder<'_, Sqlite>,
+        category: &str,
+        search: &str,
+    ) {
+        let mut has_where = false;
+        if !category.is_empty() {
+            qb.push("WHERE a.category = ");
+            qb.push_bind(category.to_string());
+            has_where = true;
+        }
+
+        if !search.is_empty() {
+            let pattern = format!("%{search}%");
+            qb.push(if has_where { " AND (" } else { "WHERE (" });
+            qb.push("u.username LIKE ");
+            qb.push_bind(pattern.clone());
+            qb.push(" OR a.action LIKE ");
+            qb.push_bind(pattern.clone());
+            qb.push(" OR a.details LIKE ");
+            qb.push_bind(pattern.clone());
+            qb.push(" OR a.ip_address LIKE ");
+            qb.push_bind(pattern.clone());
+            qb.push(" OR a.request_path LIKE ");
+            qb.push_bind(pattern.clone());
+            qb.push(" OR a.user_agent LIKE ");
+            qb.push_bind(pattern);
+            qb.push(")");
+        }
+    }
+
+    let mut count_qb: QueryBuilder<Sqlite> =
+        QueryBuilder::new("SELECT COUNT(*) FROM audit_log a LEFT JOIN users u ON a.user_id = u.id ");
+    push_audit_filters(&mut count_qb, &category, &search);
+    let total: i64 = count_qb
+        .build_query_scalar()
+        .fetch_one(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
 
     let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
         "SELECT a.id, a.user_id, u.username, a.category, a.action, a.details, \
          a.ip_address, a.request_method, a.request_path, a.user_agent, a.timestamp \
          FROM audit_log a LEFT JOIN users u ON a.user_id = u.id ",
     );
+    push_audit_filters(&mut qb, &category, &search);
 
-    let mut has_where = false;
-    if !category.is_empty() {
-        qb.push("WHERE a.category = ");
-        qb.push_bind(category);
-        has_where = true;
-    }
-
-    if !search.is_empty() {
-        let pattern = format!("%{search}%");
-        qb.push(if has_where { " AND (" } else { "WHERE (" });
-        qb.push("u.username LIKE ");
-        qb.push_bind(pattern.clone());
-        qb.push(" OR a.action LIKE ");
-        qb.push_bind(pattern.clone());
-        qb.push(" OR a.details LIKE ");
-        qb.push_bind(pattern.clone());
-        qb.push(" OR a.ip_address LIKE ");
-        qb.push_bind(pattern.clone());
-        qb.push(" OR a.request_path LIKE ");
-        qb.push_bind(pattern.clone());
-        qb.push(" OR a.user_agent LIKE ");
-        qb.push_bind(pattern);
-        qb.push(")");
-    }
-
-    qb.push(" ORDER BY a.timestamp DESC LIMIT ");
+    qb.push(" ORDER BY a.timestamp DESC, a.id DESC LIMIT ");
     qb.push_bind(limit);
+    qb.push(" OFFSET ");
+    qb.push_bind(offset);
 
     let rows: Vec<AuditLogJoinRow> = qb
         .build_query_as()
@@ -413,7 +459,12 @@ async fn get_audit_log(
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
 
-    Ok(Json(rows))
+    let mut resp = Json(rows).into_response();
+    if let Ok(val) = HeaderValue::from_str(&total.to_string()) {
+        resp.headers_mut()
+            .insert(header::HeaderName::from_static("x-total-count"), val);
+    }
+    Ok(resp)
 }
 
 async fn get_bans(
@@ -612,4 +663,124 @@ async fn ban_ip(
         "status": "success",
         "ban": {"id": ban_id, "reason": reason, "banned_until": banned_until},
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    use crate::audio::player::AudioPlayer;
+    use crate::config::AppConfig;
+    use crate::database::db::connect_in_memory;
+    use crate::database::models::{init_db, seed_super_admin};
+    use crate::security::tokens::generate_session_token;
+    use crate::vban_engine::VbanEngine;
+    use crate::web::app::create_application;
+
+    async fn build_admin_test_app() -> (Router, sqlx::SqlitePool, String, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::load();
+        cfg.static_dir = dir.path().join("static");
+        cfg.templates_dir = dir.path().join("templates");
+        let _ = std::fs::create_dir_all(&cfg.static_dir);
+        let _ = std::fs::create_dir_all(&cfg.templates_dir);
+
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+        seed_super_admin(&pool, "admin", "hash").await.unwrap();
+        let admin_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let token = generate_session_token(&pool, admin_id, "unknown", 30)
+            .await
+            .unwrap();
+
+        let vban = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        let player = AudioPlayer::new(
+            Arc::clone(&vban),
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            6980,
+            vec![],
+        );
+        let state = Arc::new(AppState::new(cfg, pool.clone(), vban, player));
+        (create_application(state), pool, token, dir)
+    }
+
+    #[tokio::test]
+    async fn admin_users_and_audit_log_support_pagination_and_total_count() {
+        let (app, pool, token, _dir) = build_admin_test_app().await;
+
+        for idx in 1..=4 {
+            sqlx::query(
+                "INSERT INTO users (username, password_hash, role) VALUES (?, 'hash', 'user')",
+            )
+            .bind(format!("member_{idx}"))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            add_audit_log(
+                &pool,
+                None,
+                &format!("server_event_{idx}"),
+                Some("detail"),
+                Some("127.0.0.1"),
+                Some("system"),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+
+        // Users pagination: total = 5 (admin + 4 members)
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/api/users?limit=2&offset=1")
+                    .header(header::COOKIE, format!("session_token={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers().get("x-total-count").unwrap(), "5");
+        let body = axum::body::to_bytes(res.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let users: Vec<Value> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(users.len(), 2);
+        assert_eq!(users[0]["username"], "member_3");
+        assert_eq!(users[1]["username"], "member_2");
+
+        // Audit log pagination: total = 4 system entries
+        let res_audit = app
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/api/audit-log?category=system&limit=2&offset=2")
+                    .header(header::COOKIE, format!("session_token={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_audit.status(), StatusCode::OK);
+        assert_eq!(res_audit.headers().get("x-total-count").unwrap(), "4");
+        let body = axum::body::to_bytes(res_audit.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let audits: Vec<Value> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(audits.len(), 2);
+        assert_eq!(audits[0]["action"], "server_event_2");
+        assert_eq!(audits[1]["action"], "server_event_1");
+    }
 }

@@ -396,6 +396,15 @@ async fn rate_limit_middleware(
     req: Request<Body>,
     next: Next,
 ) -> Response {
+    let path = req.uri().path();
+    if path == "/static"
+        || path.starts_with("/static/")
+        || path == "/favicon.ico"
+        || path == "/health"
+    {
+        return next.run(req).await;
+    }
+
     let peer_ip = peer_ip_from_headers_or_ext(&req);
     let client_ip = get_client_ip(peer_ip, req.headers());
 
@@ -757,5 +766,85 @@ mod tests {
                 .unwrap();
             assert_eq!(res.status(), StatusCode::OK, "expected 200 for {path}");
         }
+    }
+
+    #[tokio::test]
+    async fn rate_limit_exempts_static_assets_and_health_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::load();
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        cfg.static_dir = manifest_dir.join("static");
+        cfg.templates_dir = manifest_dir.join("templates");
+        cfg.max_requests_per_minute = 2;
+
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+        let vban = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        let player = AudioPlayer::new(
+            Arc::clone(&vban),
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            6980,
+            vec![],
+        );
+        let state = Arc::new(AppState::new(cfg, pool, vban, player));
+        let app = create_application(state);
+
+        // Repeated static asset, favicon, and health probes never consume rate-limit quota
+        for _ in 0..5 {
+            for exempt_uri in ["/static/js/admin_dashboard.js", "/health", "/favicon.ico"] {
+                let res = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(exempt_uri)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(
+                    res.status().is_success(),
+                    "expected exempt URI {exempt_uri} to succeed, got {}",
+                    res.status()
+                );
+            }
+        }
+
+        // Dynamic endpoints still enforce max_requests_per_minute = 2
+        for attempt in 0..2 {
+            let res = app
+                .clone()
+                .oneshot(Request::builder().uri("/login").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::OK,
+                "request {} within quota should succeed",
+                attempt + 1
+            );
+        }
+
+        let throttled = app
+            .clone()
+            .oneshot(Request::builder().uri("/login").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Even while throttled on dynamic routes, static assets and /health remain accessible
+        let static_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/static/js/admin_dashboard.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(static_res.status(), StatusCode::OK);
     }
 }

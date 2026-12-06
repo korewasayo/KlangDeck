@@ -79,6 +79,8 @@ struct SubmitRequestForm {
 #[derive(Deserialize)]
 struct AdminRequestsQuery {
     status: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -541,36 +543,65 @@ async fn admin_get_requests(
     connect_info: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Query(query): Query<AdminRequestsQuery>,
-) -> Result<Json<Vec<AdminRequestItem>>, ApiError> {
+) -> Result<Response, ApiError> {
     state
         .require_permission(&headers, peer_ip_from_opt(connect_info), "manage_requests")
         .await?;
 
-    let rows: Vec<AdminRequestItem> = match query.status.filter(|s| !s.is_empty()) {
-        Some(status) => sqlx::query_as(
-            "SELECT r.id, r.title, r.artist, r.status, r.source_type, r.created_at, r.mp3_path, \
-                    r.duration_seconds, r.is_looping, r.thumbnail_url, r.source_url, \
-                    u.username as requested_by \
-             FROM music_requests r LEFT JOIN users u ON r.user_id = u.id \
-             WHERE r.status = ? ORDER BY r.created_at ASC",
-        )
-        .bind(status)
-        .fetch_all(&state.db)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?,
-        None => sqlx::query_as(
-            "SELECT r.id, r.title, r.artist, r.status, r.source_type, r.created_at, r.mp3_path, \
-                    r.duration_seconds, r.is_looping, r.thumbnail_url, r.source_url, \
-                    u.username as requested_by \
-             FROM music_requests r LEFT JOIN users u ON r.user_id = u.id \
-             ORDER BY r.created_at ASC",
-        )
-        .fetch_all(&state.db)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?,
+    let limit = query.limit.unwrap_or(200).clamp(1, 500);
+    let offset = query.offset.unwrap_or(0).max(0);
+    let status = query.status.filter(|s| !s.is_empty());
+
+    let (total, rows): (i64, Vec<AdminRequestItem>) = match status {
+        Some(status) => {
+            let total: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM music_requests WHERE status = ?")
+                    .bind(&status)
+                    .fetch_one(&state.db)
+                    .await
+                    .map_err(|e| ApiError::internal(e.to_string()))?;
+            let rows = sqlx::query_as(
+                "SELECT r.id, r.title, r.artist, r.status, r.source_type, r.created_at, r.mp3_path, \
+                        r.duration_seconds, r.is_looping, r.thumbnail_url, r.source_url, \
+                        u.username as requested_by \
+                 FROM music_requests r LEFT JOIN users u ON r.user_id = u.id \
+                 WHERE r.status = ? ORDER BY r.created_at ASC, r.id ASC LIMIT ? OFFSET ?",
+            )
+            .bind(&status)
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+            (total, rows)
+        }
+        None => {
+            let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM music_requests")
+                .fetch_one(&state.db)
+                .await
+                .map_err(|e| ApiError::internal(e.to_string()))?;
+            let rows = sqlx::query_as(
+                "SELECT r.id, r.title, r.artist, r.status, r.source_type, r.created_at, r.mp3_path, \
+                        r.duration_seconds, r.is_looping, r.thumbnail_url, r.source_url, \
+                        u.username as requested_by \
+                 FROM music_requests r LEFT JOIN users u ON r.user_id = u.id \
+                 ORDER BY r.created_at ASC, r.id ASC LIMIT ? OFFSET ?",
+            )
+            .bind(limit)
+            .bind(offset)
+            .fetch_all(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+            (total, rows)
+        }
     };
 
-    Ok(Json(rows))
+    let mut resp = Json(rows).into_response();
+    if let Ok(val) = HeaderValue::from_str(&total.to_string()) {
+        resp.headers_mut()
+            .insert(header::HeaderName::from_static("x-total-count"), val);
+    }
+    Ok(resp)
 }
 
 async fn approve_request(
@@ -1756,5 +1787,91 @@ mod tests {
         state.emit_event(AppEvent::RoutesUpdated);
         let admin_ev = next_chunk(&mut admin_body).await;
         assert!(admin_ev.contains("event: routes_updated"));
+    }
+
+    #[tokio::test]
+    async fn admin_requests_supports_pagination_and_total_count_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::load();
+        cfg.static_dir = dir.path().join("static");
+        cfg.templates_dir = dir.path().join("templates");
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+        seed_super_admin(&pool, "admin", "hash").await.unwrap();
+
+        let admin_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let admin_token = generate_session_token(&pool, admin_id, "unknown", 30)
+            .await
+            .unwrap();
+
+        let vban = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        let player = AudioPlayer::new(
+            Arc::clone(&vban),
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            6980,
+            vec![],
+        );
+        let state = Arc::new(AppState::new(cfg, pool.clone(), vban, player));
+        let app = create_application(state);
+
+        for idx in 1..=5 {
+            let status = if idx <= 3 { "approved" } else { "pending" };
+            sqlx::query(
+                "INSERT INTO music_requests (user_id, title, artist, status, source_type) VALUES (?, ?, 'Artist', ?, 'text_request')",
+            )
+            .bind(admin_id)
+            .bind(format!("Track {idx}"))
+            .bind(status)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        // Page 2 with limit=2, offset=2 across all 5 requests
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/api/requests?limit=2&offset=2")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers().get("x-total-count").unwrap(), "5");
+        let body = axum::body::to_bytes(res.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let rows: Vec<Value> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["title"], "Track 3");
+        assert_eq!(rows[1]["title"], "Track 4");
+
+        // Status filter + clamping negative offset and 0 limit
+        let res_filtered = app
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/api/requests?status=approved&limit=0&offset=-5")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_filtered.status(), StatusCode::OK);
+        assert_eq!(res_filtered.headers().get("x-total-count").unwrap(), "3");
+        let body = axum::body::to_bytes(res_filtered.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let rows: Vec<Value> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["title"], "Track 1");
     }
 }
