@@ -65,6 +65,10 @@ async fn main() -> anyhow::Result<()> {
     database::models::init_db(&db_pool).await?;
     let pw_hash = security::passwords::hash_password(&cfg.super_admin_password)?;
     database::models::seed_super_admin(&db_pool, &cfg.super_admin_username, &pw_hash).await?;
+    // Clear any stale 'playing' state left behind by an unclean previous shutdown
+    let _ = sqlx::query("UPDATE music_requests SET status = 'played' WHERE status = 'playing'")
+        .execute(&db_pool)
+        .await;
     info!("👑 Super admin '{}' ready.", cfg.super_admin_username);
 
     // Start VBAN UDP engine in a dedicated OS thread
@@ -101,6 +105,11 @@ async fn main() -> anyhow::Result<()> {
 
     let bind_addr: SocketAddr = format!("{}:{}", cfg.web_host, web_port).parse()?;
     let app_state = Arc::new(AppState::new(cfg, db_pool.clone(), engine, player.clone()));
+    let station_handle = audio::station::spawn_station_task(
+        db_pool.clone(),
+        player.clone(),
+        Arc::clone(&app_state.advance_lock),
+    );
     let app = create_application(app_state);
 
     info!("🌐 Starting KlangDeck Web Dashboard on http://{bind_addr}...");
@@ -113,6 +122,7 @@ async fn main() -> anyhow::Result<()> {
     .with_graceful_shutdown(shutdown_signal())
     .await?;
 
+    station_handle.abort();
     player.stop();
     tunnel::stop_tunnel();
     db_pool.close().await;

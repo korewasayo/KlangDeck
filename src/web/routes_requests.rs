@@ -26,6 +26,7 @@ use tokio_util::io::ReaderStream;
 use tracing::warn;
 
 use crate::audio::downloader::{download_audio_task, extract_media_url, validate_download_query};
+use crate::audio::station::{advance_queue, StationAdvanceError};
 use crate::database::models::add_audit_log;
 use crate::security::auth::{check_user_link_quota, get_ban_status, LinkQuotaCheck};
 use crate::security::client_ip::get_client_ip;
@@ -126,19 +127,6 @@ struct AdminRequestItem {
 struct AudioSourceRow {
     mp3_path: Option<String>,
     source_url: Option<String>,
-}
-
-#[derive(FromRow)]
-struct AdvanceCandidateRow {
-    id: i64,
-    mp3_path: Option<String>,
-    source_url: Option<String>,
-}
-
-#[derive(FromRow)]
-struct CurrentPlayingRow {
-    id: i64,
-    is_looping: i64,
 }
 
 async fn request_page(
@@ -599,6 +587,7 @@ async fn play_request(
         .require_permission(&headers, peer, "manage_requests")
         .await?;
 
+    let _advance_guard = state.advance_lock.lock().await;
     let req: Option<AudioSourceRow> =
         sqlx::query_as("SELECT mp3_path, source_url FROM music_requests WHERE id = ?")
             .bind(request_id)
@@ -662,6 +651,7 @@ async fn stop_request(
         .require_permission(&headers, peer, "manage_requests")
         .await?;
 
+    let _advance_guard = state.advance_lock.lock().await;
     sqlx::query("UPDATE music_requests SET status = 'played' WHERE id = ?")
         .bind(request_id)
         .execute(&state.db)
@@ -983,70 +973,24 @@ async fn advance_player(
         .require_permission(&headers, peer_ip_from_opt(connect_info), "manage_requests")
         .await?;
 
-    let current_playing: Option<CurrentPlayingRow> =
-        sqlx::query_as("SELECT id, is_looping FROM music_requests WHERE status = 'playing'")
-            .fetch_optional(&state.db)
-            .await
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-
-    if let Some(ref cur) = current_playing {
-        if cur.is_looping != 0 {
-            sqlx::query(
-                "UPDATE music_requests SET status = 'approved', created_at = datetime('now') WHERE id = ?",
-            )
-            .bind(cur.id)
-            .execute(&state.db)
-            .await
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-        } else {
-            sqlx::query("UPDATE music_requests SET status = 'played' WHERE id = ?")
-                .bind(cur.id)
-                .execute(&state.db)
-                .await
-                .map_err(|e| ApiError::internal(e.to_string()))?;
+    match advance_queue(
+        &state.db,
+        &state.player,
+        &state.advance_lock,
+        None,
+        false,
+    )
+    .await
+    {
+        Ok(playing_id) => Ok(Json(json!({"status": "success", "playing_id": playing_id}))),
+        Err(StationAdvanceError::Db(e)) => Err(ApiError::internal(e.to_string())),
+        Err(StationAdvanceError::PlaybackFailed { request_id }) => {
+            Err(ApiError::internal_with_client_message(
+                format!("advance_player failed to start VBAN playback for request {request_id}"),
+                "Failed to play the next audio file via VBAN.",
+            ))
         }
     }
-
-    let next_req: Option<AdvanceCandidateRow> = sqlx::query_as(
-        "SELECT id, mp3_path, source_url FROM music_requests WHERE status = 'approved' ORDER BY created_at ASC LIMIT 1",
-    )
-    .fetch_optional(&state.db)
-    .await
-    .map_err(|e| ApiError::internal(e.to_string()))?;
-
-    let Some(next) = next_req else {
-        state.player.stop();
-        return Ok(Json(json!({"status": "success", "playing_id": null})));
-    };
-
-    sqlx::query("UPDATE music_requests SET status = 'playing' WHERE id = ?")
-        .bind(next.id)
-        .execute(&state.db)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-
-    let success = if let Some(ref url) = next.source_url.filter(|s| !s.is_empty()) {
-        state.player.play_live(url)
-    } else if let Some(ref path) = next.mp3_path.filter(|s| !s.is_empty()) {
-        state.player.play(path, 0.0)
-    } else {
-        false
-    };
-
-    if !success {
-        let _ = sqlx::query(
-            "UPDATE music_requests SET status = 'rejected', reject_reason = 'Failed to play audio' WHERE id = ?",
-        )
-        .bind(next.id)
-        .execute(&state.db)
-        .await;
-        return Err(ApiError::internal_with_client_message(
-            format!("advance_player failed to start VBAN playback for request {}", next.id),
-            "Failed to play the next audio file via VBAN.",
-        ));
-    }
-
-    Ok(Json(json!({"status": "success", "playing_id": next.id})))
 }
 
 async fn toggle_loop(

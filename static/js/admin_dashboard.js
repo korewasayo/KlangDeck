@@ -847,7 +847,6 @@
     let _playerCurrentId = null;
     let _playerDuration = 0;
     let _playerStatusInterval = null;
-    let _repeatEnabled = false;
     let _wasPlaying = false;
     let _monitorEnabled = false;
     let _isPausedState = false;
@@ -896,18 +895,8 @@
             }
 
             if (_wasPlaying && !res.is_playing && _playerCurrentId) {
-                if (res.is_live || (_playerDuration > 0 && _playerElapsedSeconds >= _playerDuration - 3)) {
-                    if (_repeatEnabled) {
-                        updateReq(_playerCurrentId, 'play', true);
-                    } else {
-                        try {
-                            await fetchAPI('/admin/api/player/advance', 'POST');
-                            fetchQueue();
-                        } catch (e) {
-                            console.error(e);
-                        }
-                    }
-                }
+                // Server-side station owns auto-advance; simply refresh the UI queue state.
+                fetchQueue();
             }
             _wasPlaying = res.is_playing;
 
@@ -949,6 +938,7 @@
         }
 
         bar.style.display = '';
+        document.getElementById('player-repeat-btn').classList.toggle('active', item.is_looping === 1);
 
         if (_playerCurrentId !== item.id) {
             _playerCurrentId = item.id;
@@ -1030,8 +1020,9 @@
     });
 
     document.getElementById('player-repeat-btn').addEventListener('click', () => {
-        _repeatEnabled = !_repeatEnabled;
-        document.getElementById('player-repeat-btn').classList.toggle('active', _repeatEnabled);
+        if (_playerCurrentId !== null) {
+            toggleLoop(_playerCurrentId);
+        }
     });
 
     document.getElementById('player-prev-btn').addEventListener('click', async () => {

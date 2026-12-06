@@ -12,11 +12,17 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::broadcast;
 use tracing::{error, info};
 
 use crate::audio::downloader::extract_media_url;
 use crate::security::file_validator::extract_mp3_metadata;
 use crate::vban_engine::{build_vban_header, VbanEngine};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlaybackFinished {
+    pub generation: u64,
+}
 
 const PCM_FRAME_BYTES: usize = 1024;
 const MAX_PACING_LAG: Duration = Duration::from_millis(100);
@@ -123,6 +129,7 @@ pub struct AudioPlayer {
     ytdlp_path: String,
     udp_port: u16,
     downloader_proxies: Vec<String>,
+    finished_tx: broadcast::Sender<PlaybackFinished>,
 }
 
 impl AudioPlayer {
@@ -134,6 +141,7 @@ impl AudioPlayer {
         udp_port: u16,
         downloader_proxies: Vec<String>,
     ) -> Self {
+        let (finished_tx, _) = broadcast::channel(32);
         Self {
             inner: Arc::new(Mutex::new(PlayerInner::default())),
             vban_engine,
@@ -142,7 +150,28 @@ impl AudioPlayer {
             ytdlp_path,
             udp_port,
             downloader_proxies,
+            finished_tx,
         }
+    }
+
+    pub fn subscribe_finished(&self) -> broadcast::Receiver<PlaybackFinished> {
+        self.finished_tx.subscribe()
+    }
+
+    pub fn current_generation(&self) -> u64 {
+        self.inner.lock().expect("player lock poisoned").generation
+    }
+
+    #[cfg(test)]
+    pub fn trigger_finished_for_test(&self) -> u64 {
+        let generation = {
+            let mut guard = self.inner.lock().expect("player lock poisoned");
+            guard.is_playing = false;
+            guard.current_file = None;
+            guard.generation
+        };
+        let _ = self.finished_tx.send(PlaybackFinished { generation });
+        generation
     }
 
     pub fn play(&self, file_path: &str, start_time: f64) -> bool {
@@ -502,23 +531,39 @@ impl AudioPlayer {
     }
 
     fn mark_finished_if_current(&self, generation: u64) {
-        let mut guard = self.inner.lock().expect("player lock poisoned");
-        if guard.generation == generation {
-            guard.is_playing = false;
-            guard.current_file = None;
+        let should_notify = {
+            let mut guard = self.inner.lock().expect("player lock poisoned");
+            if guard.generation == generation && guard.is_playing {
+                guard.is_playing = false;
+                guard.current_file = None;
+                true
+            } else {
+                false
+            }
+        };
+        if should_notify {
+            let _ = self.finished_tx.send(PlaybackFinished { generation });
         }
     }
 
     fn cleanup_child_if_current(&self, generation: u64) {
-        let mut guard = self.inner.lock().expect("player lock poisoned");
-        if guard.generation == generation {
-            if let Some(mut child) = guard.child.take() {
-                let _ = child.kill();
-                let _ = child.wait();
+        let should_notify = {
+            let mut guard = self.inner.lock().expect("player lock poisoned");
+            if guard.generation == generation && guard.is_playing {
+                if let Some(mut child) = guard.child.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                guard.is_playing = false;
+                guard.current_file = None;
+                info!("Playback finished.");
+                true
+            } else {
+                false
             }
-            guard.is_playing = false;
-            guard.current_file = None;
-            info!("Playback finished.");
+        };
+        if should_notify {
+            let _ = self.finished_tx.send(PlaybackFinished { generation });
         }
     }
 }

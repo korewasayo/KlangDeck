@@ -17,7 +17,7 @@ use sqlx::SqlitePool;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tower_http::services::{ServeDir, ServeFile};
 use tracing::{error, warn};
 
@@ -58,6 +58,7 @@ pub struct AppState {
     pub active_dj: Arc<Mutex<Option<AuthenticatedUser>>>,
     pub download_semaphore: Arc<Semaphore>,
     pub queued_downloads: Arc<AtomicUsize>,
+    pub advance_lock: Arc<AsyncMutex<()>>,
 }
 
 impl AppState {
@@ -87,6 +88,7 @@ impl AppState {
             active_dj: Arc::new(Mutex::new(None)),
             download_semaphore,
             queued_downloads: Arc::new(AtomicUsize::new(0)),
+            advance_lock: Arc::new(AsyncMutex::new(())),
         }
     }
 
