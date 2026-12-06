@@ -484,11 +484,14 @@ async fn csrf_and_headers_middleware(req: Request<Body>, next: Next) -> Response
         header::HeaderName::from_static("content-security-policy"),
         HeaderValue::from_static(
             "default-src 'self'; \
-             script-src 'self' 'unsafe-inline' 'unsafe-eval'; \
+             script-src 'self'; \
              style-src 'self' 'unsafe-inline'; \
              img-src 'self' data: blob: https:; \
              media-src 'self' blob:; \
-             connect-src 'self' ws: wss:;",
+             connect-src 'self' ws: wss:; \
+             object-src 'none'; \
+             base-uri 'self'; \
+             frame-ancestors 'none';",
         ),
     );
     response
@@ -568,7 +571,15 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(res.headers().get("x-frame-options").unwrap(), "DENY");
-        assert!(res.headers().contains_key("content-security-policy"));
+        let csp = res
+            .headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("script-src 'self';"));
+        assert!(!csp.contains("'unsafe-eval'"));
+        assert!(csp.contains("object-src 'none'"));
 
         // Cross-origin POST is rejected by CSRF middleware
         let csrf_res = app
@@ -609,5 +620,108 @@ mod tests {
         assert!(text.contains("Upstream media service failed."));
         assert!(!text.contains("cookies.txt"));
         assert!(!text.contains("yt-dlp"));
+    }
+
+    #[tokio::test]
+    async fn templates_auto_escape_xss_and_have_no_inline_scripts_and_serve_static_js() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::load();
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        cfg.static_dir = manifest_dir.join("static");
+        cfg.templates_dir = manifest_dir.join("templates");
+
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+        let vban = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        let player = AudioPlayer::new(
+            Arc::clone(&vban),
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            6980,
+            vec![],
+        );
+        let state = Arc::new(AppState::new(cfg, pool, vban, player));
+
+        let xss_user = AuthenticatedUser {
+            id: 1,
+            username: "<script>alert(1)</script>".to_string(),
+            role: "admin".to_string(),
+            source_link_id: None,
+        };
+
+        for (tmpl, ctx, expected_escaped) in [
+            (
+                "admin_dashboard.html",
+                minijinja::context!(user => xss_user.clone()),
+                "&lt;script&gt;alert(1)&lt;",
+            ),
+            (
+                "request_page.html",
+                minijinja::context!(user => xss_user.clone()),
+                "&lt;script&gt;alert(1)&lt;",
+            ),
+            (
+                "dj_live.html",
+                minijinja::context!(user => xss_user.clone(), stream_name => "<b>DJ</b>", sample_rate => 48000),
+                "&lt;b&gt;DJ&lt;",
+            ),
+            (
+                "login.html",
+                minijinja::context!(error => "<img src=x onerror=alert(1)>"),
+                "&lt;img src=x onerror=alert(1)&gt;",
+            ),
+            (
+                "admin_login.html",
+                minijinja::context!(error => "<script>evil()</script>"),
+                "&lt;script&gt;evil()&lt;",
+            ),
+        ] {
+            // Raw template source must contain no inline <script> blocks or inline event handlers
+            let raw_source =
+                std::fs::read_to_string(manifest_dir.join("templates").join(tmpl)).unwrap();
+            assert!(
+                !raw_source.contains("<script>"),
+                "inline <script> found in {tmpl}"
+            );
+            assert!(!raw_source.contains("onclick="), "inline onclick in {tmpl}");
+            assert!(!raw_source.contains("onsubmit="), "inline onsubmit in {tmpl}");
+            assert!(!raw_source.contains("onchange="), "inline onchange in {tmpl}");
+            assert!(!raw_source.contains("onerror="), "inline onerror in {tmpl}");
+
+            let html = state.render_template(tmpl, ctx).unwrap().0;
+            // Untrusted template variables must be HTML-escaped by MiniJinja
+            assert!(
+                html.contains(expected_escaped),
+                "expected escaped payload {expected_escaped} in {tmpl}"
+            );
+            assert!(
+                !html.contains("<script>alert(1)</script>"),
+                "unescaped script payload in {tmpl}"
+            );
+            assert!(
+                !html.contains("<img src=x onerror=alert(1)>"),
+                "unescaped img payload in {tmpl}"
+            );
+            assert!(
+                !html.contains("<script>evil()</script>"),
+                "unescaped evil script payload in {tmpl}"
+            );
+        }
+
+        // External JS modules are served by /static/js/*
+        let app = create_application(state);
+        for path in [
+            "/static/js/admin_dashboard.js",
+            "/static/js/request_page.js",
+            "/static/js/dj_live.js",
+        ] {
+            let res = app
+                .clone()
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "expected 200 for {path}");
+        }
     }
 }
