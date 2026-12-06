@@ -875,24 +875,12 @@ async fn advance_player(
         }
     }
 
-    let mut next_req: Option<AdvanceCandidateRow> = sqlx::query_as(
+    let next_req: Option<AdvanceCandidateRow> = sqlx::query_as(
         "SELECT id, mp3_path, source_url FROM music_requests WHERE status = 'approved' ORDER BY created_at ASC LIMIT 1",
     )
     .fetch_optional(&state.db)
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?;
-
-    if next_req.is_none() {
-        if let Some(ref cur) = current_playing {
-            next_req = sqlx::query_as(
-                "SELECT id, mp3_path, source_url FROM music_requests WHERE id > ? AND status != 'rejected' ORDER BY id ASC LIMIT 1",
-            )
-            .bind(cur.id)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-        }
-    }
 
     let Some(next) = next_req else {
         state.player.stop();
@@ -1012,6 +1000,15 @@ async fn delete_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::player::AudioPlayer;
+    use crate::config::AppConfig;
+    use crate::database::db::connect_in_memory;
+    use crate::database::models::{init_db, seed_super_admin};
+    use crate::security::tokens::generate_session_token;
+    use crate::vban_engine::VbanEngine;
+    use crate::web::app::create_application;
+    use axum::http::Method;
+    use tower::ServiceExt;
 
     #[test]
     fn parses_valid_and_invalid_byte_ranges() {
@@ -1019,5 +1016,92 @@ mod tests {
         assert_eq!(parse_byte_range("bytes=500-", 1000), Some((500, 999)));
         assert_eq!(parse_byte_range("bytes=1000-1010", 1000), None);
         assert_eq!(parse_byte_range("bytes=200-100", 1000), None);
+    }
+
+    #[tokio::test]
+    async fn auto_advance_never_plays_unmoderated_pending_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::load();
+        cfg.static_dir = dir.path().join("static");
+        cfg.templates_dir = dir.path().join("templates");
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+        seed_super_admin(&pool, "admin", "hash").await.unwrap();
+
+        let admin_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let admin_token = generate_session_token(&pool, admin_id, "unknown", 30)
+            .await
+            .unwrap();
+
+        // Currently playing track (id 1) followed by a pending unmoderated request (id 2)
+        let playing_id = sqlx::query(
+            "INSERT INTO music_requests (user_id, title, artist, status, source_type) VALUES (?, 'Playing Track', 'Artist', 'playing', 'text_request')",
+        )
+        .bind(admin_id)
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        let pending_id = sqlx::query(
+            "INSERT INTO music_requests (user_id, title, artist, status, source_type, source_url) VALUES (?, 'Unmoderated Track', 'Guest', 'pending', 'text_request', 'https://www.youtube.com/watch?v=dQw4w9WgXcQ')",
+        )
+        .bind(admin_id)
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        let vban = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        let player = AudioPlayer::new(
+            Arc::clone(&vban),
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            6980,
+            vec![],
+        );
+        let state = Arc::new(AppState::new(cfg, pool.clone(), vban, player));
+        let app = create_application(state);
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/admin/api/player/advance")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(res.into_body(), 1024 * 16)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(body["playing_id"], Value::Null);
+
+        let playing_status: String =
+            sqlx::query_scalar("SELECT status FROM music_requests WHERE id = ?")
+                .bind(playing_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(playing_status, "played");
+
+        let pending_status: String =
+            sqlx::query_scalar("SELECT status FROM music_requests WHERE id = ?")
+                .bind(pending_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(pending_status, "pending");
     }
 }
