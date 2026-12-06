@@ -159,7 +159,9 @@
         <div class="user-info">
             <span>Logged in as <strong>{{ user.username if user else 'Admin' }}</strong> ({{ user.role if user else 'Role' }})</span>
             <a href="/request" class="btn btn-primary btn-sm" style="margin-right: 8px;">Request Page</a>
-            <a href="/logout" class="btn btn-secondary btn-sm">Logout</a>
+            <form action="/logout" method="POST" style="display: inline; margin: 0;">
+                <button type="submit" class="btn btn-secondary btn-sm">Logout</button>
+            </form>
         </div>
     </div>
 

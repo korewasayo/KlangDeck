@@ -6,7 +6,7 @@ use axum::{
     extract::{ConnectInfo, Form, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Redirect, Response},
-    routing::get,
+    routing::{get, post},
     Router,
 };
 use minijinja::context;
@@ -31,7 +31,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/", get(root_redirect))
         .route("/login", get(login_page).post(legacy_login))
         .route("/admin/login", get(admin_login_page).post(admin_login))
-        .route("/logout", get(logout))
+        .route("/logout", post(logout))
 }
 
 #[derive(Deserialize)]
@@ -72,15 +72,26 @@ fn random_guest_username() -> String {
     format!("guest_{}", hex::encode(bytes))
 }
 
-fn build_session_cookie(headers: &HeaderMap, token: &str) -> String {
-    let is_secure = headers
+fn is_https_request(headers: &HeaderMap) -> bool {
+    headers
         .get("X-Forwarded-Proto")
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|p| p.eq_ignore_ascii_case("https"));
-    if is_secure {
+        .is_some_and(|p| p.eq_ignore_ascii_case("https"))
+}
+
+fn build_session_cookie(headers: &HeaderMap, token: &str) -> String {
+    if is_https_request(headers) {
         format!("session_token={token}; HttpOnly; Secure; SameSite=Lax; Path=/")
     } else {
         format!("session_token={token}; HttpOnly; SameSite=Lax; Path=/")
+    }
+}
+
+fn build_clear_session_cookie(headers: &HeaderMap) -> &'static str {
+    if is_https_request(headers) {
+        "session_token=; Max-Age=0; HttpOnly; Secure; SameSite=Lax; Path=/"
+    } else {
+        "session_token=; Max-Age=0; HttpOnly; SameSite=Lax; Path=/"
     }
 }
 
@@ -417,7 +428,122 @@ async fn logout(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
     let mut resp = Redirect::to("/request").into_response();
     resp.headers_mut().insert(
         header::SET_COOKIE,
-        HeaderValue::from_static("session_token=; Max-Age=0; HttpOnly; Secure; SameSite=Lax; Path=/"),
+        HeaderValue::from_static(build_clear_session_cookie(&headers)),
     );
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::player::AudioPlayer;
+    use crate::config::AppConfig;
+    use crate::database::db::connect_in_memory;
+    use crate::database::models::{init_db, seed_super_admin};
+    use crate::security::tokens::get_session_user;
+    use crate::vban_engine::VbanEngine;
+    use crate::web::app::create_application;
+    use axum::{
+        body::Body,
+        http::{Method, Request},
+    };
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn logout_requires_same_origin_post_and_invalidates_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::load();
+        cfg.static_dir = dir.path().join("static");
+        cfg.templates_dir = dir.path().join("templates");
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+        seed_super_admin(&pool, "admin", "hash").await.unwrap();
+
+        let admin_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let token = generate_session_token(&pool, admin_id, "unknown", 30)
+            .await
+            .unwrap();
+
+        let vban = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        let player = AudioPlayer::new(
+            Arc::clone(&vban),
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            6980,
+            vec![],
+        );
+        let state = Arc::new(AppState::new(cfg, pool.clone(), vban, player));
+        let app = create_application(state);
+
+        // GET /logout is rejected (405) and preserves the session
+        let get_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/logout")
+                    .header(header::COOKIE, format!("session_token={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_res.status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert!(get_session_user(&pool, &token, Some("unknown"), 30)
+            .await
+            .unwrap()
+            .is_some());
+
+        // Cross-origin POST /logout is blocked by CSRF middleware (403) and preserves session
+        let csrf_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/logout")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "https://evil.example")
+                    .header(header::COOKIE, format!("session_token={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(csrf_res.status(), StatusCode::FORBIDDEN);
+        assert!(get_session_user(&pool, &token, Some("unknown"), 30)
+            .await
+            .unwrap()
+            .is_some());
+
+        // Same-origin POST /logout succeeds, clears cookie, and deletes session
+        let post_res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/logout")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::COOKIE, format!("session_token={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_res.status(), StatusCode::SEE_OTHER);
+        let set_cookie = post_res
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(set_cookie.contains("Max-Age=0"));
+        assert!(get_session_user(&pool, &token, Some("unknown"), 30)
+            .await
+            .unwrap()
+            .is_none());
+    }
 }

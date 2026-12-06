@@ -21,7 +21,9 @@
             </div>
             <div class="user-panel">
                 <span class="user-badge">{{ user.username }} · {{ user.role }}</span>
-                <a href="/logout" class="btn btn-secondary btn-sm">Logout</a>
+                <form action="/logout" method="POST" style="display: inline; margin: 0;">
+                    <button type="submit" class="btn btn-secondary btn-sm">Logout</button>
+                </form>
             </div>
         </header>
 
