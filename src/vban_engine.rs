@@ -157,64 +157,121 @@ impl VbanEngine {
     }
 
     /// Blocking UDP forwarding loop. Intended to run on a dedicated OS/blocking thread.
-    pub fn run_router_loop(&self, udp_ip: &str, udp_port: u16) {
+    pub fn run_router_loop(&self, udp_ip: &str, listen_port: u16, dest_port: u16) {
         self.load_config();
 
-        let sock = match bind_vban_udp_socket(udp_ip, udp_port) {
+        let bind_ip: IpAddr = udp_ip.parse().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        let sock = match bind_vban_udp_socket(udp_ip, listen_port) {
             Ok(s) => s,
             Err(err) => {
                 if err.kind() == ErrorKind::AddrInUse {
                     error!(
-                        "Failed to bind VBAN socket on port {udp_port}: Address already in use ({err}). \
-                         Another application (e.g. Voicemeeter or another instance) is already using UDP port {udp_port}."
+                        "Failed to bind VBAN socket on port {listen_port}: Address already in use ({err}). \
+                         Another application (e.g. Voicemeeter or another instance) is already using UDP port {listen_port}."
                     );
                 } else {
-                    error!("Failed to bind VBAN socket on port {udp_port}: {err}");
+                    error!("Failed to bind VBAN socket on port {listen_port}: {err}");
                 }
                 return;
             }
         };
 
-        info!("🎧 VBAN Audio Engine running silently on port {udp_port}...");
+        info!(
+            "🎧 VBAN Audio Engine listening on {bind_ip}:{listen_port} → forwarding to UDP port {dest_port}..."
+        );
 
         let mut buf = [0u8; 2048];
+        let mut local_ip_cache: HashMap<IpAddr, bool> = HashMap::new();
         loop {
             let Ok((len, src_addr)) = sock.recv_from(&mut buf) else {
                 continue;
             };
 
-            let source_ip = src_addr.ip();
-            // Prevent routing loop from our own socket
-            if source_ip == IpAddr::V4(Ipv4Addr::LOCALHOST) && src_addr.port() == udp_port {
-                continue;
-            }
+            self.forward_datagram(
+                &sock,
+                &buf[..len],
+                src_addr,
+                bind_ip,
+                listen_port,
+                dest_port,
+                &mut local_ip_cache,
+            );
+        }
+    }
 
-            if len < VBAN_HEADER_LEN || &buf[..4] != VBAN_MAGIC {
-                continue;
-            }
+    #[allow(clippy::too_many_arguments)]
+    fn forward_datagram(
+        &self,
+        sock: &UdpSocket,
+        raw_packet: &[u8],
+        src_addr: SocketAddr,
+        bind_ip: IpAddr,
+        listen_port: u16,
+        dest_port: u16,
+        local_ip_cache: &mut HashMap<IpAddr, bool>,
+    ) {
+        let source_ip = src_addr.ip();
+        // Prevent routing loops from our own socket across loopback and any local LAN/VPN interface
+        if src_addr.port() == listen_port && is_local_ip_cached(source_ip, local_ip_cache) {
+            return;
+        }
 
-            let original_name = extract_stream_name(&buf[8..24]);
-            let route_key = make_route_key(&source_ip.to_string(), &original_name);
+        if raw_packet.len() < VBAN_HEADER_LEN || &raw_packet[..4] != VBAN_MAGIC {
+            return;
+        }
 
-            let destinations = {
-                let guard = self.routes.read().expect("route lock poisoned");
-                guard.get(&route_key).cloned()
-            };
+        let original_name = extract_stream_name(&raw_packet[8..24]);
+        let route_key = make_route_key(&source_ip.to_string(), &original_name);
 
-            if let Some(dests) = destinations {
-                let mut packet = buf[..len].to_vec();
-                for dest in dests {
-                    if !dest.active {
-                        continue;
-                    }
-                    let Ok(dest_ip) = dest.dest_ip.parse::<IpAddr>() else {
-                        continue;
-                    };
-                    rewrite_stream_name(&mut packet, &dest.new_name);
-                    let _ = sock.send_to(&packet, SocketAddr::new(dest_ip, udp_port));
+        let destinations = {
+            let guard = self.routes.read().expect("route lock poisoned");
+            guard.get(&route_key).cloned()
+        };
+
+        if let Some(dests) = destinations {
+            let mut packet = raw_packet.to_vec();
+            for dest in dests {
+                if !dest.active {
+                    continue;
                 }
+                let Ok(dest_ip) = dest.dest_ip.parse::<IpAddr>() else {
+                    continue;
+                };
+                if would_hit_own_socket(bind_ip, listen_port, dest_ip, dest_port, local_ip_cache) {
+                    continue;
+                }
+                rewrite_stream_name(&mut packet, &dest.new_name);
+                let _ = sock.send_to(&packet, SocketAddr::new(dest_ip, dest_port));
             }
         }
+    }
+}
+
+/// Check whether `ip` belongs to a local interface on this host, caching probe results.
+fn is_local_ip_cached(ip: IpAddr, cache: &mut HashMap<IpAddr, bool>) -> bool {
+    if ip.is_loopback() {
+        return true;
+    }
+    *cache
+        .entry(ip)
+        .or_insert_with(|| UdpSocket::bind(SocketAddr::new(ip, 0)).is_ok())
+}
+
+/// Return true if sending to `(dest_ip, dest_port)` would loop back into our own listening socket.
+fn would_hit_own_socket(
+    bind_ip: IpAddr,
+    listen_port: u16,
+    dest_ip: IpAddr,
+    dest_port: u16,
+    local_ip_cache: &mut HashMap<IpAddr, bool>,
+) -> bool {
+    if dest_port != listen_port {
+        return false;
+    }
+    if bind_ip.is_unspecified() {
+        is_local_ip_cached(dest_ip, local_ip_cache)
+    } else {
+        dest_ip == bind_ip
     }
 }
 
@@ -358,5 +415,67 @@ mod tests {
         assert_eq!(sample_rate_to_vban_sr(11025), Some(14));
         assert_eq!(sample_rate_to_vban_sr(705600), Some(20));
         assert_eq!(sample_rate_to_vban_sr(12345), None);
+    }
+
+    #[test]
+    fn forwards_to_dest_port_and_blocks_self_loops() {
+        let dir = tempdir().unwrap();
+        let engine = VbanEngine::new(dir.path().join("vban_config.json"));
+        engine
+            .add_route("127.0.0.1", "InStream", "127.0.0.1", "OutStream")
+            .unwrap();
+
+        let router_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let listen_port = router_sock.local_addr().unwrap().port();
+        let dest_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        dest_sock
+            .set_read_timeout(Some(std::time::Duration::from_millis(500)))
+            .unwrap();
+        let dest_port = dest_sock.local_addr().unwrap().port();
+        assert_ne!(listen_port, dest_port);
+
+        let mut pkt = build_vban_header(3, 255, 1, 1, "InStream", 7).to_vec();
+        pkt.extend_from_slice(&[0u8; 16]);
+
+        let mut cache = HashMap::new();
+        // Separate dest_port forwards and rewrites stream name to dest_port (B3)
+        let external_src = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), listen_port.wrapping_add(1));
+        engine.forward_datagram(
+            &router_sock,
+            &pkt,
+            external_src,
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            listen_port,
+            dest_port,
+            &mut cache,
+        );
+
+        let mut recv_buf = [0u8; 128];
+        let (n, _) = dest_sock.recv_from(&mut recv_buf).unwrap();
+        assert_eq!(n, pkt.len());
+        assert_eq!(extract_stream_name(&recv_buf[8..24]), "OutStream");
+
+        // Self-loop guard blocks same-port local destinations across wildcard binds (B7)
+        assert!(would_hit_own_socket(
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            6980,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            6980,
+            &mut cache,
+        ));
+        assert!(!would_hit_own_socket(
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            6981,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            6980,
+            &mut cache,
+        ));
+        assert!(!would_hit_own_socket(
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            6980,
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)),
+            6980,
+            &mut cache,
+        ));
     }
 }

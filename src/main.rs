@@ -73,9 +73,10 @@ async fn main() -> anyhow::Result<()> {
         let engine_bg = Arc::clone(&engine);
         let udp_ip = cfg.udp_ip.clone();
         let udp_port = cfg.udp_port;
+        let vban_dest_port = cfg.vban_dest_port;
         std::thread::Builder::new()
             .name("vban-udp-router".to_string())
-            .spawn(move || engine_bg.run_router_loop(&udp_ip, udp_port))?;
+            .spawn(move || engine_bg.run_router_loop(&udp_ip, udp_port, vban_dest_port))?;
     }
     info!("🎧 VBAN Audio Engine started.");
 
