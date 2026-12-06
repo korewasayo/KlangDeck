@@ -3,12 +3,14 @@
 //! Mirrors `web/routes_dj.py`.
 
 use axum::{
+    body::Body,
     extract::{
         ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
-        ConnectInfo, State,
+        ConnectInfo, Request, State,
     },
-    http::HeaderMap,
-    response::{Html, Response},
+    http::{header, HeaderMap, StatusCode},
+    middleware::{self, Next},
+    response::{Html, IntoResponse, Response},
     routing::get,
     Json, Router,
 };
@@ -21,13 +23,40 @@ use tracing::{error, info};
 
 use crate::security::rbac::{has_permission, AuthenticatedUser};
 use crate::vban_engine::build_vban_header;
-use crate::web::app::{peer_ip_from_opt, ApiError, AppState};
+use crate::web::app::{origin_matches_host, peer_ip_from_opt, ApiError, AppState};
 
 pub fn router() -> Router<Arc<AppState>> {
+    let ws_router = Router::new()
+        .route("/ws/dj", get(dj_websocket))
+        .layer(middleware::from_fn(require_same_origin_ws));
+
     Router::new()
         .route("/dj", get(dj_page))
         .route("/api/dj/status", get(dj_status))
-        .route("/ws/dj", get(dj_websocket))
+        .merge(ws_router)
+}
+
+async fn require_same_origin_ws(req: Request<Body>, next: Next) -> Response {
+    let host = req
+        .headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok());
+
+    let allowed = origin.is_some_and(|orig| origin_matches_host(orig, host));
+    if !allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            "Forbidden: invalid WebSocket origin.",
+        )
+            .into_response();
+    }
+
+    next.run(req).await
 }
 
 async fn dj_page(
@@ -195,4 +224,97 @@ async fn handle_dj_socket(
 
     *state.active_dj.lock().expect("active_dj lock poisoned") = None;
     info!("🎤 DJ '{}' disconnected; live mic stream ended.", user.username);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::player::AudioPlayer;
+    use crate::config::AppConfig;
+    use crate::database::db::connect_in_memory;
+    use crate::database::models::init_db;
+    use crate::vban_engine::VbanEngine;
+    use crate::web::app::create_application;
+    use tower::ServiceExt;
+
+    async fn setup_app() -> (Router, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::load();
+        cfg.static_dir = dir.path().join("static");
+        cfg.templates_dir = dir.path().join("templates");
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+        let vban = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        let player = AudioPlayer::new(
+            Arc::clone(&vban),
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            6980,
+            vec![],
+        );
+        let state = Arc::new(AppState::new(cfg, pool, vban, player));
+        (create_application(state), dir)
+    }
+
+    #[test]
+    fn origin_matching_handles_schemes_case_and_default_ports() {
+        assert!(origin_matches_host("http://localhost:8000", "localhost:8000"));
+        assert!(origin_matches_host("https://KlangDeck.Example/", "klangdeck.example"));
+        assert!(origin_matches_host("https://example.com", "example.com:443"));
+        assert!(origin_matches_host("http://example.com:80", "example.com"));
+
+        assert!(!origin_matches_host("https://evil.example", "localhost:8000"));
+        assert!(!origin_matches_host("http://localhost:8000", ""));
+        assert!(!origin_matches_host("http://localhost:8000/extra", "localhost:8000"));
+        assert!(!origin_matches_host("ws://localhost:8000", "localhost:8000"));
+    }
+
+    #[tokio::test]
+    async fn ws_dj_rejects_cross_origin_and_missing_origin_before_upgrade() {
+        let (app, _dir) = setup_app().await;
+
+        // Cross-origin request is blocked with 403
+        let cross_origin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ws/dj")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "https://evil.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cross_origin.status(), StatusCode::FORBIDDEN);
+
+        // Missing Origin is blocked with 403
+        let missing_origin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ws/dj")
+                    .header(header::HOST, "localhost:8000")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_origin.status(), StatusCode::FORBIDDEN);
+
+        // Same-origin passes origin check and reaches WebSocketUpgrade extractor (not 403)
+        let same_origin = app
+            .oneshot(
+                Request::builder()
+                    .uri("/ws/dj")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(same_origin.status(), StatusCode::FORBIDDEN);
+    }
 }

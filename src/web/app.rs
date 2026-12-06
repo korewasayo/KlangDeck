@@ -371,11 +371,11 @@ async fn csrf_and_headers_middleware(req: Request<Body>, next: Next) -> Response
 
         let mut allowed_origin = true;
         if let Some(orig) = origin {
-            let trimmed = orig.trim_end_matches('/');
-            allowed_origin =
-                trimmed == format!("http://{host}") || trimmed == format!("https://{host}");
+            allowed_origin = origin_matches_host(orig, host);
         } else if let Some(ref_val) = referer {
-            allowed_origin = extract_authority(ref_val).is_some_and(|ref_host| ref_host == host);
+            allowed_origin = !host.trim().is_empty()
+                && extract_authority(ref_val)
+                    .is_some_and(|ref_host| ref_host.eq_ignore_ascii_case(host.trim()));
         }
 
         if !allowed_origin {
@@ -433,6 +433,33 @@ async fn csrf_and_headers_middleware(req: Request<Body>, next: Next) -> Response
         ),
     );
     response
+}
+
+/// Verify that an HTTP `Origin` header matches the request `Host` header (http or https),
+/// accounting for default ports (`:80` for http, `:443` for https).
+pub fn origin_matches_host(origin: &str, host: &str) -> bool {
+    let host = host.trim();
+    if host.is_empty() {
+        return false;
+    }
+    let trimmed = origin.trim().trim_end_matches('/');
+    let Some((scheme, origin_host)) = trimmed.split_once("://") else {
+        return false;
+    };
+    let (default_port, valid_scheme) = if scheme.eq_ignore_ascii_case("http") {
+        (":80", true)
+    } else if scheme.eq_ignore_ascii_case("https") {
+        (":443", true)
+    } else {
+        ("", false)
+    };
+    if !valid_scheme || origin_host.is_empty() || origin_host.contains('/') {
+        return false;
+    }
+
+    let norm_origin = origin_host.strip_suffix(default_port).unwrap_or(origin_host);
+    let norm_host = host.strip_suffix(default_port).unwrap_or(host);
+    norm_origin.eq_ignore_ascii_case(norm_host)
 }
 
 fn extract_authority(url_str: &str) -> Option<&str> {
