@@ -103,14 +103,11 @@ struct InviteRow {
 }
 
 #[derive(FromRow)]
-struct AccessLinkRow {
+struct ConsumedLinkRow {
     id: i64,
-    is_used: i64,
     expires_at: String,
     purpose: String,
     allowed_role: String,
-    max_uses: i64,
-    used_count: i64,
     per_ip_limit: i64,
     per_user_agent_limit: i64,
     quota_window_minutes: i64,
@@ -314,10 +311,21 @@ pub async fn validate_invite_code(
         return Ok(None);
     }
 
-    sqlx::query("UPDATE invite_codes SET used_count = used_count + 1 WHERE id = ?")
-        .bind(row.id)
-        .execute(pool)
-        .await?;
+    let updated_count: Option<i64> = sqlx::query_scalar(
+        r#"UPDATE invite_codes
+           SET used_count = used_count + 1
+           WHERE id = ?
+             AND is_active = 1
+             AND used_count < MAX(max_uses, 1)
+           RETURNING used_count"#,
+    )
+    .bind(row.id)
+    .fetch_optional(pool)
+    .await?;
+
+    let Some(used_count) = updated_count else {
+        return Ok(None);
+    };
 
     Ok(Some(InviteValidation {
         id: row.id,
@@ -325,7 +333,7 @@ pub async fn validate_invite_code(
         role: row.role,
         allow_uploads: row.allow_uploads != 0,
         allow_urls: row.allow_urls != 0,
-        used_count: row.used_count + 1,
+        used_count,
     }))
 }
 
@@ -337,53 +345,63 @@ pub async fn validate_and_consume_link(
     client_ip: Option<&str>,
     user_agent: Option<&str>,
 ) -> Result<Option<i64>, sqlx::Error> {
-    let link: Option<AccessLinkRow> = sqlx::query_as(
-        r#"SELECT id, is_used, expires_at, purpose, allowed_role, max_uses, used_count,
-                  per_ip_limit, per_user_agent_limit, quota_window_minutes
-           FROM access_links WHERE token = ?"#,
+    let mut tx = pool.begin().await?;
+
+    // Perform the conditional UPDATE first inside the transaction so SQLite acquires a
+    // write lock immediately (respecting busy_timeout and avoiding read->write upgrade races).
+    // Any subsequent policy failure rolls back the increment cleanly.
+    let link: Option<ConsumedLinkRow> = sqlx::query_as(
+        r#"UPDATE access_links
+           SET used_count = used_count + 1,
+               is_used = CASE WHEN used_count + 1 >= MAX(max_uses, 1) THEN 1 ELSE 0 END,
+               used_at = datetime('now')
+           WHERE token = ?
+             AND is_used = 0
+             AND used_count < MAX(max_uses, 1)
+           RETURNING id, expires_at, purpose, allowed_role,
+                     per_ip_limit, per_user_agent_limit, quota_window_minutes"#,
     )
     .bind(token)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?;
 
     let Some(link) = link else {
+        tx.rollback().await?;
         return Ok(None);
     };
 
     if let Some(req_purpose) = purpose {
         if !link.purpose.is_empty() && link.purpose != req_purpose {
+            tx.rollback().await?;
             return Ok(None);
         }
     }
     if let Some(req_role) = required_role {
         if !link.allowed_role.is_empty() && link.allowed_role != req_role {
+            tx.rollback().await?;
             return Ok(None);
         }
-    }
-    if link.is_used != 0 || link.used_count >= link.max_uses {
-        return Ok(None);
     }
 
     let now = Utc::now().naive_utc();
     if parse_utc_timestamp(&link.expires_at).is_none_or(|exp| now > exp) {
+        tx.rollback().await?;
         return Ok(None);
     }
 
     let window_mins = link.quota_window_minutes.max(1);
-    let cutoff = (now - Duration::minutes(window_mins))
-        .format("%Y-%m-%dT%H:%M:%S%.6f")
-        .to_string();
 
     if let Some(ip) = client_ip {
         let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM access_link_usage WHERE link_id = ? AND ip_address = ? AND used_at >= ?",
+            "SELECT COUNT(*) FROM access_link_usage WHERE link_id = ? AND ip_address = ? AND datetime(used_at) >= datetime('now', '-' || ? || ' minutes')",
         )
         .bind(link.id)
         .bind(ip)
-        .bind(&cutoff)
-        .fetch_one(pool)
+        .bind(window_mins)
+        .fetch_one(&mut *tx)
         .await?;
         if count >= link.per_ip_limit.max(1) {
+            tx.rollback().await?;
             return Ok(None);
         }
     }
@@ -391,24 +409,18 @@ pub async fn validate_and_consume_link(
     let ua_hash = user_agent.map(fingerprint_user_agent);
     if let Some(ref hash) = ua_hash {
         let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM access_link_usage WHERE link_id = ? AND user_agent_hash = ? AND used_at >= ?",
+            "SELECT COUNT(*) FROM access_link_usage WHERE link_id = ? AND user_agent_hash = ? AND datetime(used_at) >= datetime('now', '-' || ? || ' minutes')",
         )
         .bind(link.id)
         .bind(hash)
-        .bind(&cutoff)
-        .fetch_one(pool)
+        .bind(window_mins)
+        .fetch_one(&mut *tx)
         .await?;
         if count >= link.per_user_agent_limit.max(1) {
+            tx.rollback().await?;
             return Ok(None);
         }
     }
-
-    sqlx::query(
-        "UPDATE access_links SET used_count = used_count + 1, is_used = CASE WHEN used_count + 1 >= max_uses THEN 1 ELSE 0 END, used_at = datetime('now') WHERE id = ?",
-    )
-    .bind(link.id)
-    .execute(pool)
-    .await?;
 
     sqlx::query(
         "INSERT INTO access_link_usage (link_id, ip_address, user_agent_hash, used_at) VALUES (?, ?, ?, datetime('now'))",
@@ -416,9 +428,10 @@ pub async fn validate_and_consume_link(
     .bind(link.id)
     .bind(client_ip)
     .bind(ua_hash.as_deref())
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
 
+    tx.commit().await?;
     Ok(Some(link.id))
 }
 
@@ -793,5 +806,175 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn concurrent_link_and_invite_consumption_never_exceeds_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("concurrency.db");
+        let pool = crate::database::db::connect(&db_path).await.unwrap();
+        init_db(&pool).await.unwrap();
+        seed_super_admin(&pool, "admin", "hash").await.unwrap();
+        let admin_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+        // 1. Access link with max_uses = 3 raced by 10 parallel requests
+        let token = generate_access_link(
+            &pool,
+            admin_id,
+            30,
+            AccessLinkOptions {
+                purpose: "login".to_string(),
+                allowed_role: "guest".to_string(),
+                max_uses: 3,
+                per_ip_limit: 5,
+                per_user_agent_limit: 5,
+                ..AccessLinkOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut handles = Vec::new();
+        for i in 0..10 {
+            let p = pool.clone();
+            let tok = token.clone();
+            handles.push(tokio::spawn(async move {
+                let ip = format!("203.0.113.{}", i + 1);
+                let ua = format!("Agent/{i}");
+                validate_and_consume_link(
+                    &p,
+                    &tok,
+                    Some("login"),
+                    Some("guest"),
+                    Some(&ip),
+                    Some(&ua),
+                )
+                .await
+                .unwrap()
+                .is_some()
+            }));
+        }
+        let mut successes = 0;
+        for h in handles {
+            if h.await.unwrap() {
+                successes += 1;
+            }
+        }
+        assert_eq!(successes, 3);
+        let (used_count, is_used): (i64, i64) =
+            sqlx::query_as("SELECT used_count, is_used FROM access_links WHERE token = ?")
+                .bind(&token)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(used_count, 3);
+        assert_eq!(is_used, 1);
+
+        // 2. Access link with per_ip_limit = 2 raced by 10 parallel requests from same IP
+        //    Rejected attempts must roll back used_count cleanly.
+        let ip_limited_token = generate_access_link(
+            &pool,
+            admin_id,
+            30,
+            AccessLinkOptions {
+                purpose: "login".to_string(),
+                allowed_role: "guest".to_string(),
+                max_uses: 10,
+                per_ip_limit: 2,
+                per_user_agent_limit: 10,
+                ..AccessLinkOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut ip_handles = Vec::new();
+        for i in 0..10 {
+            let p = pool.clone();
+            let tok = ip_limited_token.clone();
+            ip_handles.push(tokio::spawn(async move {
+                let ua = format!("Agent/{i}");
+                validate_and_consume_link(
+                    &p,
+                    &tok,
+                    Some("login"),
+                    Some("guest"),
+                    Some("198.51.100.77"),
+                    Some(&ua),
+                )
+                .await
+                .unwrap()
+                .is_some()
+            }));
+        }
+        let mut ip_successes = 0;
+        for h in ip_handles {
+            if h.await.unwrap() {
+                ip_successes += 1;
+            }
+        }
+        assert_eq!(ip_successes, 2);
+        let ip_used_count: i64 =
+            sqlx::query_scalar("SELECT used_count FROM access_links WHERE token = ?")
+                .bind(&ip_limited_token)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(ip_used_count, 2);
+
+        // Wrong-purpose attempt must also roll back used_count
+        let wrong_purpose = validate_and_consume_link(
+            &pool,
+            &ip_limited_token,
+            Some("upload"),
+            Some("guest"),
+            Some("198.51.100.88"),
+            Some("UniqueUA"),
+        )
+        .await
+        .unwrap();
+        assert!(wrong_purpose.is_none());
+        let after_wrong_purpose: i64 =
+            sqlx::query_scalar("SELECT used_count FROM access_links WHERE token = ?")
+                .bind(&ip_limited_token)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(after_wrong_purpose, 2);
+
+        // 3. Invite code with max_uses = 2 raced by 10 parallel requests
+        let code = generate_invite_code(&pool, admin_id, Some("RACE-TEST"), "guest", 30, 2, true, true)
+            .await
+            .unwrap();
+        let mut invite_handles = Vec::new();
+        for _ in 0..10 {
+            let p = pool.clone();
+            let c = code.clone();
+            invite_handles.push(tokio::spawn(async move {
+                validate_invite_code(&p, &c, Some("guest"))
+                    .await
+                    .unwrap()
+                    .is_some()
+            }));
+        }
+        let mut invite_successes = 0;
+        for h in invite_handles {
+            if h.await.unwrap() {
+                invite_successes += 1;
+            }
+        }
+        assert_eq!(invite_successes, 2);
+        let invite_used: i64 =
+            sqlx::query_scalar("SELECT used_count FROM invite_codes WHERE code = ?")
+                .bind(&code)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(invite_used, 2);
+
+        pool.close().await;
     }
 }
