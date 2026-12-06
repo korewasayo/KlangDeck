@@ -24,7 +24,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::process::Command;
 use tokio_util::io::ReaderStream;
 
-use crate::audio::downloader::{download_audio_task, extract_media_url};
+use crate::audio::downloader::{download_audio_task, extract_media_url, validate_download_query};
 use crate::database::models::add_audit_log;
 use crate::security::auth::{can_user_upload_for_link, get_ban_status};
 use crate::security::client_ip::get_client_ip;
@@ -197,6 +197,7 @@ async fn submit_request(
     if raw_title.trim().is_empty() {
         return Err(ApiError::bad_request("Song title or link is required"));
     }
+    validate_download_query(&raw_title).map_err(ApiError::bad_request)?;
 
     let mut safe_title = sanitize_metadata_value(Some(&raw_title), 200);
     if safe_title.is_empty() {

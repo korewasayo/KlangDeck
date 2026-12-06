@@ -37,6 +37,279 @@ pub enum DownloadOutcome {
     },
 }
 
+const MAX_URL_LEN: usize = 2048;
+const MAX_SEARCH_QUERY_LEN: usize = 300;
+
+const ALLOWED_MEDIA_HOSTS: &[&str] = &[
+    "youtube.com",
+    "youtu.be",
+    "spotify.com",
+    "spotify.link",
+    "soundcloud.com",
+    "snd.sc",
+    "bandcamp.com",
+    "mixcloud.com",
+    "twitch.tv",
+    "vimeo.com",
+    "dailymotion.com",
+    "audiomack.com",
+    "deezer.com",
+];
+
+const SPOTIFY_HOSTS: &[&str] = &["spotify.com", "spotify.link"];
+
+const BLOCKED_URI_PREFIXES: &[&str] = &[
+    "file:",
+    "ftp:",
+    "ftps:",
+    "data:",
+    "javascript:",
+    "smb:",
+    "mailto:",
+    "about:",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValidatedQuery {
+    SpotifyUrl(String),
+    MediaUrl(String),
+    Search(String),
+}
+
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+    host == domain
+        || (host.len() > domain.len()
+            && host.ends_with(domain)
+            && host.as_bytes()[host.len() - domain.len() - 1] == b'.')
+}
+
+fn extract_http_host(url: &str) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("URL must not be empty.".to_string());
+    }
+    if trimmed.len() > MAX_URL_LEN {
+        return Err("URL is too long.".to_string());
+    }
+    if trimmed.starts_with('-') {
+        return Err("URL must not start with '-'.".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("URL contains invalid whitespace or control characters.".to_string());
+    }
+
+    let rest = if let Some(r) = trimmed.strip_prefix("https://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        r
+    } else if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        &trimmed[8..]
+    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        &trimmed[7..]
+    } else {
+        return Err("Only http:// and https:// URLs are allowed.".to_string());
+    };
+
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return Err("URL is missing a host.".to_string());
+    }
+    if authority.contains('@') {
+        return Err("URLs with embedded credentials are not allowed.".to_string());
+    }
+    if authority.starts_with('[') || authority.contains(']') {
+        return Err("Direct IPv6 host URLs are not allowed.".to_string());
+    }
+
+    let host_part = match authority.split_once(':') {
+        Some((h, port_str)) => {
+            if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+                return Err("URL contains an invalid port.".to_string());
+            }
+            h
+        }
+        None => authority,
+    };
+
+    let host = host_part.to_ascii_lowercase();
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.split('.').any(|label| {
+            label.is_empty()
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    {
+        return Err("URL contains an invalid hostname.".to_string());
+    }
+
+    Ok(host)
+}
+
+/// Validate that `raw` is an `http(s)://` URL belonging to an allowlisted media host.
+pub fn validate_media_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let host = extract_http_host(trimmed)?;
+    if !ALLOWED_MEDIA_HOSTS
+        .iter()
+        .any(|domain| host_matches_domain(&host, domain))
+    {
+        return Err(format!("Unsupported media host '{host}'."));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Validate a user-supplied song request (URL or plain search query) against
+/// CLI argument injection and disallowed URL schemes/hosts.
+pub fn validate_download_query(raw: &str) -> Result<ValidatedQuery, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Song title or link is required.".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("Query contains invalid control characters.".to_string());
+    }
+    if trimmed.starts_with('-') {
+        return Err("Query must not start with '-'.".to_string());
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if BLOCKED_URI_PREFIXES.iter().any(|p| lower.starts_with(p)) {
+        return Err("Unsupported URL scheme.".to_string());
+    }
+
+    if trimmed.contains("://") {
+        let validated_url = validate_media_url(trimmed)?;
+        let host = extract_http_host(&validated_url)?;
+        if SPOTIFY_HOSTS
+            .iter()
+            .any(|domain| host_matches_domain(&host, domain))
+        {
+            return Ok(ValidatedQuery::SpotifyUrl(validated_url));
+        }
+        return Ok(ValidatedQuery::MediaUrl(validated_url));
+    }
+
+    if trimmed.chars().count() > MAX_SEARCH_QUERY_LEN {
+        return Err("Search query is too long.".to_string());
+    }
+
+    Ok(ValidatedQuery::Search(trimmed.to_string()))
+}
+
+fn build_extract_media_cmd(ytdlp_bin: &str, source_url: &str, proxy: Option<&str>) -> Command {
+    let mut cmd = Command::new(ytdlp_bin);
+    cmd.args([
+        "--dump-single-json",
+        "--no-playlist",
+        "--format",
+        "bestaudio/best",
+        "--quiet",
+        "--no-warnings",
+        "--retries",
+        "3",
+        "--extractor-retries",
+        "3",
+        "--socket-timeout",
+        "20",
+    ]);
+    if let Some(p) = proxy {
+        cmd.args(["--proxy", p]);
+    }
+    cmd.arg("--").arg(source_url);
+    cmd
+}
+
+fn build_spotdl_cmd(
+    spotdl_bin: &str,
+    url: &str,
+    output_template: &str,
+    proxy: Option<&str>,
+) -> Command {
+    let mut cmd = Command::new(spotdl_bin);
+    cmd.args(["--output", output_template, "--format", "mp3"]);
+    if let Some(p) = proxy {
+        cmd.args(["--proxy", p]);
+    }
+    cmd.arg("--").arg(url);
+    cmd
+}
+
+fn build_ytdlp_probe_cmd(
+    ytdlp_bin: &str,
+    target: &str,
+    is_url: bool,
+    proxy: Option<&str>,
+) -> Command {
+    let mut cmd = Command::new(ytdlp_bin);
+    cmd.args([
+        "--dump-single-json",
+        "--no-download",
+        "--format",
+        "bestaudio/best",
+        "--quiet",
+        "--no-warnings",
+        "--retries",
+        "3",
+        "--fragment-retries",
+        "3",
+        "--extractor-retries",
+        "3",
+        "--socket-timeout",
+        "20",
+    ]);
+    if is_url {
+        cmd.arg("--no-playlist");
+    }
+    if let Some(p) = proxy {
+        cmd.args(["--proxy", p]);
+    }
+    cmd.arg("--").arg(target);
+    cmd
+}
+
+fn build_ytdlp_download_cmd(
+    ytdlp_bin: &str,
+    webpage_url: &str,
+    output_template: &str,
+    ffmpeg_location: &str,
+    proxy: Option<&str>,
+) -> Command {
+    let mut cmd = Command::new(ytdlp_bin);
+    cmd.args([
+        "--no-playlist",
+        "--format",
+        "bestaudio/best",
+        "--extract-audio",
+        "--audio-format",
+        "mp3",
+        "--audio-quality",
+        "192K",
+        "--output",
+        output_template,
+        "--quiet",
+        "--no-warnings",
+        "--retries",
+        "3",
+        "--fragment-retries",
+        "3",
+        "--extractor-retries",
+        "3",
+        "--socket-timeout",
+        "20",
+    ]);
+    if !ffmpeg_location.is_empty() {
+        cmd.args(["--ffmpeg-location", ffmpeg_location]);
+    }
+    if let Some(p) = proxy {
+        cmd.args(["--proxy", p]);
+    }
+    cmd.arg("--").arg(webpage_url);
+    cmd
+}
+
 fn proxy_attempts(proxies: &[String]) -> Vec<Option<&str>> {
     if proxies.is_empty() {
         vec![None]
@@ -51,6 +324,7 @@ pub fn extract_media_url(
     ytdlp_path: &str,
     proxies: &[String],
 ) -> Result<ExtractedMedia, String> {
+    let validated_url = validate_media_url(source_url)?;
     let ytdlp_bin = if ytdlp_path.is_empty() {
         "yt-dlp"
     } else {
@@ -59,25 +333,7 @@ pub fn extract_media_url(
     let mut last_error = "Media URL resolution failed.".to_string();
 
     for proxy in proxy_attempts(proxies) {
-        let mut cmd = Command::new(ytdlp_bin);
-        cmd.args([
-            "--dump-single-json",
-            "--no-playlist",
-            "--format",
-            "bestaudio/best",
-            "--quiet",
-            "--no-warnings",
-            "--retries",
-            "3",
-            "--extractor-retries",
-            "3",
-            "--socket-timeout",
-            "20",
-        ]);
-        if let Some(p) = proxy {
-            cmd.args(["--proxy", p]);
-        }
-        cmd.arg(source_url);
+        let mut cmd = build_extract_media_cmd(ytdlp_bin, &validated_url, proxy);
 
         match cmd.output() {
             Ok(out) if out.status.success() => {
@@ -168,6 +424,8 @@ pub fn download_audio_sync(
     spotdl_path: &str,
     proxies: &[String],
 ) -> Result<DownloadOutcome, String> {
+    let validated = validate_download_query(query)?;
+
     let ytdlp_bin = if ytdlp_path.is_empty() {
         "yt-dlp"
     } else {
@@ -181,7 +439,7 @@ pub fn download_audio_sync(
     fs::create_dir_all(upload_dir).map_err(|e| format!("Failed to create upload dir: {e}"))?;
     let file_id = random_urlsafe_token(12).replace(['-', '_'], "");
 
-    if query.contains("spotify.com") {
+    if let ValidatedQuery::SpotifyUrl(spotify_url) = validated {
         let output_template = upload_dir
             .join(format!("{file_id}.{{ext}}"))
             .to_string_lossy()
@@ -189,11 +447,7 @@ pub fn download_audio_sync(
         let mut last_error = "Failed to download from Spotify.".to_string();
 
         for proxy in proxy_attempts(proxies) {
-            let mut cmd = Command::new(spotdl_bin);
-            cmd.args([query, "--output", &output_template, "--format", "mp3"]);
-            if let Some(p) = proxy {
-                cmd.args(["--proxy", p]);
-            }
+            let mut cmd = build_spotdl_cmd(spotdl_bin, &spotify_url, &output_template, proxy);
 
             match cmd.output() {
                 Ok(out) if out.status.success() => {
@@ -237,6 +491,12 @@ pub fn download_audio_sync(
         return Err(last_error);
     }
 
+    let (probe_target, is_url, fallback_url) = match validated {
+        ValidatedQuery::MediaUrl(url) => (url.clone(), true, url),
+        ValidatedQuery::Search(text) => (format!("ytsearch1:{text}"), false, String::new()),
+        ValidatedQuery::SpotifyUrl(_) => unreachable!(),
+    };
+
     let output_template = upload_dir
         .join(format!("{file_id}.%(ext)s"))
         .to_string_lossy()
@@ -244,29 +504,7 @@ pub fn download_audio_sync(
     let mut last_error = "Audio download failed.".to_string();
 
     for proxy in proxy_attempts(proxies) {
-        let mut probe_cmd = Command::new(ytdlp_bin);
-        probe_cmd.args([
-            "--dump-single-json",
-            "--no-download",
-            "--default-search",
-            "ytsearch",
-            "--format",
-            "bestaudio/best",
-            "--quiet",
-            "--no-warnings",
-            "--retries",
-            "3",
-            "--fragment-retries",
-            "3",
-            "--extractor-retries",
-            "3",
-            "--socket-timeout",
-            "20",
-        ]);
-        if let Some(p) = proxy {
-            probe_cmd.args(["--proxy", p]);
-        }
-        probe_cmd.arg(query);
+        let mut probe_cmd = build_ytdlp_probe_cmd(ytdlp_bin, &probe_target, is_url, proxy);
 
         let probe_out = match probe_cmd.output() {
             Ok(o) if o.status.success() => o,
@@ -293,7 +531,7 @@ pub fn download_audio_sync(
             }
         };
 
-        let meta = match inspect_ytdlp_metadata(&probe_out.stdout, query) {
+        let meta = match inspect_ytdlp_metadata(&probe_out.stdout, &fallback_url) {
             Ok(m) => m,
             Err(YtdlpMetaError::Terminal(msg)) => return Err(msg),
             Err(YtdlpMetaError::Retryable(msg)) => {
@@ -302,44 +540,24 @@ pub fn download_audio_sync(
             }
         };
 
+        let validated_webpage_url = validate_media_url(&meta.webpage_url)?;
+
         if meta.is_live {
             return Ok(DownloadOutcome::LiveStream {
                 title: meta.title,
                 artist: meta.artist,
                 thumbnail_url: meta.thumbnail,
-                source_url: meta.webpage_url,
+                source_url: validated_webpage_url,
             });
         }
 
-        let mut dl_cmd = Command::new(ytdlp_bin);
-        dl_cmd.args([
-            "--format",
-            "bestaudio/best",
-            "--extract-audio",
-            "--audio-format",
-            "mp3",
-            "--audio-quality",
-            "192K",
-            "--output",
+        let mut dl_cmd = build_ytdlp_download_cmd(
+            ytdlp_bin,
+            &validated_webpage_url,
             &output_template,
-            "--quiet",
-            "--no-warnings",
-            "--retries",
-            "3",
-            "--fragment-retries",
-            "3",
-            "--extractor-retries",
-            "3",
-            "--socket-timeout",
-            "20",
-        ]);
-        if !ffmpeg_location.is_empty() {
-            dl_cmd.args(["--ffmpeg-location", ffmpeg_location]);
-        }
-        if let Some(p) = proxy {
-            dl_cmd.args(["--proxy", p]);
-        }
-        dl_cmd.arg(&meta.webpage_url);
+            ffmpeg_location,
+            proxy,
+        );
 
         match dl_cmd.output() {
             Ok(out) if out.status.success() => {
@@ -599,5 +817,121 @@ mod tests {
         assert_eq!(media.url, "https://cdn.example.com/audio.webm");
         assert_eq!(media.http_headers.get("User-Agent").unwrap(), "UA");
         assert_eq!(media.proxy.as_deref(), Some("http://proxy:8080"));
+    }
+
+    #[test]
+    fn rejects_cli_flag_injection_and_disallowed_urls() {
+        for bad in [
+            "",
+            "   ",
+            "--config-location /tmp/evil.conf",
+            "-o /tmp/pwned",
+            "  --batch-file /etc/passwd",
+            "--exec calc.exe",
+            "file:///etc/passwd",
+            "file:/etc/passwd",
+            "ftp://example.com/audio.mp3",
+            "javascript:alert(1)",
+            "http://127.0.0.1:8000/admin",
+            "http://169.254.169.254/latest/meta-data",
+            "https://[::1]/secret",
+            "https://evil.example/spotify.com/track/123",
+            "https://youtube.com@evil.example/watch?v=1",
+            "https://notyoutube.com/watch?v=1",
+            "https://youtube.com:notaport/watch?v=1",
+            "Darude\n--exec calc",
+        ] {
+            assert!(
+                validate_download_query(bad).is_err(),
+                "expected query to be rejected: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn classifies_allowed_media_urls_spotify_urls_and_searches() {
+        assert_eq!(
+            validate_download_query("https://www.youtube.com/watch?v=dQw4w9WgXcQ").unwrap(),
+            ValidatedQuery::MediaUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string())
+        );
+        assert_eq!(
+            validate_download_query("https://youtu.be/dQw4w9WgXcQ").unwrap(),
+            ValidatedQuery::MediaUrl("https://youtu.be/dQw4w9WgXcQ".to_string())
+        );
+        assert_eq!(
+            validate_download_query("https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT")
+                .unwrap(),
+            ValidatedQuery::SpotifyUrl(
+                "https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT".to_string()
+            )
+        );
+        assert_eq!(
+            validate_download_query("https://soundcloud.com/artist/track").unwrap(),
+            ValidatedQuery::MediaUrl("https://soundcloud.com/artist/track".to_string())
+        );
+        assert_eq!(
+            validate_download_query("  Star Wars: Main Theme  ").unwrap(),
+            ValidatedQuery::Search("Star Wars: Main Theme".to_string())
+        );
+    }
+
+    #[test]
+    fn subprocess_builders_always_place_double_dash_before_target() {
+        let extract = build_extract_media_cmd("yt-dlp", "https://youtu.be/abc", None);
+        let extract_args: Vec<_> = extract
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            &extract_args[extract_args.len() - 2..],
+            &["--".to_string(), "https://youtu.be/abc".to_string()]
+        );
+
+        let spotdl = build_spotdl_cmd(
+            "spotdl",
+            "https://open.spotify.com/track/123",
+            "/tmp/out.{ext}",
+            None,
+        );
+        let spotdl_args: Vec<_> = spotdl
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            &spotdl_args[spotdl_args.len() - 2..],
+            &[
+                "--".to_string(),
+                "https://open.spotify.com/track/123".to_string()
+            ]
+        );
+
+        let probe = build_ytdlp_probe_cmd("yt-dlp", "ytsearch1:Darude Sandstorm", false, None);
+        let probe_args: Vec<_> = probe
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            &probe_args[probe_args.len() - 2..],
+            &["--".to_string(), "ytsearch1:Darude Sandstorm".to_string()]
+        );
+
+        let dl = build_ytdlp_download_cmd(
+            "yt-dlp",
+            "https://www.youtube.com/watch?v=abc",
+            "/tmp/out.%(ext)s",
+            "",
+            None,
+        );
+        let dl_args: Vec<_> = dl
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            &dl_args[dl_args.len() - 2..],
+            &[
+                "--".to_string(),
+                "https://www.youtube.com/watch?v=abc".to_string()
+            ]
+        );
     }
 }
