@@ -18,6 +18,20 @@ pub const VBAN_HEADER_LEN: usize = 28;
 pub const VBAN_MAGIC: &[u8; 4] = b"VBAN";
 const SOCKET_BUF_BYTES: usize = 1024 * 1024;
 
+/// Official VBAN protocol sample-rate table (`VBAN_SRList`, indices 0..=20).
+pub const VBAN_SR_LIST: [u32; 21] = [
+    6000, 12000, 24000, 48000, 96000, 192000, 384000, 8000, 16000, 32000, 64000, 128000, 256000,
+    512000, 11025, 22050, 44100, 88200, 176400, 352800, 705600,
+];
+
+/// Map a sample rate in Hz to its VBAN header `format_SR` index (audio protocol, 0..=20).
+pub fn sample_rate_to_vban_sr(sample_rate: u32) -> Option<u8> {
+    VBAN_SR_LIST
+        .iter()
+        .position(|&sr| sr == sample_rate)
+        .map(|idx| idx as u8)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RouteDestination {
     pub dest_ip: String,
@@ -333,5 +347,16 @@ mod tests {
 
         rewrite_stream_name(&mut header, "DJLive");
         assert_eq!(extract_stream_name(&header[8..24]), "DJLive");
+    }
+
+    #[test]
+    fn maps_standard_sample_rates_to_vban_spec_indices() {
+        assert_eq!(sample_rate_to_vban_sr(48000), Some(3));
+        assert_eq!(sample_rate_to_vban_sr(44100), Some(16));
+        assert_eq!(sample_rate_to_vban_sr(96000), Some(4));
+        assert_eq!(sample_rate_to_vban_sr(8000), Some(7));
+        assert_eq!(sample_rate_to_vban_sr(11025), Some(14));
+        assert_eq!(sample_rate_to_vban_sr(705600), Some(20));
+        assert_eq!(sample_rate_to_vban_sr(12345), None);
     }
 }

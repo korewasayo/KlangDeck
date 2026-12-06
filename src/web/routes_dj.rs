@@ -19,11 +19,16 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::Arc;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::security::rbac::{has_permission, AuthenticatedUser};
-use crate::vban_engine::build_vban_header;
+use crate::vban_engine::{build_vban_header, sample_rate_to_vban_sr, VBAN_HEADER_LEN};
 use crate::web::app::{origin_matches_host, peer_ip_from_opt, ApiError, AppState};
+
+const STEREO_S16LE_FRAME_BYTES: usize = 4;
+const MAX_VBAN_SAMPLES_PER_PACKET: usize = 256;
+const MAX_VBAN_PCM_BYTES: usize = MAX_VBAN_SAMPLES_PER_PACKET * STEREO_S16LE_FRAME_BYTES;
+const MAX_WS_PCM_BYTES: usize = 64 * 1024;
 
 pub fn router() -> Router<Arc<AppState>> {
     let ws_router = Router::new()
@@ -166,31 +171,34 @@ async fn handle_dj_socket(
     let mut frame_counter: u32 = 0;
     let stream_name = &state.config.dj_stream_name;
     let udp_port = state.config.vban_dest_port;
-    let sr_byte: u8 = 3; // 48000 Hz index in VBAN spec
+    let sr_byte: u8 = match sample_rate_to_vban_sr(state.config.dj_sample_rate) {
+        Some(sr) => sr,
+        None => {
+            warn!(
+                "Unsupported DJ_SAMPLE_RATE={}, falling back to 48000 Hz (VBAN index 3)",
+                state.config.dj_sample_rate
+            );
+            3
+        }
+    };
 
     while let Some(msg_res) = socket.recv().await {
         match msg_res {
-            Ok(Message::Binary(mut data)) => {
-                if data.is_empty() {
+            Ok(Message::Binary(data)) => {
+                if data.len() > MAX_WS_PCM_BYTES {
+                    warn!(
+                        "Dropping oversized DJ WebSocket audio frame ({} bytes > max {})",
+                        data.len(),
+                        MAX_WS_PCM_BYTES
+                    );
                     continue;
                 }
-                if data.len() < 1024 {
-                    data.resize(1024, 0);
+
+                let packets =
+                    build_dj_vban_packets(&data, sr_byte, stream_name, &mut frame_counter);
+                if packets.is_empty() {
+                    continue;
                 }
-
-                let num_samples = ((data.len() / 4).saturating_sub(1)) as u8;
-                let header = build_vban_header(
-                    sr_byte,
-                    num_samples,
-                    1,
-                    1,
-                    stream_name,
-                    frame_counter,
-                );
-
-                let mut packet = Vec::with_capacity(28 + data.len());
-                packet.extend_from_slice(&header);
-                packet.extend_from_slice(&data);
 
                 let routes = state.vban.get_routes();
                 let mut destinations = HashSet::new();
@@ -205,13 +213,13 @@ async fn handle_dj_socket(
                     destinations.insert("127.0.0.1".to_string());
                 }
 
-                for dest_ip in destinations {
-                    if let Ok(ip) = dest_ip.parse::<IpAddr>() {
-                        let _ = udp_sock.send_to(&packet, SocketAddr::new(ip, udp_port));
+                for packet in &packets {
+                    for dest_ip in &destinations {
+                        if let Ok(ip) = dest_ip.parse::<IpAddr>() {
+                            let _ = udp_sock.send_to(packet, SocketAddr::new(ip, udp_port));
+                        }
                     }
                 }
-
-                frame_counter = frame_counter.wrapping_add(1);
             }
             Ok(Message::Close(_)) => break,
             Ok(_) => {}
@@ -224,6 +232,43 @@ async fn handle_dj_socket(
 
     *state.active_dj.lock().expect("active_dj lock poisoned") = None;
     info!("🎤 DJ '{}' disconnected; live mic stream ended.", user.username);
+}
+
+/// Split raw stereo `s16le` PCM into spec-compliant VBAN packets of at most 256 samples (1024 bytes).
+fn build_dj_vban_packets(
+    pcm: &[u8],
+    sr_byte: u8,
+    stream_name: &str,
+    frame_counter: &mut u32,
+) -> Vec<Vec<u8>> {
+    let aligned_len = (pcm.len().min(MAX_WS_PCM_BYTES) / STEREO_S16LE_FRAME_BYTES)
+        * STEREO_S16LE_FRAME_BYTES;
+    if aligned_len == 0 {
+        return Vec::new();
+    }
+
+    let mut packets = Vec::with_capacity(aligned_len.div_ceil(MAX_VBAN_PCM_BYTES));
+    for chunk in pcm[..aligned_len].chunks(MAX_VBAN_PCM_BYTES) {
+        let sample_count = chunk.len() / STEREO_S16LE_FRAME_BYTES;
+        let num_samples_minus_one = (sample_count - 1) as u8;
+        let header = build_vban_header(
+            sr_byte,
+            num_samples_minus_one,
+            1,
+            1,
+            stream_name,
+            *frame_counter,
+        );
+
+        let mut packet = Vec::with_capacity(VBAN_HEADER_LEN + chunk.len());
+        packet.extend_from_slice(&header);
+        packet.extend_from_slice(chunk);
+        packets.push(packet);
+
+        *frame_counter = frame_counter.wrapping_add(1);
+    }
+
+    packets
 }
 
 #[cfg(test)]
@@ -316,5 +361,44 @@ mod tests {
             .await
             .unwrap();
         assert_ne!(same_origin.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn dj_packetizer_chunks_large_frames_and_sets_configured_sample_rate() {
+        let sr_44100 = sample_rate_to_vban_sr(44100).unwrap();
+        assert_eq!(sr_44100, 16);
+
+        // Empty or sub-frame (< 4 bytes) produces no packets and does not advance counter
+        let mut counter = 5;
+        assert!(build_dj_vban_packets(&[], sr_44100, "DJLive", &mut counter).is_empty());
+        assert!(build_dj_vban_packets(&[1, 2, 3], sr_44100, "DJLive", &mut counter).is_empty());
+        assert_eq!(counter, 5);
+
+        // 512 bytes = 128 stereo s16le samples -> 1 packet with nbc = 127 (no silence padding)
+        let small = vec![0xAA; 512];
+        let pkts = build_dj_vban_packets(&small, sr_44100, "DJLive", &mut counter);
+        assert_eq!(pkts.len(), 1);
+        assert_eq!(pkts[0].len(), VBAN_HEADER_LEN + 512);
+        assert_eq!(pkts[0][4], 16); // 44.1 kHz
+        assert_eq!(pkts[0][5], 127); // 128 samples - 1
+        assert_eq!(u32::from_le_bytes(pkts[0][24..28].try_into().unwrap()), 5);
+        assert_eq!(counter, 6);
+
+        // 2500 bytes = 625 samples -> 3 packets (256, 256, 113 samples), zero u8 wraparound
+        let large = vec![0x55; 2500];
+        let pkts = build_dj_vban_packets(&large, sr_44100, "DJLive", &mut counter);
+        assert_eq!(pkts.len(), 3);
+        assert_eq!(pkts[0].len(), VBAN_HEADER_LEN + 1024);
+        assert_eq!(pkts[0][5], 255);
+        assert_eq!(u32::from_le_bytes(pkts[0][24..28].try_into().unwrap()), 6);
+
+        assert_eq!(pkts[1].len(), VBAN_HEADER_LEN + 1024);
+        assert_eq!(pkts[1][5], 255);
+        assert_eq!(u32::from_le_bytes(pkts[1][24..28].try_into().unwrap()), 7);
+
+        assert_eq!(pkts[2].len(), VBAN_HEADER_LEN + 452);
+        assert_eq!(pkts[2][5], 112); // 113 samples - 1
+        assert_eq!(u32::from_le_bytes(pkts[2][24..28].try_into().unwrap()), 8);
+        assert_eq!(counter, 9);
     }
 }
