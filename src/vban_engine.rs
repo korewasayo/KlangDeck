@@ -10,6 +10,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use thiserror::Error;
 use tracing::{error, info};
@@ -52,6 +53,7 @@ pub enum RouteError {
 #[derive(Debug, Clone)]
 pub struct VbanEngine {
     routes: Arc<RwLock<RouteMap>>,
+    version: Arc<AtomicU64>,
     config_file: PathBuf,
 }
 
@@ -60,10 +62,16 @@ impl VbanEngine {
     pub fn new(config_file: impl Into<PathBuf>) -> Self {
         let engine = Self {
             routes: Arc::new(RwLock::new(HashMap::new())),
+            version: Arc::new(AtomicU64::new(1)),
             config_file: config_file.into(),
         };
         engine.load_config();
         engine
+    }
+
+    /// Monotonically increasing version counter bumped whenever the route table changes.
+    pub fn routes_version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
     }
 
     pub fn load_config(&self) {
@@ -85,6 +93,7 @@ impl VbanEngine {
             *guard = HashMap::new();
             save_config_nolock(&self.config_file, &guard);
         }
+        self.version.fetch_add(1, Ordering::Release);
     }
 
     pub fn get_routes(&self) -> RouteMap {
@@ -105,6 +114,7 @@ impl VbanEngine {
                     dest.active = !dest.active;
                     let new_state = dest.active;
                     save_config_nolock(&self.config_file, &guard);
+                    self.version.fetch_add(1, Ordering::Release);
                     return Ok(new_state);
                 }
             }
@@ -128,6 +138,7 @@ impl VbanEngine {
                     guard.remove(&route_key);
                 }
                 save_config_nolock(&self.config_file, &guard);
+                self.version.fetch_add(1, Ordering::Release);
                 return Ok(());
             }
         }
@@ -153,6 +164,7 @@ impl VbanEngine {
             active: true,
         });
         save_config_nolock(&self.config_file, &guard);
+        self.version.fetch_add(1, Ordering::Release);
         Ok(())
     }
 

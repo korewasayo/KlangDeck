@@ -19,6 +19,55 @@ use crate::security::file_validator::extract_mp3_metadata;
 use crate::vban_engine::{build_vban_header, VbanEngine};
 
 const PCM_FRAME_BYTES: usize = 1024;
+const MAX_PACING_LAG: Duration = Duration::from_millis(100);
+
+/// Exact cumulative duration for `packet_index` 256-sample packets at 48 kHz:
+/// `packet_index * 256 / 48_000` s = `packet_index * 16_000_000 / 3` ns.
+fn vban_packet_offset(packet_index: u64) -> Duration {
+    let nanos: u128 = (packet_index as u128) * 16_000_000 / 3;
+    Duration::from_nanos(nanos as u64)
+}
+
+/// Monotonic clock pacer emitting one 256-sample stereo 48 kHz VBAN packet every 5.333... ms.
+///
+/// Resets cleanly on pause/resume or excessive stall lag (> 100 ms) so receivers never suffer
+/// jitter-buffer bursts from buffered `ffmpeg` pipe output or stalled live streams.
+struct VbanPacer {
+    origin: Option<Instant>,
+    packets_sent: u64,
+}
+
+impl VbanPacer {
+    fn new() -> Self {
+        Self {
+            origin: None,
+            packets_sent: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.origin = None;
+        self.packets_sent = 0;
+    }
+
+    fn next_wait(&mut self, now: Instant) -> Duration {
+        let origin = *self.origin.get_or_insert(now);
+        let target = origin + vban_packet_offset(self.packets_sent);
+
+        if target > now {
+            self.packets_sent += 1;
+            target - now
+        } else if now.saturating_duration_since(target) > MAX_PACING_LAG {
+            // Re-anchor after a network stall so buffered audio plays at 1x instead of bursting.
+            self.origin = Some(now);
+            self.packets_sent = 1;
+            Duration::ZERO
+        } else {
+            self.packets_sent += 1;
+            Duration::ZERO
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PlayerStatus {
@@ -295,7 +344,9 @@ impl AudioPlayer {
                     &start_time.to_string(),
                 ]);
             }
-            cmd.args(["-re", "-i", &source]);
+            // Decode at pipe-backpressure speed; `VbanPacer` handles real-time pacing
+            // cleanly across pause/resume without `ffmpeg -re` clock backlog bursts.
+            cmd.args(["-i", &source]);
         }
 
         cmd.args([
@@ -345,14 +396,16 @@ impl AudioPlayer {
         let mut frame_counter: u32 = 0;
         let mut pcm_buf = vec![0u8; PCM_FRAME_BYTES];
         let mut packet = vec![0u8; 28 + PCM_FRAME_BYTES];
+        let mut pacer = VbanPacer::new();
+        let mut cached_route_version: u64 = 0;
+        let mut cached_destinations: Vec<(IpAddr, String)> = Vec::new();
 
         loop {
-            let (should_continue, is_paused, volume) = {
+            let (should_continue, is_paused) = {
                 let guard = self.inner.lock().expect("player lock poisoned");
                 (
                     guard.generation == generation && guard.is_playing,
                     guard.is_paused,
-                    guard.volume,
                 )
             };
 
@@ -360,7 +413,8 @@ impl AudioPlayer {
                 break;
             }
             if is_paused {
-                std::thread::sleep(Duration::from_millis(100));
+                pacer.reset();
+                std::thread::sleep(Duration::from_millis(20));
                 continue;
             }
 
@@ -370,23 +424,51 @@ impl AudioPlayer {
                 Err(_) => break,
             };
 
+            // Re-check playback state in case stop/pause occurred while reading from ffmpeg.
+            let active_volume = loop {
+                let (still_playing, paused_now, vol_now) = {
+                    let guard = self.inner.lock().expect("player lock poisoned");
+                    (
+                        guard.generation == generation && guard.is_playing,
+                        guard.is_paused,
+                        guard.volume,
+                    )
+                };
+                if !still_playing {
+                    self.cleanup_child_if_current(generation);
+                    return;
+                }
+                if !paused_now {
+                    break vol_now;
+                }
+                pacer.reset();
+                std::thread::sleep(Duration::from_millis(20));
+            };
+
             if bytes_read < PCM_FRAME_BYTES {
                 pcm_buf[bytes_read..].fill(0);
             }
 
-            if (volume - 1.0).abs() > f32::EPSILON {
-                scale_pcm_s16le(&mut pcm_buf, volume);
+            if (active_volume - 1.0).abs() > f32::EPSILON {
+                scale_pcm_s16le(&mut pcm_buf, active_volume);
             }
 
-            let destinations = self.collect_active_destinations();
-            for (dest_ip, stream_name) in destinations {
-                let Ok(ip) = dest_ip.parse::<IpAddr>() else {
-                    continue;
-                };
-                let header = build_vban_header(3, 255, 1, 1, &stream_name, frame_counter);
+            let wait = pacer.next_wait(Instant::now());
+            if !wait.is_zero() {
+                std::thread::sleep(wait);
+            }
+
+            let current_version = self.vban_engine.routes_version();
+            if current_version != cached_route_version {
+                cached_destinations = self.collect_active_destinations();
+                cached_route_version = current_version;
+            }
+
+            for (ip, stream_name) in &cached_destinations {
+                let header = build_vban_header(3, 255, 1, 1, stream_name, frame_counter);
                 packet[..28].copy_from_slice(&header);
                 packet[28..].copy_from_slice(&pcm_buf);
-                let _ = sock.send_to(&packet, SocketAddr::new(ip, self.udp_port));
+                let _ = sock.send_to(&packet, SocketAddr::new(*ip, self.udp_port));
             }
 
             frame_counter = frame_counter.wrapping_add(1);
@@ -395,23 +477,28 @@ impl AudioPlayer {
         self.cleanup_child_if_current(generation);
     }
 
-    fn collect_active_destinations(&self) -> HashSet<(String, String)> {
+    fn collect_active_destinations(&self) -> Vec<(IpAddr, String)> {
         let routes = self.vban_engine.get_routes();
         let mut active = HashSet::new();
         for (route_key, dest_list) in routes {
-            let Some((_, stream_name)) = route_key.split_once("::") else {
+            let Some((_, stream_name)) = route_key.rsplit_once("::") else {
                 continue;
             };
             for dest in dest_list {
                 if dest.active {
-                    active.insert((dest.dest_ip, stream_name.to_string()));
+                    if let Ok(ip) = dest.dest_ip.parse::<IpAddr>() {
+                        active.insert((ip, stream_name.to_string()));
+                    }
                 }
             }
         }
         if active.is_empty() {
-            active.insert(("127.0.0.1".to_string(), "CableAS1".to_string()));
+            active.insert((
+                IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                "CableAS1".to_string(),
+            ));
         }
-        active
+        active.into_iter().collect()
     }
 
     fn mark_finished_if_current(&self, generation: u64) {
@@ -501,5 +588,36 @@ mod tests {
         assert_eq!(player.get_status().volume, 1.0);
         player.set_volume(-0.2);
         assert_eq!(player.get_status().volume, 0.0);
+    }
+
+    #[test]
+    fn vban_pacer_maintains_exact_cadence_and_resets_after_pause_or_stall() {
+        // Exact integer arithmetic with zero cumulative drift over long durations
+        assert_eq!(vban_packet_offset(0), Duration::ZERO);
+        assert_eq!(vban_packet_offset(3), Duration::from_millis(16));
+        assert_eq!(vban_packet_offset(1875), Duration::from_secs(10));
+        assert_eq!(vban_packet_offset(675_000), Duration::from_secs(3600));
+
+        let mut pacer = VbanPacer::new();
+        let t0 = Instant::now();
+
+        // Packet 0 sends immediately; packet 1 waits 5.333... ms
+        assert_eq!(pacer.next_wait(t0), Duration::ZERO);
+        assert_eq!(pacer.next_wait(t0), vban_packet_offset(1));
+        assert_eq!(
+            pacer.next_wait(t0 + Duration::from_millis(5)),
+            vban_packet_offset(2) - Duration::from_millis(5)
+        );
+
+        // Pausing resets the clock so resuming 10 seconds later never bursts packets
+        pacer.reset();
+        let after_pause = t0 + Duration::from_secs(10);
+        assert_eq!(pacer.next_wait(after_pause), Duration::ZERO);
+        assert_eq!(pacer.next_wait(after_pause), vban_packet_offset(1));
+
+        // Live-stream stall > MAX_PACING_LAG re-anchors the clock instead of bursting
+        let after_stall = after_pause + Duration::from_secs(2);
+        assert_eq!(pacer.next_wait(after_stall), Duration::ZERO);
+        assert_eq!(pacer.next_wait(after_stall), vban_packet_offset(1));
     }
 }
