@@ -20,6 +20,10 @@ use crate::security::auth::{
 use crate::security::client_ip::get_client_ip;
 use crate::web::app::{peer_ip_from_opt, ApiError, AppState};
 
+const MAX_LINKS_PER_REQUEST: i64 = 100;
+const ALLOWED_LINK_ROLES: &[&str] = &["guest", "user"];
+const ALLOWED_LINK_PURPOSES: &[&str] = &["login", "upload"];
+
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/admin/api/links/generate", post(generate_links))
@@ -55,15 +59,28 @@ async fn generate_links(
         .require_permission(&headers, peer, "generate_links")
         .await?;
 
-    let count = data.count.unwrap_or(1).max(1);
+    let count = data.count.unwrap_or(1).clamp(1, MAX_LINKS_PER_REQUEST);
     let purpose = data
         .purpose
         .unwrap_or_else(|| "upload".to_string())
+        .trim()
         .to_lowercase();
+    if !ALLOWED_LINK_PURPOSES.contains(&purpose.as_str()) {
+        return Err(ApiError::bad_request(
+            "Invalid purpose: must be 'login' or 'upload'",
+        ));
+    }
+
     let allowed_role = data
         .allowed_role
         .unwrap_or_else(|| "guest".to_string())
+        .trim()
         .to_lowercase();
+    if !ALLOWED_LINK_ROLES.contains(&allowed_role.as_str()) {
+        return Err(ApiError::bad_request(
+            "Invalid allowed_role: must be 'guest' or 'user'",
+        ));
+    }
     let max_uses = data.max_uses.unwrap_or(1).max(1);
     let per_ip_limit = data.per_ip_limit.unwrap_or(1).max(1);
     let per_user_agent_limit = data.per_user_agent_limit.unwrap_or(1).max(1);
@@ -187,4 +204,162 @@ async fn delete_link(
     .await;
 
     Ok(Json(json!({"status": "success"})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::player::AudioPlayer;
+    use crate::config::AppConfig;
+    use crate::database::db::connect_in_memory;
+    use crate::database::models::{init_db, seed_super_admin};
+    use crate::security::tokens::generate_session_token;
+    use crate::vban_engine::VbanEngine;
+    use crate::web::app::create_application;
+    use axum::{
+        body::Body,
+        http::{header, Method, Request, StatusCode},
+    };
+    use tower::ServiceExt;
+
+    async fn setup_app() -> (Router, Arc<AppState>, tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::load();
+        cfg.static_dir = dir.path().join("static");
+        cfg.templates_dir = dir.path().join("templates");
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+        seed_super_admin(&pool, "admin", "hash").await.unwrap();
+
+        let admin_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let admin_token = generate_session_token(&pool, admin_id, "unknown", 30)
+            .await
+            .unwrap();
+
+        let vban = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        let player = AudioPlayer::new(
+            Arc::clone(&vban),
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            6980,
+            vec![],
+        );
+        let state = Arc::new(AppState::new(cfg, pool, vban, player));
+        let app = create_application(Arc::clone(&state));
+        (app, state, dir, admin_token)
+    }
+
+    #[tokio::test]
+    async fn link_generation_clamps_count_and_validates_role_and_purpose() {
+        let (app, state, _dir, admin_token) = setup_app().await;
+
+        // Disallowed roles are rejected with 400
+        for bad_role in ["super_admin", "admin", "moderator", "arbitrary"] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/admin/api/links/generate")
+                        .header(header::HOST, "localhost:8000")
+                        .header(header::ORIGIN, "http://localhost:8000")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::COOKIE, format!("session_token={admin_token}"))
+                        .body(Body::from(
+                            json!({ "count": 1, "allowed_role": bad_role, "purpose": "login" })
+                                .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for allowed_role={bad_role}"
+            );
+        }
+
+        // Disallowed purpose is rejected with 400
+        let bad_purpose = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/admin/api/links/generate")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::from(
+                        json!({ "count": 1, "allowed_role": "guest", "purpose": "admin_backdoor" })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_purpose.status(), StatusCode::BAD_REQUEST);
+
+        // Excessively large count is clamped to 100
+        let clamped_high = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/admin/api/links/generate")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::from(
+                        json!({ "count": 999999, "allowed_role": "guest", "purpose": "login" })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clamped_high.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(clamped_high.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["urls"].as_array().unwrap().len(), 100);
+
+        // Non-positive count is clamped to 1 and valid "user" role succeeds
+        let clamped_low = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/admin/api/links/generate")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::from(
+                        json!({ "count": -5, "allowed_role": "user", "purpose": "upload" })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clamped_low.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(clamped_low.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["urls"].as_array().unwrap().len(), 1);
+
+        let total_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM access_links")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+        assert_eq!(total_rows, 101);
+    }
 }
