@@ -6,9 +6,17 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::{DateTime, Duration, NaiveDateTime, Utc};
 use rand::RngCore;
+use sha2::{Digest, Sha256};
 use sqlx::{FromRow, SqlitePool};
 
 use crate::security::rbac::AuthenticatedUser;
+
+/// Compute the lowercase hex SHA-256 digest of a raw session token for DB storage and lookup.
+pub fn hash_session_token(token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(token.as_bytes());
+    hex::encode(hasher.finalize())
+}
 
 /// Generate a URL-safe random token (`secrets.token_urlsafe(32)` equivalent).
 pub fn random_urlsafe_token(num_bytes: usize) -> String {
@@ -54,7 +62,7 @@ struct SessionLookupRow {
     source_link_id: Option<i64>,
 }
 
-/// Create a new session for `user_id` bound to `ip`.
+/// Create a new session for `user_id` bound to `ip`, storing only `sha256(token)` in SQLite.
 pub async fn generate_session_token(
     pool: &SqlitePool,
     user_id: i64,
@@ -62,11 +70,12 @@ pub async fn generate_session_token(
     session_timeout_minutes: i64,
 ) -> Result<String, sqlx::Error> {
     let token = random_urlsafe_token(32);
+    let token_hash = hash_session_token(&token);
     let expires_at = utc_offset_iso(session_timeout_minutes);
 
     sqlx::query("INSERT INTO sessions (user_id, token, ip_address, expires_at) VALUES (?, ?, ?, ?)")
         .bind(user_id)
-        .bind(&token)
+        .bind(&token_hash)
         .bind(ip)
         .bind(&expires_at)
         .execute(pool)
@@ -82,6 +91,7 @@ pub async fn get_session_user(
     ip: Option<&str>,
     session_timeout_minutes: i64,
 ) -> Result<Option<AuthenticatedUser>, sqlx::Error> {
+    let token_hash = hash_session_token(token);
     let row: Option<SessionLookupRow> = sqlx::query_as(
         r#"SELECT s.id as session_id, s.ip_address, s.expires_at,
                   u.id as user_id, u.username, u.role, u.is_active, u.source_link_id
@@ -89,7 +99,7 @@ pub async fn get_session_user(
            JOIN users u ON s.user_id = u.id
            WHERE s.token = ?"#,
     )
-    .bind(token)
+    .bind(&token_hash)
     .fetch_optional(pool)
     .await?;
 
@@ -151,8 +161,9 @@ pub async fn is_token_valid(
 }
 
 pub async fn invalidate_token(pool: &SqlitePool, token: &str) -> Result<(), sqlx::Error> {
+    let token_hash = hash_session_token(token);
     sqlx::query("DELETE FROM sessions WHERE token = ?")
-        .bind(token)
+        .bind(&token_hash)
         .execute(pool)
         .await?;
     Ok(())
@@ -197,7 +208,24 @@ mod tests {
             .await
             .unwrap();
 
-        // Matching IP succeeds
+        // Only sha256(token) is persisted in SQLite, never the plaintext cookie token
+        let stored_token: String =
+            sqlx::query_scalar("SELECT token FROM sessions WHERE user_id = ?")
+                .bind(user_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_ne!(stored_token, token);
+        assert_eq!(stored_token, hash_session_token(&token));
+        assert_eq!(stored_token.len(), 64);
+
+        // Presenting the DB hash directly as a cookie must fail
+        assert!(get_session_user(&pool, &stored_token, Some("10.0.0.1"), 30)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Matching IP succeeds with raw token
         let user = get_session_user(&pool, &token, Some("10.0.0.1"), 30)
             .await
             .unwrap()
