@@ -6,7 +6,7 @@
 
 use std::env;
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -45,6 +45,21 @@ pub fn find_cloudflared() -> Option<PathBuf> {
     None
 }
 
+fn build_cloudflared_command(cloudflared: &Path, port: u16, tunnel_token: &str) -> Command {
+    let mut cmd = Command::new(cloudflared);
+    let token = tunnel_token.trim();
+    if !token.is_empty() {
+        cmd.args(["tunnel", "run"]);
+        cmd.env("TUNNEL_TOKEN", token);
+    } else {
+        let local_url = format!("http://localhost:{port}");
+        cmd.args(["tunnel", "--url", &local_url, "--no-autoupdate"]);
+        cmd.env_remove("TUNNEL_TOKEN");
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd
+}
+
 /// Start a Cloudflare Tunnel pointing at `http://localhost:{port}`.
 ///
 /// Blocks until the `cloudflared` process exits; intended for a background thread.
@@ -60,17 +75,12 @@ pub fn start_tunnel(port: u16, tunnel_token: &str) {
 
     SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
 
-    let mut cmd = Command::new(&cloudflared);
-    if !tunnel_token.is_empty() {
-        cmd.args(["tunnel", "run", "--token", tunnel_token]);
+    let mut cmd = build_cloudflared_command(&cloudflared, port, tunnel_token);
+    if !tunnel_token.trim().is_empty() {
         info!("🌐 Starting named Cloudflare Tunnel...");
     } else {
-        let local_url = format!("http://localhost:{port}");
-        cmd.args(["tunnel", "--url", &local_url, "--no-autoupdate"]);
-        info!("🌐 Starting quick Cloudflare Tunnel → {local_url}");
+        info!("🌐 Starting quick Cloudflare Tunnel → http://localhost:{port}");
     }
-
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -155,5 +165,48 @@ fn log_tunnel_line(raw: &str) {
         error!("🌐 Tunnel: {line}");
     } else {
         debug!("🌐 Tunnel: {line}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn named_tunnel_passes_token_via_env_not_cli_args() {
+        let secret = "super-secret-cf-token-value";
+        let cmd = build_cloudflared_command(Path::new("cloudflared"), 8000, secret);
+
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, vec!["tunnel", "run"]);
+        assert!(!args.iter().any(|a| a == "--token" || a.contains(secret)));
+
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(envs
+            .iter()
+            .any(|(k, v)| *k == OsStr::new("TUNNEL_TOKEN") && *v == Some(OsStr::new(secret))));
+    }
+
+    #[test]
+    fn quick_tunnel_omits_token_and_clears_inherited_env() {
+        let cmd = build_cloudflared_command(Path::new("cloudflared"), 8080, "   ");
+
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec!["tunnel", "--url", "http://localhost:8080", "--no-autoupdate"]
+        );
+
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(envs
+            .iter()
+            .any(|(k, v)| *k == OsStr::new("TUNNEL_TOKEN") && v.is_none()));
     }
 }
