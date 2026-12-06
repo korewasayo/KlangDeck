@@ -39,21 +39,28 @@ pub struct Mp3Metadata {
     pub duration: f64,
 }
 
-/// Normalize metadata for safe HTML/UI display and DB storage (escapes `<`, `>`, `&`).
+/// Normalize metadata text for clean DB storage (strips control characters, collapses
+/// whitespace, and truncates to `max_length` without HTML-encoding, so escaping happens
+/// only at render time).
 pub fn sanitize_metadata_value(value: Option<&str>, max_length: usize) -> String {
     let Some(raw) = value else {
         return String::new();
     };
-    let normalized = raw
-        .trim()
-        .replace('\0', "")
-        .replace(['\r', '\n', '\t'], " ");
+    let normalized: String = raw
+        .chars()
+        .map(|c| match c {
+            '\r' | '\n' | '\t' => ' ',
+            c if c.is_control() => ' ',
+            other => other,
+        })
+        .collect();
     let collapsed: String = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
-    let escaped = collapsed
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
-    escaped.chars().take(max_length).collect::<String>().trim().to_string()
+    collapsed
+        .chars()
+        .take(max_length)
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 /// Safely extract MP3 tags and duration via `ffprobe`.
@@ -341,8 +348,12 @@ mod tests {
 
     #[test]
     fn sanitizes_metadata_and_quarantines_safely() {
-        let clean = sanitize_metadata_value(Some("  <script>Alert</script>\n\tTitle & More  "), 100);
-        assert_eq!(clean, "&lt;script&gt;Alert&lt;/script&gt; Title &amp; More");
+        let clean = sanitize_metadata_value(
+            Some("  <script>Alert</script>\x00\n\tTitle & More  "),
+            100,
+        );
+        assert_eq!(clean, "<script>Alert</script> Title & More");
+        assert_eq!(sanitize_metadata_value(Some("Rock & Roll"), 6), "Rock &");
 
         let dir = tempfile::tempdir().unwrap();
         let qpath = quarantine_file(

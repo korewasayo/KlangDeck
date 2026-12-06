@@ -15,6 +15,7 @@ use tracing::{error, info, warn};
 
 use crate::config::AppConfig;
 use crate::database::models::add_audit_log;
+use crate::security::file_validator::sanitize_metadata_value;
 use crate::security::tokens::random_urlsafe_token;
 use crate::web::app::DownloadQueueGuard;
 
@@ -651,20 +652,35 @@ fn inspect_ytdlp_metadata(raw: &[u8], fallback_query: &str) -> Result<YtdlpMetad
         .unwrap_or(false)
         || live_status == "is_live";
 
-    let title = info
-        .get("title")
-        .and_then(|v| v.as_str())
-        .unwrap_or("Unknown Title")
-        .to_string();
-    let artist = info
-        .get("uploader")
-        .and_then(|v| v.as_str())
-        .or_else(|| info.get("artist").and_then(|v| v.as_str()))
-        .unwrap_or("Unknown Artist")
-        .to_string();
+    let raw_title = sanitize_metadata_value(
+        info.get("title").and_then(|v| v.as_str()),
+        200,
+    );
+    let title = if raw_title.is_empty() {
+        "Unknown Title".to_string()
+    } else {
+        raw_title
+    };
+    let raw_artist = sanitize_metadata_value(
+        info.get("uploader")
+            .and_then(|v| v.as_str())
+            .or_else(|| info.get("artist").and_then(|v| v.as_str())),
+        200,
+    );
+    let artist = if raw_artist.is_empty() {
+        "Unknown Artist".to_string()
+    } else {
+        raw_artist
+    };
     let thumbnail = info
         .get("thumbnail")
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| {
+            s.len() <= MAX_URL_LEN
+                && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+                && (s.starts_with("https://") || s.starts_with("http://"))
+        })
         .unwrap_or("")
         .to_string();
     let webpage_url = info
@@ -840,11 +856,12 @@ mod tests {
             Err(YtdlpMetaError::Terminal(_))
         ));
 
-        let live = br#"{"entries":[{"title":"Radio","uploader":"DJ","is_live":true,"webpage_url":"https://example.com/live"}]}"#;
+        let live = br#"{"entries":[{"title":"  Rock & Roll\nLive ","uploader":"DJ <3","thumbnail":"javascript:alert(1)","is_live":true,"webpage_url":"https://example.com/live"}]}"#;
         let meta = inspect_ytdlp_metadata(live, "q").ok().unwrap();
         assert!(meta.is_live);
-        assert_eq!(meta.title, "Radio");
-        assert_eq!(meta.artist, "DJ");
+        assert_eq!(meta.title, "Rock & Roll Live");
+        assert_eq!(meta.artist, "DJ <3");
+        assert_eq!(meta.thumbnail, "");
         assert_eq!(meta.webpage_url, "https://example.com/live");
 
         let direct = br#"{"url":"https://cdn.example.com/audio.webm","http_headers":{"User-Agent":"UA"}}"#;
