@@ -7,12 +7,16 @@ use sqlx::SqlitePool;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Semaphore;
 use tracing::{error, info, warn};
 
 use crate::config::AppConfig;
 use crate::database::models::add_audit_log;
 use crate::security::tokens::random_urlsafe_token;
+use crate::web::app::DownloadQueueGuard;
 
 #[derive(Debug, Clone)]
 pub struct ExtractedMedia {
@@ -415,14 +419,34 @@ fn parse_extracted_media_json(raw: &[u8], proxy: Option<&str>) -> Result<Extract
     })
 }
 
-/// Download MP3 audio (or resolve an active live stream) synchronously via `spotdl` or `yt-dlp`.
-pub fn download_audio_sync(
+async fn run_command_with_timeout(
+    std_cmd: Command,
+    timeout: Duration,
+    label: &str,
+) -> Result<Output, String> {
+    let mut cmd = tokio::process::Command::from(std_cmd);
+    cmd.kill_on_drop(true);
+
+    match tokio::time::timeout(timeout, cmd.output()).await {
+        Ok(Ok(output)) => Ok(output),
+        Ok(Err(err)) => Err(format!("Failed to invoke {label}: {err}")),
+        Err(_) => Err(format!(
+            "{label} timed out after {} seconds.",
+            timeout.as_secs()
+        )),
+    }
+}
+
+/// Download MP3 audio (or resolve an active live stream) asynchronously with timeouts
+/// and `kill_on_drop` cleanup via `spotdl` or `yt-dlp`.
+pub async fn download_audio_async(
     query: &str,
     upload_dir: &Path,
     ffmpeg_location: &str,
     ytdlp_path: &str,
     spotdl_path: &str,
     proxies: &[String],
+    timeout: Duration,
 ) -> Result<DownloadOutcome, String> {
     let validated = validate_download_query(query)?;
 
@@ -447,9 +471,9 @@ pub fn download_audio_sync(
         let mut last_error = "Failed to download from Spotify.".to_string();
 
         for proxy in proxy_attempts(proxies) {
-            let mut cmd = build_spotdl_cmd(spotdl_bin, &spotify_url, &output_template, proxy);
+            let cmd = build_spotdl_cmd(spotdl_bin, &spotify_url, &output_template, proxy);
 
-            match cmd.output() {
+            match run_command_with_timeout(cmd, timeout, "spotdl").await {
                 Ok(out) if out.status.success() => {
                     let final_path = upload_dir.join(format!("{file_id}.mp3"));
                     if final_path.exists() {
@@ -480,7 +504,7 @@ pub fn download_audio_sync(
                     last_error = format!("Failed to download from Spotify: {stderr}");
                 }
                 Err(err) => {
-                    last_error = format!("Failed to invoke spotdl: {err}");
+                    last_error = err;
                 }
             }
             warn!(
@@ -504,9 +528,9 @@ pub fn download_audio_sync(
     let mut last_error = "Audio download failed.".to_string();
 
     for proxy in proxy_attempts(proxies) {
-        let mut probe_cmd = build_ytdlp_probe_cmd(ytdlp_bin, &probe_target, is_url, proxy);
+        let probe_cmd = build_ytdlp_probe_cmd(ytdlp_bin, &probe_target, is_url, proxy);
 
-        let probe_out = match probe_cmd.output() {
+        let probe_out = match run_command_with_timeout(probe_cmd, timeout, "yt-dlp").await {
             Ok(o) if o.status.success() => o,
             Ok(o) => {
                 let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
@@ -522,7 +546,7 @@ pub fn download_audio_sync(
                 continue;
             }
             Err(err) => {
-                last_error = format!("Failed to invoke yt-dlp: {err}");
+                last_error = err;
                 warn!(
                     "Audio probe failed through proxy {}: {last_error}",
                     proxy.unwrap_or("direct")
@@ -551,7 +575,7 @@ pub fn download_audio_sync(
             });
         }
 
-        let mut dl_cmd = build_ytdlp_download_cmd(
+        let dl_cmd = build_ytdlp_download_cmd(
             ytdlp_bin,
             &validated_webpage_url,
             &output_template,
@@ -559,7 +583,7 @@ pub fn download_audio_sync(
             proxy,
         );
 
-        match dl_cmd.output() {
+        match run_command_with_timeout(dl_cmd, timeout, "yt-dlp").await {
             Ok(out) if out.status.success() => {
                 let final_path = upload_dir.join(format!("{file_id}.mp3"));
                 return Ok(DownloadOutcome::File {
@@ -578,7 +602,7 @@ pub fn download_audio_sync(
                 };
             }
             Err(err) => {
-                last_error = format!("Failed to invoke yt-dlp: {err}");
+                last_error = err;
             }
         }
         warn!(
@@ -658,8 +682,8 @@ fn inspect_ytdlp_metadata(raw: &[u8], fallback_query: &str) -> Result<YtdlpMetad
     })
 }
 
-/// Async background download task updating `music_requests` and `audit_log`.
-#[allow(dead_code)]
+/// Async background download task guarded by a bounded concurrency semaphore and queue slot.
+#[allow(clippy::too_many_arguments)]
 pub async fn download_audio_task(
     pool: SqlitePool,
     cfg: AppConfig,
@@ -667,41 +691,41 @@ pub async fn download_audio_task(
     request_id: i64,
     user_id: Option<i64>,
     ip: String,
+    semaphore: Arc<Semaphore>,
+    _queue_guard: DownloadQueueGuard,
 ) {
-    let upload_dir = cfg.upload_dir.clone();
-    let ffmpeg_location = cfg.ffmpeg_location.clone();
-    let ytdlp_path = cfg.ytdlp_path.clone();
-    let spotdl_path = cfg.spotdl_path.clone();
-    let proxies = cfg.downloader_proxies.clone();
-    let query_clone = query.clone();
+    let Ok(_permit) = semaphore.acquire_owned().await else {
+        return;
+    };
 
-    let result = tokio::task::spawn_blocking(move || {
-        download_audio_sync(
-            &query_clone,
-            &upload_dir,
-            &ffmpeg_location,
-            &ytdlp_path,
-            &spotdl_path,
-            &proxies,
-        )
-    })
-    .await;
+    // Skip work if an admin deleted or rejected the request while it waited in the queue.
+    let current_status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM music_requests WHERE id = ?")
+            .bind(request_id)
+            .fetch_optional(&pool)
+            .await
+            .ok()
+            .flatten();
+    if matches!(current_status.as_deref(), None | Some("rejected")) {
+        info!("Skipping download for request {request_id}: already deleted or rejected.");
+        return;
+    }
 
-    let outcome = match result {
-        Ok(Ok(o)) => o,
-        Ok(Err(err)) => {
+    let timeout = Duration::from_secs(cfg.download_timeout_secs.max(10));
+    let outcome = match download_audio_async(
+        &query,
+        &cfg.upload_dir,
+        &cfg.ffmpeg_location,
+        &cfg.ytdlp_path,
+        &cfg.spotdl_path,
+        &cfg.downloader_proxies,
+        timeout,
+    )
+    .await
+    {
+        Ok(o) => o,
+        Err(err) => {
             record_download_failure(&pool, request_id, user_id, &ip, &err).await;
-            return;
-        }
-        Err(join_err) => {
-            record_download_failure(
-                &pool,
-                request_id,
-                user_id,
-                &ip,
-                &format!("Download worker panicked: {join_err}"),
-            )
-            .await;
             return;
         }
     };
@@ -714,7 +738,7 @@ pub async fn download_audio_task(
             source_url,
         } => {
             if let Err(err) = sqlx::query(
-                "UPDATE music_requests SET source_url = ?, title = ?, artist = ?, thumbnail_url = ?, duration_seconds = 0 WHERE id = ?",
+                "UPDATE music_requests SET source_url = ?, title = ?, artist = ?, thumbnail_url = ?, duration_seconds = 0 WHERE id = ? AND status != 'rejected'",
             )
             .bind(&source_url)
             .bind(&title)
@@ -736,8 +760,8 @@ pub async fn download_audio_task(
             thumbnail_url,
         } => {
             let path_str = mp3_path.to_string_lossy().into_owned();
-            if let Err(err) = sqlx::query(
-                "UPDATE music_requests SET mp3_path = ?, title = ?, artist = ?, thumbnail_url = ? WHERE id = ?",
+            match sqlx::query(
+                "UPDATE music_requests SET mp3_path = ?, title = ?, artist = ?, thumbnail_url = ? WHERE id = ? AND status != 'rejected'",
             )
             .bind(&path_str)
             .bind(&title)
@@ -747,9 +771,17 @@ pub async fn download_audio_task(
             .execute(&pool)
             .await
             {
-                error!("Failed to update downloaded request {request_id}: {err}");
-            } else {
-                info!("Successfully downloaded request {request_id} to {path_str}");
+                Ok(res) if res.rows_affected() == 0 => {
+                    // Request was deleted or rejected while downloading — remove orphaned MP3.
+                    let _ = fs::remove_file(&mp3_path);
+                    info!("Removed downloaded MP3 for already-rejected/deleted request {request_id}.");
+                }
+                Ok(_) => {
+                    info!("Successfully downloaded request {request_id} to {path_str}");
+                }
+                Err(err) => {
+                    error!("Failed to update downloaded request {request_id}: {err}");
+                }
             }
         }
     }
@@ -771,12 +803,15 @@ async fn record_download_failure(
         raw_error.to_string()
     };
 
+    // Never overwrite an admin's prior approval (or active playback) with 'rejected'.
     let reject_reason = format!("Download failed: {error_msg}");
-    let _ = sqlx::query("UPDATE music_requests SET status = 'rejected', reject_reason = ? WHERE id = ?")
-        .bind(&reject_reason)
-        .bind(request_id)
-        .execute(pool)
-        .await;
+    let _ = sqlx::query(
+        "UPDATE music_requests SET status = CASE WHEN status = 'pending' THEN 'rejected' ELSE status END, reject_reason = ? WHERE id = ?",
+    )
+    .bind(&reject_reason)
+    .bind(request_id)
+    .execute(pool)
+    .await;
 
     let detail = format!("Failed to download request {request_id}: {error_msg}");
     let _ = add_audit_log(
@@ -933,5 +968,48 @@ mod tests {
                 "https://www.youtube.com/watch?v=abc".to_string()
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn download_failure_preserves_prior_admin_approval() {
+        let pool = crate::database::db::connect_in_memory().await.unwrap();
+        crate::database::models::init_db(&pool).await.unwrap();
+
+        let pending_id = sqlx::query(
+            "INSERT INTO music_requests (title, artist, status, source_type) VALUES ('Pending', 'A', 'pending', 'text_request')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        let approved_id = sqlx::query(
+            "INSERT INTO music_requests (title, artist, status, source_type) VALUES ('Approved', 'B', 'approved', 'text_request')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        record_download_failure(&pool, pending_id, None, "127.0.0.1", "network timeout").await;
+        record_download_failure(&pool, approved_id, None, "127.0.0.1", "network timeout").await;
+
+        let (p_status, p_reason): (String, Option<String>) =
+            sqlx::query_as("SELECT status, reject_reason FROM music_requests WHERE id = ?")
+                .bind(pending_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(p_status, "rejected");
+        assert!(p_reason.unwrap().contains("network timeout"));
+
+        let (a_status, a_reason): (String, Option<String>) =
+            sqlx::query_as("SELECT status, reject_reason FROM music_requests WHERE id = ?")
+                .bind(approved_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(a_status, "approved");
+        assert!(a_reason.unwrap().contains("network timeout"));
     }
 }

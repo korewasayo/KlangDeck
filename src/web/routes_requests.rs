@@ -164,6 +164,25 @@ async fn submit_request(
     let user = state
         .require_permission(&headers, peer, "submit_request")
         .await?;
+    let ip = get_client_ip(peer, &headers);
+
+    if let Some(ban) = get_ban_status(&state.db, Some(user.id), Some(&ip))
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+    {
+        return Err(ApiError::forbidden(format!("Access blocked: {}", ban.reason)));
+    }
+
+    if let Some(link_id) = user.source_link_id {
+        match check_user_link_quota(&state.db, user.id, link_id, false)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+        {
+            LinkQuotaCheck::Allowed => {}
+            LinkQuotaCheck::Forbidden(reason) => return Err(ApiError::forbidden(reason)),
+            LinkQuotaCheck::RateLimited(reason) => return Err(ApiError::too_many_requests(reason)),
+        }
+    }
 
     let content_type = headers
         .get(header::CONTENT_TYPE)
@@ -206,6 +225,12 @@ async fn submit_request(
     }
     validate_download_query(&raw_title).map_err(ApiError::bad_request)?;
 
+    let Some(queue_guard) = state.try_reserve_download_slot() else {
+        return Err(ApiError::too_many_requests(
+            "Download queue is busy. Please try again shortly.",
+        ));
+    };
+
     let mut safe_title = sanitize_metadata_value(Some(&raw_title), 200);
     if safe_title.is_empty() {
         safe_title = "Untitled Song".to_string();
@@ -226,7 +251,6 @@ async fn submit_request(
     .map_err(|e| ApiError::internal(e.to_string()))?;
 
     let request_id = res.last_insert_rowid();
-    let ip = get_client_ip(peer, &headers);
     let detail = format!("Submitted text request: {safe_title} by {safe_artist}");
     let _ = add_audit_log(
         &state.db,
@@ -245,8 +269,10 @@ async fn submit_request(
     let cfg = state.config.clone();
     let query_str = raw_title;
     let uid = Some(user.id);
+    let semaphore = Arc::clone(&state.download_semaphore);
     tokio::spawn(async move {
-        download_audio_task(pool, cfg, query_str, request_id, uid, ip).await;
+        download_audio_task(pool, cfg, query_str, request_id, uid, ip, semaphore, queue_guard)
+            .await;
     });
 
     Ok(Json(json!({
@@ -507,9 +533,23 @@ async fn reject_request(
         .require_permission(&headers, peer, "manage_requests")
         .await?;
 
+    let mp3_path: Option<String> =
+        sqlx::query_scalar("SELECT mp3_path FROM music_requests WHERE id = ?")
+            .bind(request_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+            .flatten();
+
+    if let Some(path) = mp3_path {
+        if StdPath::new(&path).exists() {
+            let _ = fs::remove_file(&path);
+        }
+    }
+
     let reason = data.reason.unwrap_or_default();
     sqlx::query(
-        "UPDATE music_requests SET status = 'rejected', reviewed_by = ?, reviewed_at = datetime('now'), reject_reason = ? WHERE id = ?",
+        "UPDATE music_requests SET status = 'rejected', mp3_path = NULL, reviewed_by = ?, reviewed_at = datetime('now'), reject_reason = ? WHERE id = ?",
     )
     .bind(user.id)
     .bind(&reason)
@@ -1248,5 +1288,229 @@ mod tests {
                 "Guest B Secret Pending"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn submit_request_enforces_bans_link_quotas_and_queue_capacity() {
+        use crate::security::auth::{create_manual_ban, generate_access_link, AccessLinkOptions};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::load();
+        cfg.static_dir = dir.path().join("static");
+        cfg.templates_dir = dir.path().join("templates");
+        cfg.max_concurrent_downloads = 1; // queue capacity = 4
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+        seed_super_admin(&pool, "admin", "hash").await.unwrap();
+
+        let admin_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+        // 1. Banned guest is rejected with 403
+        let banned_guest_id = sqlx::query(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('banned_guest', '', 'guest', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        create_manual_ban(&pool, Some(banned_guest_id), None, "spam", 60)
+            .await
+            .unwrap();
+        let banned_token = generate_session_token(&pool, banned_guest_id, "unknown", 30)
+            .await
+            .unwrap();
+
+        // 2. Upload-only link guest cannot submit text requests (403)
+        let upload_only_tok = generate_access_link(
+            &pool,
+            admin_id,
+            30,
+            AccessLinkOptions {
+                can_request: false,
+                can_upload: true,
+                ..AccessLinkOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        let upload_only_link_id: i64 =
+            sqlx::query_scalar("SELECT id FROM access_links WHERE token = ?")
+                .bind(&upload_only_tok)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let upload_only_guest_id = sqlx::query(
+            "INSERT INTO users (username, password_hash, role, is_active, source_link_id) VALUES ('upload_only_g', '', 'guest', 1, ?)",
+        )
+        .bind(upload_only_link_id)
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        let upload_only_session =
+            generate_session_token(&pool, upload_only_guest_id, "unknown", 30)
+                .await
+                .unwrap();
+
+        // 3. Normal guest for queue-saturation test (429)
+        let normal_guest_id = sqlx::query(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('normal_g', '', 'guest', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        let normal_session = generate_session_token(&pool, normal_guest_id, "unknown", 30)
+            .await
+            .unwrap();
+
+        let vban = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        let player = AudioPlayer::new(
+            Arc::clone(&vban),
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            6980,
+            vec![],
+        );
+        let state = Arc::new(AppState::new(cfg, pool.clone(), vban, player));
+        let app = create_application(Arc::clone(&state));
+
+        let banned_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/requests/submit")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(header::COOKIE, format!("session_token={banned_token}"))
+                    .body(Body::from("title=Darude+Sandstorm&artist=Darude"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(banned_res.status(), StatusCode::FORBIDDEN);
+
+        let upload_only_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/requests/submit")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(
+                        header::COOKIE,
+                        format!("session_token={upload_only_session}"),
+                    )
+                    .body(Body::from("title=Darude+Sandstorm&artist=Darude"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upload_only_res.status(), StatusCode::FORBIDDEN);
+
+        // Saturate all 4 download queue slots and assert next submit returns 429 without DB insert
+        let _held: Vec<_> = (0..4)
+            .map(|_| state.try_reserve_download_slot().unwrap())
+            .collect();
+        let busy_res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/requests/submit")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(header::COOKIE, format!("session_token={normal_session}"))
+                    .body(Body::from("title=Darude+Sandstorm&artist=Darude"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(busy_res.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM music_requests")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn reject_request_removes_mp3_from_disk_and_clears_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mp3_file = dir.path().join("rejected_song.mp3");
+        std::fs::write(&mp3_file, b"ID3dummy").unwrap();
+        assert!(mp3_file.exists());
+
+        let mut cfg = AppConfig::load();
+        cfg.static_dir = dir.path().join("static");
+        cfg.templates_dir = dir.path().join("templates");
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+        seed_super_admin(&pool, "admin", "hash").await.unwrap();
+
+        let admin_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let admin_token = generate_session_token(&pool, admin_id, "unknown", 30)
+            .await
+            .unwrap();
+
+        let req_id = sqlx::query(
+            "INSERT INTO music_requests (user_id, title, artist, status, source_type, mp3_path) VALUES (?, 'Bad Song', 'X', 'pending', 'upload', ?)",
+        )
+        .bind(admin_id)
+        .bind(mp3_file.to_string_lossy().as_ref())
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        let vban = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        let player = AudioPlayer::new(
+            Arc::clone(&vban),
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            6980,
+            vec![],
+        );
+        let state = Arc::new(AppState::new(cfg, pool.clone(), vban, player));
+        let app = create_application(state);
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/admin/api/requests/{req_id}/reject"))
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::from(r#"{"reason":"inappropriate"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(!mp3_file.exists());
+
+        let (status, path): (String, Option<String>) =
+            sqlx::query_as("SELECT status, mp3_path FROM music_requests WHERE id = ?")
+                .bind(req_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "rejected");
+        assert!(path.is_none());
     }
 }

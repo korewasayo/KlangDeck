@@ -15,7 +15,9 @@ use minijinja::Environment;
 use serde::Serialize;
 use sqlx::SqlitePool;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use tokio::sync::Semaphore;
 use tower_http::services::{ServeDir, ServeFile};
 use tracing::{error, warn};
 
@@ -34,6 +36,17 @@ use crate::web::{
     routes_admin, routes_auth, routes_dj, routes_links, routes_requests, routes_vban,
 };
 
+/// RAII guard tracking an active or queued background download task.
+pub struct DownloadQueueGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for DownloadQueueGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: AppConfig,
@@ -43,6 +56,8 @@ pub struct AppState {
     pub rate_limiter: Arc<RateLimiter>,
     pub templates: Arc<Environment<'static>>,
     pub active_dj: Arc<Mutex<Option<AuthenticatedUser>>>,
+    pub download_semaphore: Arc<Semaphore>,
+    pub queued_downloads: Arc<AtomicUsize>,
 }
 
 impl AppState {
@@ -60,6 +75,7 @@ impl AppState {
             60,
             10_000,
         ));
+        let download_semaphore = Arc::new(Semaphore::new(config.max_concurrent_downloads.max(1)));
 
         Self {
             config,
@@ -69,6 +85,33 @@ impl AppState {
             rate_limiter,
             templates: Arc::new(env),
             active_dj: Arc::new(Mutex::new(None)),
+            download_semaphore,
+            queued_downloads: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Reserve a slot in the bounded background download queue (capacity = `4 * max_concurrent_downloads`).
+    pub fn try_reserve_download_slot(&self) -> Option<DownloadQueueGuard> {
+        let max_queued = self.config.max_concurrent_downloads.max(1) * 4;
+        loop {
+            let current = self.queued_downloads.load(Ordering::Acquire);
+            if current >= max_queued {
+                return None;
+            }
+            if self
+                .queued_downloads
+                .compare_exchange(
+                    current,
+                    current + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                return Some(DownloadQueueGuard {
+                    counter: Arc::clone(&self.queued_downloads),
+                });
+            }
         }
     }
 

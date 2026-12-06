@@ -34,6 +34,8 @@ pub struct AppConfig {
     pub ffmpeg_location: String,
     pub ytdlp_path: String,
     pub spotdl_path: String,
+    pub max_concurrent_downloads: usize,
+    pub download_timeout_secs: u64,
 
     // Security
     pub session_timeout_minutes: i64,
@@ -114,6 +116,8 @@ impl AppConfig {
         let (ffmpeg_path, ffprobe_path, ffmpeg_location) = resolve_ffmpeg_binaries(&base_dir);
         let ytdlp_path = resolve_downloader_binary("YTDLP_PATH", "yt-dlp", &base_dir);
         let spotdl_path = resolve_downloader_binary("SPOTDL_PATH", "spotdl", &base_dir);
+        let max_concurrent_downloads = env_parse::<usize>("MAX_CONCURRENT_DOWNLOADS", 2).clamp(1, 16);
+        let download_timeout_secs = env_parse::<u64>("DOWNLOAD_TIMEOUT_SECS", 120).clamp(10, 600);
 
         let session_timeout_minutes = env_parse("SESSION_TIMEOUT_MINUTES", 30);
         let max_requests_per_minute = env_parse("MAX_REQUESTS_PER_MINUTE", 60);
@@ -149,6 +153,8 @@ impl AppConfig {
             ffmpeg_location,
             ytdlp_path,
             spotdl_path,
+            max_concurrent_downloads,
+            download_timeout_secs,
             session_timeout_minutes,
             max_requests_per_minute,
             link_expiry_minutes,
