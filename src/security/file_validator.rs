@@ -37,6 +37,7 @@ pub struct Mp3Metadata {
     pub title: String,
     pub artist: String,
     pub duration: f64,
+    pub has_cover_art: bool,
 }
 
 /// Normalize metadata text for clean DB storage (strips control characters, collapses
@@ -80,7 +81,7 @@ pub fn extract_mp3_metadata(ffprobe_path: &str, file_path: &Path) -> Mp3Metadata
             "-v",
             "error",
             "-show_entries",
-            "format_tags=title,artist,album_artist:stream_tags=title,artist,album_artist:format=duration",
+            "format_tags=title,artist,album_artist:stream_tags=title,artist,album_artist:format=duration:stream=codec_type:stream_disposition=attached_pic",
             "-of",
             "json",
         ])
@@ -94,7 +95,11 @@ pub fn extract_mp3_metadata(ffprobe_path: &str, file_path: &Path) -> Mp3Metadata
         return Mp3Metadata::default();
     }
 
-    let Ok(info) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
+    parse_ffprobe_metadata(&output.stdout)
+}
+
+fn parse_ffprobe_metadata(raw: &[u8]) -> Mp3Metadata {
+    let Ok(info) = serde_json::from_slice::<serde_json::Value>(raw) else {
         return Mp3Metadata::default();
     };
 
@@ -130,6 +135,18 @@ pub fn extract_mp3_metadata(ffprobe_path: &str, file_path: &Path) -> Mp3Metadata
         None => 0.0,
     };
 
+    let has_cover_art = info
+        .get("streams")
+        .and_then(|s| s.as_array())
+        .is_some_and(|arr| {
+            arr.iter().any(|st| {
+                st.get("disposition")
+                    .and_then(|d| d.get("attached_pic"))
+                    .and_then(|v| v.as_i64())
+                    == Some(1)
+            })
+        });
+
     let clean_artist = sanitize_metadata_value(artist, 200);
     Mp3Metadata {
         title: sanitize_metadata_value(title, 200),
@@ -138,7 +155,12 @@ pub fn extract_mp3_metadata(ffprobe_path: &str, file_path: &Path) -> Mp3Metadata
         } else {
             clean_artist
         },
-        duration,
+        duration: if duration.is_finite() && duration > 0.0 {
+            duration
+        } else {
+            0.0
+        },
+        has_cover_art,
     }
 }
 
@@ -369,5 +391,24 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .ends_with("_QUARANTINED_payload.exe"));
+    }
+
+    #[test]
+    fn parses_ffprobe_tags_duration_and_attached_cover_art() {
+        let json = br#"{
+            "format": {
+                "duration": "214.5",
+                "tags": { "title": "Sandstorm", "artist": "Darude" }
+            },
+            "streams": [
+                { "codec_type": "audio", "disposition": { "attached_pic": 0 } },
+                { "codec_type": "video", "disposition": { "attached_pic": 1 } }
+            ]
+        }"#;
+        let meta = parse_ffprobe_metadata(json);
+        assert_eq!(meta.title, "Sandstorm");
+        assert_eq!(meta.artist, "Darude");
+        assert!((meta.duration - 214.5).abs() < 0.01);
+        assert!(meta.has_cover_art);
     }
 }

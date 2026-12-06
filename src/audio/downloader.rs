@@ -15,7 +15,7 @@ use tracing::{error, info, warn};
 
 use crate::config::AppConfig;
 use crate::database::models::add_audit_log;
-use crate::security::file_validator::sanitize_metadata_value;
+use crate::security::file_validator::{extract_mp3_metadata, sanitize_metadata_value, Mp3Metadata};
 use crate::security::tokens::random_urlsafe_token;
 use crate::web::app::DownloadQueueGuard;
 
@@ -26,13 +26,15 @@ pub struct ExtractedMedia {
     pub proxy: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum DownloadOutcome {
     File {
         mp3_path: PathBuf,
         title: String,
         artist: String,
         thumbnail_url: String,
+        duration_seconds: f64,
+        has_embedded_cover: bool,
     },
     LiveStream {
         title: String,
@@ -438,12 +440,34 @@ async fn run_command_with_timeout(
     }
 }
 
+fn resolve_spotify_metadata(meta: Mp3Metadata) -> (String, String, f64, bool) {
+    let title = if meta.title.is_empty() {
+        "Spotify Download".to_string()
+    } else {
+        meta.title
+    };
+    let artist = if meta.artist.is_empty() {
+        "Unknown Artist".to_string()
+    } else {
+        meta.artist
+    };
+    (title, artist, meta.duration.max(0.0), meta.has_cover_art)
+}
+
+async fn probe_mp3_metadata_async(ffprobe_path: String, mp3_path: PathBuf) -> Mp3Metadata {
+    tokio::task::spawn_blocking(move || extract_mp3_metadata(&ffprobe_path, &mp3_path))
+        .await
+        .unwrap_or_default()
+}
+
 /// Download MP3 audio (or resolve an active live stream) asynchronously with timeouts
 /// and `kill_on_drop` cleanup via `spotdl` or `yt-dlp`.
+#[allow(clippy::too_many_arguments)]
 pub async fn download_audio_async(
     query: &str,
     upload_dir: &Path,
     ffmpeg_location: &str,
+    ffprobe_path: &str,
     ytdlp_path: &str,
     spotdl_path: &str,
     proxies: &[String],
@@ -477,26 +501,32 @@ pub async fn download_audio_async(
             match run_command_with_timeout(cmd, timeout, "spotdl").await {
                 Ok(out) if out.status.success() => {
                     let final_path = upload_dir.join(format!("{file_id}.mp3"));
-                    if final_path.exists() {
+                    let found_path = if final_path.exists() {
+                        Some(final_path)
+                    } else {
+                        fs::read_dir(upload_dir).ok().and_then(|entries| {
+                            entries.flatten().find_map(|entry| {
+                                let name = entry.file_name().to_string_lossy().into_owned();
+                                (name.starts_with(&file_id) && name.ends_with(".mp3"))
+                                    .then(|| entry.path())
+                            })
+                        })
+                    };
+
+                    if let Some(mp3_path) = found_path {
+                        let meta =
+                            probe_mp3_metadata_async(ffprobe_path.to_string(), mp3_path.clone())
+                                .await;
+                        let (title, artist, duration_seconds, has_embedded_cover) =
+                            resolve_spotify_metadata(meta);
                         return Ok(DownloadOutcome::File {
-                            mp3_path: final_path,
-                            title: "Spotify Download".to_string(),
-                            artist: String::new(),
+                            mp3_path,
+                            title,
+                            artist,
                             thumbnail_url: String::new(),
+                            duration_seconds,
+                            has_embedded_cover,
                         });
-                    }
-                    if let Ok(entries) = fs::read_dir(upload_dir) {
-                        for entry in entries.flatten() {
-                            let name = entry.file_name().to_string_lossy().into_owned();
-                            if name.starts_with(&file_id) && name.ends_with(".mp3") {
-                                return Ok(DownloadOutcome::File {
-                                    mp3_path: entry.path(),
-                                    title: "Spotify Download".to_string(),
-                                    artist: String::new(),
-                                    thumbnail_url: String::new(),
-                                });
-                            }
-                        }
                     }
                     last_error = "spotdl finished but file not found.".to_string();
                 }
@@ -587,11 +617,20 @@ pub async fn download_audio_async(
         match run_command_with_timeout(dl_cmd, timeout, "yt-dlp").await {
             Ok(out) if out.status.success() => {
                 let final_path = upload_dir.join(format!("{file_id}.mp3"));
+                let duration_seconds = if meta.duration > 0.0 {
+                    meta.duration
+                } else {
+                    probe_mp3_metadata_async(ffprobe_path.to_string(), final_path.clone())
+                        .await
+                        .duration
+                };
                 return Ok(DownloadOutcome::File {
                     mp3_path: final_path,
                     title: meta.title,
                     artist: meta.artist,
                     thumbnail_url: meta.thumbnail,
+                    duration_seconds,
+                    has_embedded_cover: false,
                 });
             }
             Ok(out) => {
@@ -620,6 +659,7 @@ struct YtdlpMetadata {
     artist: String,
     thumbnail: String,
     webpage_url: String,
+    duration: f64,
     is_live: bool,
 }
 
@@ -689,11 +729,18 @@ fn inspect_ytdlp_metadata(raw: &[u8], fallback_query: &str) -> Result<YtdlpMetad
         .unwrap_or(fallback_query)
         .to_string();
 
+    let duration = info
+        .get("duration")
+        .and_then(|v| v.as_f64())
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .unwrap_or(0.0);
+
     Ok(YtdlpMetadata {
         title,
         artist,
         thumbnail,
         webpage_url,
+        duration,
         is_live,
     })
 }
@@ -732,6 +779,7 @@ pub async fn download_audio_task(
         &query,
         &cfg.upload_dir,
         &cfg.ffmpeg_location,
+        &cfg.ffprobe_path,
         &cfg.ytdlp_path,
         &cfg.spotdl_path,
         &cfg.downloader_proxies,
@@ -774,15 +822,23 @@ pub async fn download_audio_task(
             title,
             artist,
             thumbnail_url,
+            duration_seconds,
+            has_embedded_cover,
         } => {
             let path_str = mp3_path.to_string_lossy().into_owned();
+            let resolved_thumb = if thumbnail_url.is_empty() && has_embedded_cover {
+                format!("/admin/api/requests/{request_id}/cover")
+            } else {
+                thumbnail_url
+            };
             match sqlx::query(
-                "UPDATE music_requests SET mp3_path = ?, title = ?, artist = ?, thumbnail_url = ? WHERE id = ? AND status != 'rejected'",
+                "UPDATE music_requests SET mp3_path = ?, title = ?, artist = ?, thumbnail_url = ?, duration_seconds = ? WHERE id = ? AND status != 'rejected'",
             )
             .bind(&path_str)
             .bind(&title)
             .bind(&artist)
-            .bind(&thumbnail_url)
+            .bind(&resolved_thumb)
+            .bind(duration_seconds)
             .bind(request_id)
             .execute(&pool)
             .await
@@ -1028,5 +1084,30 @@ mod tests {
                 .unwrap();
         assert_eq!(a_status, "approved");
         assert!(a_reason.unwrap().contains("network timeout"));
+    }
+
+    #[test]
+    fn resolves_spotify_id3_metadata_with_fallbacks() {
+        let tagged = resolve_spotify_metadata(Mp3Metadata {
+            title: "One More Time".to_string(),
+            artist: "Daft Punk".to_string(),
+            duration: 320.5,
+            has_cover_art: true,
+        });
+        assert_eq!(
+            tagged,
+            ("One More Time".to_string(), "Daft Punk".to_string(), 320.5, true)
+        );
+
+        let empty = resolve_spotify_metadata(Mp3Metadata::default());
+        assert_eq!(
+            empty,
+            (
+                "Spotify Download".to_string(),
+                "Unknown Artist".to_string(),
+                0.0,
+                false
+            )
+        );
     }
 }

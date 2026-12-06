@@ -50,6 +50,10 @@ pub fn router() -> Router<Arc<AppState>> {
             "/admin/api/requests/:request_id/audio",
             get(stream_audio_request),
         )
+        .route(
+            "/admin/api/requests/:request_id/cover",
+            get(get_request_cover),
+        )
         .route("/admin/api/player/pause", post(pause_player))
         .route("/admin/api/player/status", get(player_status))
         .route("/admin/api/player/volume", post(set_player_volume))
@@ -393,6 +397,14 @@ async fn upload_request(
     .map_err(|e| ApiError::internal(e.to_string()))?;
 
     let request_id = res.last_insert_rowid();
+    if metadata.has_cover_art {
+        let cover_url = format!("/admin/api/requests/{request_id}/cover");
+        let _ = sqlx::query("UPDATE music_requests SET thumbnail_url = ? WHERE id = ?")
+            .bind(&cover_url)
+            .bind(request_id)
+            .execute(&state.db)
+            .await;
+    }
     let detail = format!("Uploaded mp3 request: {safe_title} by {safe_artist}");
     let _ = add_audit_log(
         &state.db,
@@ -765,6 +777,65 @@ async fn stream_audio_request(
     }
 
     Err(ApiError::not_found("Audio file not found"))
+}
+
+async fn get_request_cover(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Path(request_id): Path<i64>,
+) -> Result<Response, ApiError> {
+    state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "view_dashboard")
+        .await?;
+
+    let mp3_path: Option<String> =
+        sqlx::query_scalar("SELECT mp3_path FROM music_requests WHERE id = ?")
+            .bind(request_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+            .flatten();
+
+    let Some(path) = mp3_path.filter(|p| StdPath::new(p).exists()) else {
+        return Err(ApiError::not_found("Cover art not found"));
+    };
+
+    let ffmpeg_bin = if state.config.ffmpeg_path.is_empty() {
+        "ffmpeg"
+    } else {
+        &state.config.ffmpeg_path
+    };
+
+    let mut cmd = Command::new(ffmpeg_bin);
+    cmd.args([
+        "-v",
+        "error",
+        "-i",
+        &path,
+        "-an",
+        "-frames:v",
+        "1",
+        "-f",
+        "image2pipe",
+        "-vcodec",
+        "mjpeg",
+        "pipe:1",
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .kill_on_drop(true);
+
+    let output = tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output())
+        .await
+        .map_err(|_| ApiError::not_found("Cover art extraction timed out"))?
+        .map_err(|_| ApiError::not_found("Cover art not available"))?;
+
+    if !output.status.success() || output.stdout.is_empty() {
+        return Err(ApiError::not_found("Cover art not found"));
+    }
+
+    Ok(([(header::CONTENT_TYPE, "image/jpeg")], output.stdout).into_response())
 }
 
 async fn range_file_response(
