@@ -8,8 +8,44 @@ use chrono::{DateTime, Duration, NaiveDateTime, Utc};
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 use sqlx::{FromRow, SqlitePool};
+use std::net::IpAddr;
 
 use crate::security::rbac::AuthenticatedUser;
+
+/// Controls how strictly a session cookie is bound to the client's IP address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionIpBinding {
+    /// No IP check (recommended for mobile guests switching Wi-Fi and cellular).
+    None,
+    /// Require the same IPv4 `/24` or IPv6 `/64` prefix.
+    Subnet,
+    /// Require an exact IP address match.
+    Exact,
+}
+
+impl SessionIpBinding {
+    pub fn parse_env(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "exact" | "strict" => Self::Exact,
+            "subnet" | "cidr" | "24" => Self::Subnet,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Evaluate whether `request_ip` matches `session_ip` under `mode`.
+pub fn ips_match_for_binding(session_ip: &str, request_ip: &str, mode: SessionIpBinding) -> bool {
+    match mode {
+        SessionIpBinding::None => true,
+        SessionIpBinding::Exact => session_ip == request_ip,
+        SessionIpBinding::Subnet => match (session_ip.parse::<IpAddr>(), request_ip.parse::<IpAddr>()) {
+            (Ok(IpAddr::V4(a)), Ok(IpAddr::V4(b))) => a.octets()[..3] == b.octets()[..3],
+            (Ok(IpAddr::V6(a)), Ok(IpAddr::V6(b))) => a.octets()[..8] == b.octets()[..8],
+            (Ok(_), Ok(_)) => false,
+            _ => session_ip == request_ip,
+        },
+    }
+}
 
 /// Compute the lowercase hex SHA-256 digest of a raw session token for DB storage and lookup.
 pub fn hash_session_token(token: &str) -> String {
@@ -84,12 +120,13 @@ pub async fn generate_session_token(
     Ok(token)
 }
 
-/// Validate `token`, enforce optional IP binding + expiry, and refresh sliding expiry.
+/// Validate `token`, enforce configured IP binding + expiry, and refresh sliding expiry.
 pub async fn get_session_user(
     pool: &SqlitePool,
     token: &str,
     ip: Option<&str>,
     session_timeout_minutes: i64,
+    ip_binding: SessionIpBinding,
 ) -> Result<Option<AuthenticatedUser>, sqlx::Error> {
     let token_hash = hash_session_token(token);
     let row: Option<SessionLookupRow> = sqlx::query_as(
@@ -112,7 +149,7 @@ pub async fn get_session_user(
     }
 
     if let (Some(req_ip), Some(sess_ip)) = (ip, row.ip_address.as_deref()) {
-        if !sess_ip.is_empty() && sess_ip != req_ip {
+        if !sess_ip.is_empty() && !ips_match_for_binding(sess_ip, req_ip, ip_binding) {
             return Ok(None);
         }
     }
@@ -154,10 +191,13 @@ pub async fn is_token_valid(
     token: &str,
     ip: Option<&str>,
     session_timeout_minutes: i64,
+    ip_binding: SessionIpBinding,
 ) -> Result<bool, sqlx::Error> {
-    Ok(get_session_user(pool, token, ip, session_timeout_minutes)
-        .await?
-        .is_some())
+    Ok(
+        get_session_user(pool, token, ip, session_timeout_minutes, ip_binding)
+            .await?
+            .is_some(),
+    )
 }
 
 pub async fn invalidate_token(pool: &SqlitePool, token: &str) -> Result<(), sqlx::Error> {
@@ -220,29 +260,75 @@ mod tests {
         assert_eq!(stored_token.len(), 64);
 
         // Presenting the DB hash directly as a cookie must fail
-        assert!(get_session_user(&pool, &stored_token, Some("10.0.0.1"), 30)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            get_session_user(&pool, &stored_token, Some("10.0.0.1"), 30, SessionIpBinding::Exact)
+                .await
+                .unwrap()
+                .is_none()
+        );
 
-        // Matching IP succeeds with raw token
-        let user = get_session_user(&pool, &token, Some("10.0.0.1"), 30)
+        // Matching IP succeeds with raw token in Exact mode
+        let user = get_session_user(&pool, &token, Some("10.0.0.1"), 30, SessionIpBinding::Exact)
             .await
             .unwrap()
             .expect("session should be valid");
         assert_eq!(user.username, "admin");
 
-        // Mismatched IP is rejected
-        assert!(get_session_user(&pool, &token, Some("10.0.0.2"), 30)
+        // Exact mode rejects different IP in same /24
+        assert!(
+            get_session_user(&pool, &token, Some("10.0.0.2"), 30, SessionIpBinding::Exact)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Subnet mode accepts same /24 but rejects different /24
+        assert!(
+            get_session_user(&pool, &token, Some("10.0.0.2"), 30, SessionIpBinding::Subnet)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            get_session_user(&pool, &token, Some("10.0.1.2"), 30, SessionIpBinding::Subnet)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // None mode accepts roaming across completely different networks (Wi-Fi -> cellular)
+        assert!(
+            get_session_user(
+                &pool,
+                &token,
+                Some("198.51.100.42"),
+                30,
+                SessionIpBinding::None
+            )
             .await
             .unwrap()
-            .is_none());
+            .is_some()
+        );
+
+        // IPv6 /64 subnet binding check
+        assert!(ips_match_for_binding(
+            "2001:db8:abcd:12::1",
+            "2001:db8:abcd:12::99",
+            SessionIpBinding::Subnet
+        ));
+        assert!(!ips_match_for_binding(
+            "2001:db8:abcd:12::1",
+            "2001:db8:abcd:13::1",
+            SessionIpBinding::Subnet
+        ));
 
         // Invalidate deletes token
         invalidate_token(&pool, &token).await.unwrap();
-        assert!(get_session_user(&pool, &token, Some("10.0.0.1"), 30)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            get_session_user(&pool, &token, Some("10.0.0.1"), 30, SessionIpBinding::None)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }

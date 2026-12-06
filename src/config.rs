@@ -6,6 +6,8 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::security::tokens::SessionIpBinding;
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     // Server
@@ -39,6 +41,7 @@ pub struct AppConfig {
 
     // Security
     pub session_timeout_minutes: i64,
+    pub session_ip_binding: SessionIpBinding,
     pub max_requests_per_minute: usize,
     pub link_expiry_minutes: i64,
 
@@ -120,6 +123,8 @@ impl AppConfig {
         let download_timeout_secs = env_parse::<u64>("DOWNLOAD_TIMEOUT_SECS", 120).clamp(10, 600);
 
         let session_timeout_minutes = env_parse("SESSION_TIMEOUT_MINUTES", 30);
+        let session_ip_binding =
+            SessionIpBinding::parse_env(&env_string("SESSION_IP_BINDING", "none"));
         let max_requests_per_minute = env_parse("MAX_REQUESTS_PER_MINUTE", 60);
         let link_expiry_minutes = env_parse("LINK_EXPIRY_MINUTES", 10);
 
@@ -156,6 +161,7 @@ impl AppConfig {
             max_concurrent_downloads,
             download_timeout_secs,
             session_timeout_minutes,
+            session_ip_binding,
             max_requests_per_minute,
             link_expiry_minutes,
             super_admin_username,

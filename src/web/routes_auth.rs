@@ -445,7 +445,7 @@ mod tests {
     use crate::config::AppConfig;
     use crate::database::db::connect_in_memory;
     use crate::database::models::{init_db, seed_super_admin};
-    use crate::security::tokens::get_session_user;
+    use crate::security::tokens::{get_session_user, SessionIpBinding};
     use crate::vban_engine::VbanEngine;
     use crate::web::app::create_application;
     use axum::{
@@ -498,10 +498,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(get_res.status(), StatusCode::METHOD_NOT_ALLOWED);
-        assert!(get_session_user(&pool, &token, Some("unknown"), 30)
-            .await
-            .unwrap()
-            .is_some());
+        assert!(
+            get_session_user(&pool, &token, Some("unknown"), 30, SessionIpBinding::None)
+                .await
+                .unwrap()
+                .is_some()
+        );
 
         // Cross-origin POST /logout is blocked by CSRF middleware (403) and preserves session
         let csrf_res = app
@@ -519,10 +521,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(csrf_res.status(), StatusCode::FORBIDDEN);
-        assert!(get_session_user(&pool, &token, Some("unknown"), 30)
-            .await
-            .unwrap()
-            .is_some());
+        assert!(
+            get_session_user(&pool, &token, Some("unknown"), 30, SessionIpBinding::None)
+                .await
+                .unwrap()
+                .is_some()
+        );
 
         // Same-origin POST /logout succeeds, clears cookie, and deletes session
         let post_res = app
@@ -546,10 +550,12 @@ mod tests {
             .to_str()
             .unwrap();
         assert!(set_cookie.contains("Max-Age=0"));
-        assert!(get_session_user(&pool, &token, Some("unknown"), 30)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            get_session_user(&pool, &token, Some("unknown"), 30, SessionIpBinding::None)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -636,10 +642,11 @@ mod tests {
             .next()
             .unwrap();
 
-        let guest_user = get_session_user(&pool, guest_session, Some("unknown"), 30)
-            .await
-            .unwrap()
-            .expect("guest session should be active");
+        let guest_user =
+            get_session_user(&pool, guest_session, Some("unknown"), 30, SessionIpBinding::None)
+                .await
+                .unwrap()
+                .expect("guest session should be active");
         let link_id = guest_user.source_link_id.expect("source_link_id set");
 
         // 3. Even though max_uses=1 was consumed at login, guest can both request and upload
@@ -706,10 +713,11 @@ mod tests {
             .split(';')
             .next()
             .unwrap();
-        let guest2 = get_session_user(&pool, guest2_session, Some("unknown"), 30)
-            .await
-            .unwrap()
-            .unwrap();
+        let guest2 =
+            get_session_user(&pool, guest2_session, Some("unknown"), 30, SessionIpBinding::None)
+                .await
+                .unwrap()
+                .unwrap();
         let link2_id = guest2.source_link_id.unwrap();
 
         assert_eq!(

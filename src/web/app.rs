@@ -145,6 +145,7 @@ impl AppState {
             &token,
             Some(&ip),
             self.config.session_timeout_minutes,
+            self.config.session_ip_binding,
         )
         .await
         .map_err(|e| ApiError::internal(format!("Session lookup error: {e}")))
