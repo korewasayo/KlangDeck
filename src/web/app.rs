@@ -341,6 +341,7 @@ struct HealthResponse {
     status: &'static str,
     runtime: &'static str,
     udp_port: u16,
+    vban_dest_port: u16,
     route_groups: usize,
     db_ok: bool,
 }
@@ -383,9 +384,10 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> Json<HealthRespon
         .await
         .is_ok();
     Json(HealthResponse {
-        status: "ok",
+        status: if db_ok { "ok" } else { "degraded" },
         runtime: "rust-klangdeck",
         udp_port: state.config.udp_port,
+        vban_dest_port: state.config.vban_dest_port,
         route_groups: state.vban.get_routes().len(),
         db_ok,
     })
@@ -618,10 +620,16 @@ mod tests {
             .get("content-security-policy")
             .unwrap()
             .to_str()
-            .unwrap();
+            .unwrap()
+            .to_string();
         assert!(csp.contains("script-src 'self';"));
         assert!(!csp.contains("'unsafe-eval'"));
         assert!(csp.contains("object-src 'none'"));
+        let health_body = axum::body::to_bytes(res.into_body(), 4096).await.unwrap();
+        let health_json: serde_json::Value = serde_json::from_slice(&health_body).unwrap();
+        assert_eq!(health_json["status"], "ok");
+        assert_eq!(health_json["db_ok"], true);
+        assert!(health_json["vban_dest_port"].as_u64().is_some());
 
         // Cross-origin POST is rejected by CSRF middleware
         let csrf_res = app

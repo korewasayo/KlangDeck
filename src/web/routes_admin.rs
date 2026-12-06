@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::{FromRow, QueryBuilder, Sqlite};
 use std::net::SocketAddr;
+use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::database::models::add_audit_log;
 use crate::security::auth::{create_manual_ban, generate_invite_code, validate_invite_code};
@@ -46,6 +48,7 @@ pub fn router() -> Router<Arc<AppState>> {
         )
         .route("/admin/api/users/:user_id/ban", post(ban_user))
         .route("/admin/api/ip/:ip_address/ban", post(ban_ip))
+        .route("/admin/api/system/health", get(get_system_health))
 }
 
 #[derive(Serialize, FromRow)]
@@ -143,6 +146,33 @@ struct InviteGeneratePayload {
 struct BanPayload {
     reason: Option<String>,
     minutes: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct BinaryHealth {
+    available: bool,
+    version: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct SystemBinariesHealth {
+    ffmpeg: BinaryHealth,
+    ffprobe: BinaryHealth,
+    yt_dlp: BinaryHealth,
+    spotdl: BinaryHealth,
+    cloudflared: BinaryHealth,
+}
+
+#[derive(Serialize)]
+struct SystemHealthResponse {
+    status: &'static str,
+    runtime: &'static str,
+    db_ok: bool,
+    udp_port: u16,
+    vban_dest_port: u16,
+    route_groups: usize,
+    binaries: SystemBinariesHealth,
 }
 
 async fn admin_dashboard(
@@ -665,6 +695,122 @@ async fn ban_ip(
     })))
 }
 
+async fn probe_binary_version(program: &str, args: &[&str]) -> BinaryHealth {
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            let reason = if err.kind() == std::io::ErrorKind::NotFound {
+                "not found".to_string()
+            } else {
+                format!("spawn error: {}", err.kind())
+            };
+            return BinaryHealth {
+                available: false,
+                version: None,
+                error: Some(reason),
+            };
+        }
+    };
+
+    match tokio::time::timeout(PROBE_TIMEOUT, child.wait_with_output()).await {
+        Ok(Ok(output)) => {
+            let first_line = |bytes: &[u8]| -> Option<String> {
+                String::from_utf8_lossy(bytes)
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .map(|l| l.chars().take(160).collect())
+            };
+            let version = first_line(&output.stdout).or_else(|| first_line(&output.stderr));
+            if output.status.success() {
+                BinaryHealth {
+                    available: true,
+                    version,
+                    error: None,
+                }
+            } else {
+                BinaryHealth {
+                    available: false,
+                    version: None,
+                    error: Some(format!("exited with {}", output.status)),
+                }
+            }
+        }
+        Ok(Err(err)) => BinaryHealth {
+            available: false,
+            version: None,
+            error: Some(format!("io error: {}", err.kind())),
+        },
+        Err(_) => BinaryHealth {
+            available: false,
+            version: None,
+            error: Some("timed out".to_string()),
+        },
+    }
+}
+
+async fn get_system_health(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Json<SystemHealthResponse>, ApiError> {
+    state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "view_dashboard")
+        .await?;
+
+    let db_ok = sqlx::query_scalar::<_, i64>("SELECT 1")
+        .fetch_one(&state.db)
+        .await
+        .is_ok();
+
+    let cloudflared_fut = async {
+        match crate::tunnel::find_cloudflared() {
+            Some(path) => {
+                let path_str = path.to_string_lossy().into_owned();
+                probe_binary_version(&path_str, &["--version"]).await
+            }
+            None => BinaryHealth {
+                available: false,
+                version: None,
+                error: Some("not found".to_string()),
+            },
+        }
+    };
+
+    let (ffmpeg, ffprobe, yt_dlp, spotdl, cloudflared) = tokio::join!(
+        probe_binary_version(&state.config.ffmpeg_path, &["-version"]),
+        probe_binary_version(&state.config.ffprobe_path, &["-version"]),
+        probe_binary_version(&state.config.ytdlp_path, &["--version"]),
+        probe_binary_version(&state.config.spotdl_path, &["--version"]),
+        cloudflared_fut,
+    );
+
+    Ok(Json(SystemHealthResponse {
+        status: if db_ok { "ok" } else { "degraded" },
+        runtime: "rust-klangdeck",
+        db_ok,
+        udp_port: state.config.udp_port,
+        vban_dest_port: state.config.vban_dest_port,
+        route_groups: state.vban.get_routes().len(),
+        binaries: SystemBinariesHealth {
+            ffmpeg,
+            ffprobe,
+            yt_dlp,
+            spotdl,
+            cloudflared,
+        },
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -782,5 +928,105 @@ mod tests {
         assert_eq!(audits.len(), 2);
         assert_eq!(audits[0]["action"], "server_event_2");
         assert_eq!(audits[1]["action"], "server_event_1");
+    }
+
+    #[tokio::test]
+    async fn system_health_requires_dashboard_permission_and_reports_binaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::load();
+        cfg.static_dir = dir.path().join("static");
+        cfg.templates_dir = dir.path().join("templates");
+        cfg.udp_port = 6981;
+        cfg.vban_dest_port = 6980;
+        // Point external binaries at nonexistent sentinel paths so the test is fast and deterministic
+        cfg.ffmpeg_path = "__nonexistent_ffmpeg_bin__".to_string();
+        cfg.ffprobe_path = "__nonexistent_ffprobe_bin__".to_string();
+        cfg.ytdlp_path = "__nonexistent_ytdlp_bin__".to_string();
+        cfg.spotdl_path = "__nonexistent_spotdl_bin__".to_string();
+
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+        seed_super_admin(&pool, "admin", "hash").await.unwrap();
+        let admin_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let guest_id: i64 = sqlx::query_scalar(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('health_guest', '', 'guest', 1) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let admin_token = generate_session_token(&pool, admin_id, "unknown", 30)
+            .await
+            .unwrap();
+        let guest_token = generate_session_token(&pool, guest_id, "unknown", 30)
+            .await
+            .unwrap();
+
+        let vban = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        let player = AudioPlayer::new(
+            Arc::clone(&vban),
+            cfg.ffmpeg_path.clone(),
+            cfg.ffprobe_path.clone(),
+            cfg.ytdlp_path.clone(),
+            cfg.vban_dest_port,
+            vec![],
+        );
+        let state = Arc::new(AppState::new(cfg, pool, vban, player));
+        let app = create_application(state);
+
+        // Unauthenticated -> 401
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/api/system/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Guest -> 403
+        let forbidden = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/api/system/health")
+                    .header(header::COOKIE, format!("session_token={guest_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+        // Admin -> 200 with full structured payload
+        let ok = app
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/api/system/health")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(ok.into_body(), 16 * 1024).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["status"], "ok");
+        assert_eq!(json["db_ok"], true);
+        assert_eq!(json["udp_port"], 6981);
+        assert_eq!(json["vban_dest_port"], 6980);
+        assert_eq!(json["binaries"]["ffmpeg"]["available"], false);
+        assert_eq!(json["binaries"]["ffmpeg"]["error"], "not found");
+        assert_eq!(json["binaries"]["ffprobe"]["available"], false);
+        assert_eq!(json["binaries"]["yt_dlp"]["available"], false);
+        assert_eq!(json["binaries"]["spotdl"]["available"], false);
+        assert!(json["binaries"]["cloudflared"]["available"].is_boolean());
     }
 }
