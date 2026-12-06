@@ -31,6 +31,7 @@ use crate::security::client_ip::get_client_ip;
 use crate::security::file_validator::{
     extract_mp3_metadata, quarantine_file, sanitize_metadata_value, save_mp3, validate_mp3,
 };
+use crate::security::rbac::has_permission;
 use crate::web::app::{peer_ip_from_opt, ApiError, AppState};
 
 pub fn router() -> Router<Arc<AppState>> {
@@ -384,17 +385,30 @@ async fn get_queue(
     connect_info: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<QueueItem>>, ApiError> {
-    state
+    let user = state
         .require_permission(&headers, peer_ip_from_opt(connect_info), "view_queue")
         .await?;
 
-    let rows: Vec<QueueItem> = sqlx::query_as(
-        "SELECT id, title, artist, duration_seconds, status, source_type, created_at, is_looping, thumbnail_url \
-         FROM music_requests WHERE status IN ('pending', 'approved', 'playing') ORDER BY created_at ASC",
-    )
-    .fetch_all(&state.db)
-    .await
-    .map_err(|e| ApiError::internal(e.to_string()))?;
+    let rows: Vec<QueueItem> = if has_permission(&user.role, "manage_requests") {
+        sqlx::query_as(
+            "SELECT id, title, artist, duration_seconds, status, source_type, created_at, is_looping, thumbnail_url \
+             FROM music_requests WHERE status IN ('pending', 'approved', 'playing') ORDER BY created_at ASC",
+        )
+        .fetch_all(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+    } else {
+        sqlx::query_as(
+            "SELECT id, title, artist, duration_seconds, status, source_type, created_at, is_looping, thumbnail_url \
+             FROM music_requests \
+             WHERE status IN ('approved', 'playing') OR (status = 'pending' AND user_id = ?) \
+             ORDER BY created_at ASC",
+        )
+        .bind(user.id)
+        .fetch_all(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+    };
 
     Ok(Json(rows))
 }
@@ -1103,5 +1117,128 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(pending_status, "pending");
+    }
+
+    #[tokio::test]
+    async fn guest_queue_hides_other_users_pending_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::load();
+        cfg.static_dir = dir.path().join("static");
+        cfg.templates_dir = dir.path().join("templates");
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+        seed_super_admin(&pool, "admin", "hash").await.unwrap();
+
+        let admin_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let guest_a_id = sqlx::query(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('guest_a', '', 'guest', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        let guest_b_id = sqlx::query(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('guest_b', '', 'guest', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        let admin_token = generate_session_token(&pool, admin_id, "unknown", 30)
+            .await
+            .unwrap();
+        let guest_a_token = generate_session_token(&pool, guest_a_id, "unknown", 30)
+            .await
+            .unwrap();
+
+        for (uid, title, status) in [
+            (guest_a_id, "Now Playing Song", "playing"),
+            (guest_b_id, "Approved Song", "approved"),
+            (guest_a_id, "Guest A Pending", "pending"),
+            (guest_b_id, "Guest B Secret Pending", "pending"),
+            (guest_b_id, "Rejected Song", "rejected"),
+        ] {
+            sqlx::query(
+                "INSERT INTO music_requests (user_id, title, artist, status, source_type) VALUES (?, ?, 'Artist', ?, 'text_request')",
+            )
+            .bind(uid)
+            .bind(title)
+            .bind(status)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let vban = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        let player = AudioPlayer::new(
+            Arc::clone(&vban),
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            6980,
+            vec![],
+        );
+        let state = Arc::new(AppState::new(cfg, pool, vban, player));
+        let app = create_application(state);
+
+        // Guest A sees playing, approved, and their own pending track — never Guest B's pending track
+        let guest_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/requests/queue")
+                    .header(header::COOKIE, format!("session_token={guest_a_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(guest_res.status(), StatusCode::OK);
+        let guest_bytes = axum::body::to_bytes(guest_res.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let guest_items: Vec<Value> = serde_json::from_slice(&guest_bytes).unwrap();
+        let guest_titles: Vec<&str> = guest_items
+            .iter()
+            .map(|v| v["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            guest_titles,
+            vec!["Now Playing Song", "Approved Song", "Guest A Pending"]
+        );
+
+        // Admin still sees all pending/approved/playing tracks (and not rejected)
+        let admin_res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/requests/queue")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admin_res.status(), StatusCode::OK);
+        let admin_bytes = axum::body::to_bytes(admin_res.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let admin_items: Vec<Value> = serde_json::from_slice(&admin_bytes).unwrap();
+        let admin_titles: Vec<&str> = admin_items
+            .iter()
+            .map(|v| v["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            admin_titles,
+            vec![
+                "Now Playing Song",
+                "Approved Song",
+                "Guest A Pending",
+                "Guest B Secret Pending"
+            ]
+        );
     }
 }
