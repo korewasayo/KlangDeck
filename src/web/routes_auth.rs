@@ -220,11 +220,11 @@ async fn try_guest_login(
     access_value: &str,
     from_form: bool,
 ) -> Result<Option<Response>, ApiError> {
-    if let Some(link_id) = validate_and_consume_link(
+    if let Some(consumed) = validate_and_consume_link(
         &state.db,
         access_value,
-        Some("login"),
-        Some("guest"),
+        None,
+        None,
         Some(ip),
         Some(ua),
     )
@@ -232,12 +232,17 @@ async fn try_guest_login(
     .map_err(|e| ApiError::internal(e.to_string()))?
     {
         let guest_username = random_guest_username();
+        let assigned_role = match consumed.allowed_role.as_str() {
+            "user" => "user",
+            _ => "guest",
+        };
         let res = sqlx::query(
-            "INSERT INTO users (username, password_hash, role, source_link_id) VALUES (?, ?, 'guest', ?)",
+            "INSERT INTO users (username, password_hash, role, source_link_id) VALUES (?, ?, ?, ?)",
         )
         .bind(&guest_username)
         .bind("")
-        .bind(link_id)
+        .bind(assigned_role)
+        .bind(consumed.id)
         .execute(&state.db)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -545,5 +550,179 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn default_access_link_supports_guest_login_and_capability_quotas() {
+        use crate::security::auth::{check_user_link_quota, LinkQuotaCheck};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::load();
+        cfg.static_dir = dir.path().join("static");
+        cfg.templates_dir = dir.path().join("templates");
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+        seed_super_admin(&pool, "admin", "hash").await.unwrap();
+
+        let admin_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let admin_token = generate_session_token(&pool, admin_id, "unknown", 30)
+            .await
+            .unwrap();
+
+        let vban = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        let player = AudioPlayer::new(
+            Arc::clone(&vban),
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            6980,
+            vec![],
+        );
+        let state = Arc::new(AppState::new(cfg, pool.clone(), vban, player));
+        let app = create_application(state);
+
+        // 1. Admin generates a default single-use access link (no purpose specified)
+        let gen_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/admin/api/links/generate")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::from(r#"{"count":1,"max_uses":1,"per_user_limit":2}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gen_res.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(gen_res.into_body(), 1024 * 16)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(body["can_request"], true);
+        assert_eq!(body["can_upload"], true);
+        let url = body["urls"][0].as_str().unwrap();
+        let link_token = url.split("token=").nth(1).unwrap();
+
+        // 2. Guest logs in with the default access link
+        let login_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/login?token={link_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login_res.status(), StatusCode::SEE_OTHER);
+        let cookie_hdr = login_res
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let guest_session = cookie_hdr
+            .strip_prefix("session_token=")
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+
+        let guest_user = get_session_user(&pool, guest_session, Some("unknown"), 30)
+            .await
+            .unwrap()
+            .expect("guest session should be active");
+        let link_id = guest_user.source_link_id.expect("source_link_id set");
+
+        // 3. Even though max_uses=1 was consumed at login, guest can both request and upload
+        assert_eq!(
+            check_user_link_quota(&pool, guest_user.id, link_id, false)
+                .await
+                .unwrap(),
+            LinkQuotaCheck::Allowed
+        );
+        assert_eq!(
+            check_user_link_quota(&pool, guest_user.id, link_id, true)
+                .await
+                .unwrap(),
+            LinkQuotaCheck::Allowed
+        );
+
+        // 4. Request-only link allows login + text requests, but forbids MP3 uploads
+        let req_only_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/admin/api/links/generate")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::from(r#"{"can_request":true,"can_upload":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(req_only_res.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(req_only_res.into_body(), 1024 * 16)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let req_only_token = body["urls"][0]
+            .as_str()
+            .unwrap()
+            .split("token=")
+            .nth(1)
+            .unwrap();
+
+        let login2 = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("/login?token={req_only_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login2.status(), StatusCode::SEE_OTHER);
+        let guest2_session = login2
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .strip_prefix("session_token=")
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        let guest2 = get_session_user(&pool, guest2_session, Some("unknown"), 30)
+            .await
+            .unwrap()
+            .unwrap();
+        let link2_id = guest2.source_link_id.unwrap();
+
+        assert_eq!(
+            check_user_link_quota(&pool, guest2.id, link2_id, false)
+                .await
+                .unwrap(),
+            LinkQuotaCheck::Allowed
+        );
+        assert!(matches!(
+            check_user_link_quota(&pool, guest2.id, link2_id, true)
+                .await
+                .unwrap(),
+            LinkQuotaCheck::Forbidden(_)
+        ));
     }
 }

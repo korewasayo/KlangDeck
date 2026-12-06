@@ -17,6 +17,8 @@ pub struct AccessLinkOptions {
     pub expiry_minutes: Option<i64>,
     pub purpose: String,
     pub allowed_role: String,
+    pub can_request: bool,
+    pub can_upload: bool,
     pub max_uses: i64,
     pub per_ip_limit: i64,
     pub per_user_agent_limit: i64,
@@ -32,8 +34,10 @@ impl Default for AccessLinkOptions {
     fn default() -> Self {
         Self {
             expiry_minutes: None,
-            purpose: "login".to_string(),
+            purpose: "all".to_string(),
             allowed_role: "guest".to_string(),
+            can_request: true,
+            can_upload: true,
             max_uses: 1,
             per_ip_limit: 1,
             per_user_agent_limit: 1,
@@ -45,6 +49,21 @@ impl Default for AccessLinkOptions {
             is_public: false,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConsumedLink {
+    pub id: i64,
+    pub allowed_role: String,
+    pub can_request: bool,
+    pub can_upload: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkQuotaCheck {
+    Allowed,
+    Forbidden(String),
+    RateLimited(String),
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -74,6 +93,8 @@ pub struct AccessLinkView {
     pub status: String,
     pub purpose: String,
     pub allowed_role: String,
+    pub can_request: bool,
+    pub can_upload: bool,
     pub max_uses: i64,
     pub used_count: i64,
     pub per_ip_limit: i64,
@@ -108,17 +129,18 @@ struct ConsumedLinkRow {
     expires_at: String,
     purpose: String,
     allowed_role: String,
+    can_request: i64,
+    can_upload: i64,
     per_ip_limit: i64,
     per_user_agent_limit: i64,
     quota_window_minutes: i64,
 }
 
 #[derive(FromRow)]
-struct UploadLinkRow {
-    purpose: String,
+struct LinkQuotaRow {
+    can_request: i64,
+    can_upload: i64,
     expires_at: String,
-    max_uses: i64,
-    used_count: i64,
     per_user_limit: i64,
     cooldown_minutes: i64,
     max_uploads_per_window: i64,
@@ -135,6 +157,8 @@ struct AccessLinkJoinRow {
     expires_at: String,
     purpose: String,
     allowed_role: String,
+    can_request: i64,
+    can_upload: i64,
     max_uses: i64,
     used_count: i64,
     per_ip_limit: i64,
@@ -188,7 +212,7 @@ pub async fn generate_access_link(
 
     let purpose: String = opts.purpose.trim().to_lowercase().chars().take(32).collect();
     let purpose = if purpose.is_empty() {
-        "login".to_string()
+        "all".to_string()
     } else {
         purpose
     };
@@ -201,17 +225,19 @@ pub async fn generate_access_link(
 
     sqlx::query(
         r#"INSERT INTO access_links
-           (token, created_by, expires_at, purpose, allowed_role, max_uses,
-            per_ip_limit, per_user_agent_limit, per_user_limit,
+           (token, created_by, expires_at, purpose, allowed_role, can_request, can_upload,
+            max_uses, per_ip_limit, per_user_agent_limit, per_user_limit,
             quota_window_minutes, cooldown_minutes, max_uploads_per_window,
             upload_window_minutes, is_public)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
     )
     .bind(&token)
     .bind(created_by_user_id)
     .bind(&expires_at)
     .bind(&purpose)
     .bind(&allowed_role)
+    .bind(if opts.can_request { 1 } else { 0 })
+    .bind(if opts.can_upload { 1 } else { 0 })
     .bind(opts.max_uses.max(1))
     .bind(opts.per_ip_limit.max(1))
     .bind(opts.per_user_agent_limit.max(1))
@@ -344,7 +370,7 @@ pub async fn validate_and_consume_link(
     required_role: Option<&str>,
     client_ip: Option<&str>,
     user_agent: Option<&str>,
-) -> Result<Option<i64>, sqlx::Error> {
+) -> Result<Option<ConsumedLink>, sqlx::Error> {
     let mut tx = pool.begin().await?;
 
     // Perform the conditional UPDATE first inside the transaction so SQLite acquires a
@@ -358,7 +384,7 @@ pub async fn validate_and_consume_link(
            WHERE token = ?
              AND is_used = 0
              AND used_count < MAX(max_uses, 1)
-           RETURNING id, expires_at, purpose, allowed_role,
+           RETURNING id, expires_at, purpose, allowed_role, can_request, can_upload,
                      per_ip_limit, per_user_agent_limit, quota_window_minutes"#,
     )
     .bind(token)
@@ -432,20 +458,28 @@ pub async fn validate_and_consume_link(
     .await?;
 
     tx.commit().await?;
-    Ok(Some(link.id))
+    Ok(Some(ConsumedLink {
+        id: link.id,
+        allowed_role: link.allowed_role,
+        can_request: link.can_request != 0,
+        can_upload: link.can_upload != 0,
+    }))
 }
 
-pub async fn can_user_upload_for_link(
+pub async fn check_user_link_quota(
     pool: &SqlitePool,
     user_id: i64,
     link_id: i64,
-) -> Result<(bool, String), sqlx::Error> {
+    is_upload: bool,
+) -> Result<LinkQuotaCheck, sqlx::Error> {
     if user_id <= 0 || link_id <= 0 {
-        return Ok((false, "No upload link attached to this account.".to_string()));
+        return Ok(LinkQuotaCheck::Forbidden(
+            "No access link attached to this account.".to_string(),
+        ));
     }
 
-    let link: Option<UploadLinkRow> = sqlx::query_as(
-        r#"SELECT purpose, expires_at, max_uses, used_count, per_user_limit,
+    let link: Option<LinkQuotaRow> = sqlx::query_as(
+        r#"SELECT can_request, can_upload, expires_at, per_user_limit,
                   cooldown_minutes, max_uploads_per_window, upload_window_minutes
            FROM access_links WHERE id = ?"#,
     )
@@ -454,42 +488,46 @@ pub async fn can_user_upload_for_link(
     .await?;
 
     let Some(link) = link else {
-        return Ok((false, "Upload link not found.".to_string()));
+        return Ok(LinkQuotaCheck::Forbidden("Access link not found.".to_string()));
     };
 
-    if link.purpose != "upload" {
-        return Ok((false, "This link is not configured for uploads.".to_string()));
+    if is_upload && link.can_upload == 0 {
+        return Ok(LinkQuotaCheck::Forbidden(
+            "This access link does not allow MP3 uploads.".to_string(),
+        ));
+    }
+    if !is_upload && link.can_request == 0 {
+        return Ok(LinkQuotaCheck::Forbidden(
+            "This access link does not allow song requests.".to_string(),
+        ));
     }
 
     let now = Utc::now().naive_utc();
     if parse_utc_timestamp(&link.expires_at).is_none_or(|exp| now > exp) {
-        return Ok((false, "This upload link has expired.".to_string()));
+        return Ok(LinkQuotaCheck::Forbidden(
+            "This access link has expired.".to_string(),
+        ));
     }
 
-    if link.used_count >= link.max_uses.max(1) {
-        return Ok((false, "This link has reached its total usage limit.".to_string()));
-    }
-
-    let upload_window = link.upload_window_minutes.max(1);
+    let window_minutes = link.upload_window_minutes.max(1);
     if link.per_user_limit > 0 {
         let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM music_requests WHERE user_id = ? AND source_type = 'upload' AND created_at >= datetime('now', '-' || ? || ' minutes')",
+            "SELECT COUNT(*) FROM music_requests WHERE user_id = ? AND datetime(created_at) >= datetime('now', '-' || ? || ' minutes')",
         )
         .bind(user_id)
-        .bind(upload_window)
+        .bind(window_minutes)
         .fetch_one(pool)
         .await?;
         if count >= link.per_user_limit {
-            return Ok((
-                false,
-                "This user has reached the maximum uploads allowed by this link.".to_string(),
+            return Ok(LinkQuotaCheck::RateLimited(
+                "You have reached the maximum submissions allowed by this link.".to_string(),
             ));
         }
     }
 
     if link.cooldown_minutes > 0 {
         let last_created: Option<String> = sqlx::query_scalar(
-            "SELECT created_at FROM music_requests WHERE user_id = ? AND source_type = 'upload' ORDER BY created_at DESC LIMIT 1",
+            "SELECT created_at FROM music_requests WHERE user_id = ? ORDER BY created_at DESC LIMIT 1",
         )
         .bind(user_id)
         .fetch_optional(pool)
@@ -497,40 +535,38 @@ pub async fn can_user_upload_for_link(
 
         if let Some(ts) = last_created.as_deref().and_then(parse_utc_timestamp) {
             if now - ts < Duration::minutes(link.cooldown_minutes) {
-                return Ok((
-                    false,
-                    format!("You can upload again in {} minutes.", link.cooldown_minutes),
-                ));
+                return Ok(LinkQuotaCheck::RateLimited(format!(
+                    "Please wait {} minutes between submissions.",
+                    link.cooldown_minutes
+                )));
             }
         }
     }
 
     if link.max_uploads_per_window > 0 {
         let recent_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM music_requests WHERE user_id = ? AND source_type = 'upload' AND created_at >= datetime('now', '-' || ? || ' minutes')",
+            "SELECT COUNT(*) FROM music_requests WHERE user_id = ? AND datetime(created_at) >= datetime('now', '-' || ? || ' minutes')",
         )
         .bind(user_id)
-        .bind(upload_window)
+        .bind(window_minutes)
         .fetch_one(pool)
         .await?;
         if recent_count >= link.max_uploads_per_window {
-            return Ok((
-                false,
-                format!(
-                    "You have reached the upload limit for this window ({} in {} minutes).",
-                    link.max_uploads_per_window, upload_window
-                ),
-            ));
+            return Ok(LinkQuotaCheck::RateLimited(format!(
+                "You have reached the submission limit for this window ({} in {} minutes).",
+                link.max_uploads_per_window, window_minutes
+            )));
         }
     }
 
-    Ok((true, String::new()))
+    Ok(LinkQuotaCheck::Allowed)
 }
 
 pub async fn get_all_links(pool: &SqlitePool) -> Result<Vec<AccessLinkView>, sqlx::Error> {
     let rows: Vec<AccessLinkJoinRow> = sqlx::query_as(
         r#"SELECT al.id, al.token, al.is_used, al.created_at, al.used_at, al.expires_at,
-                  al.purpose, al.allowed_role, al.max_uses, al.used_count,
+                  al.purpose, al.allowed_role, al.can_request, al.can_upload,
+                  al.max_uses, al.used_count,
                   al.per_ip_limit, al.per_user_agent_limit, al.per_user_limit,
                   al.quota_window_minutes, al.cooldown_minutes,
                   al.max_uploads_per_window, al.upload_window_minutes,
@@ -561,6 +597,8 @@ pub async fn get_all_links(pool: &SqlitePool) -> Result<Vec<AccessLinkView>, sql
                 status: status.to_string(),
                 purpose: row.purpose,
                 allowed_role: row.allowed_role,
+                can_request: row.can_request != 0,
+                can_upload: row.can_upload != 0,
                 max_uses: row.max_uses,
                 used_count: row.used_count,
                 per_ip_limit: row.per_ip_limit,
@@ -747,23 +785,23 @@ mod tests {
             .await
             .unwrap();
 
-        let link_id = validate_and_consume_link(
+        let link = validate_and_consume_link(
             &pool,
             &token,
-            Some("login"),
+            None,
             Some("guest"),
             Some("203.0.113.5"),
             Some("Mozilla/5.0"),
         )
         .await
         .unwrap();
-        assert!(link_id.is_some());
+        assert!(link.is_some());
 
         // Second use of single-use link must fail
         let second = validate_and_consume_link(
             &pool,
             &token,
-            Some("login"),
+            None,
             Some("guest"),
             Some("203.0.113.5"),
             Some("Mozilla/5.0"),

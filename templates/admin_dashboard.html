@@ -269,11 +269,10 @@
                         </select>
                     </div>
                     <div class="form-group" style="margin-bottom:0;">
-                        <label>Purpose</label>
-                        <select id="link_purpose" class="form-control" style="width: 130px;">
-                            <option value="upload">Upload</option>
-                            <option value="login">Login</option>
-                        </select>
+                        <label><input type="checkbox" id="link_can_request" checked> Requests</label>
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label><input type="checkbox" id="link_can_upload" checked> Uploads</label>
                     </div>
                     <div class="form-group" style="margin-bottom:0;">
                         <label>Max Uses</label>
@@ -762,7 +761,7 @@
                         <td>${item.used_at ? new Date(item.used_at).toLocaleString() : '-'}</td>
                         <td>
                             <div style="display:flex; flex-direction:column; gap:4px;">
-                                <small>${item.purpose || 'login'} · max ${item.max_uses || 1}</small>
+                                <small>${[item.can_request ? 'Requests' : '', item.can_upload ? 'Uploads' : ''].filter(Boolean).join(' + ') || item.purpose || 'all'} · max ${item.max_uses || 1}</small>
                                 <small>user ${item.per_user_limit || 1} · cooldown ${item.cooldown_minutes || 0}m</small>
                                 <small>${item.max_uploads_per_window || 1}/${item.upload_window_minutes || 60}m</small>
                                 ${item.status === 'active' ? `<button class="btn btn-warning btn-sm" onclick="revokeLink('${item.id}')">Revoke</button>` : ''}
@@ -777,7 +776,8 @@
             e.preventDefault();
             const count = document.getElementById('link_count').value;
             const hours = document.getElementById('link_expiry').value;
-            const purpose = document.getElementById('link_purpose').value;
+            const canRequest = document.getElementById('link_can_request').checked;
+            const canUpload = document.getElementById('link_can_upload').checked;
             const maxUses = document.getElementById('link_max_uses').value;
             const perUserLimit = document.getElementById('link_per_user_limit').value;
             const cooldownMinutes = document.getElementById('link_cooldown').value;
@@ -787,7 +787,8 @@
                 const res = await fetchAPI('/admin/api/links/generate', 'POST', {
                     count: parseInt(count),
                     expiry_minutes: parseInt(hours) * 60,
-                    purpose,
+                    can_request: canRequest,
+                    can_upload: canUpload,
                     max_uses: parseInt(maxUses),
                     per_user_limit: parseInt(perUserLimit),
                     cooldown_minutes: parseInt(cooldownMinutes),

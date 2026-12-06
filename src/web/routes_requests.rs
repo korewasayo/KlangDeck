@@ -27,7 +27,7 @@ use tracing::warn;
 
 use crate::audio::downloader::{download_audio_task, extract_media_url, validate_download_query};
 use crate::database::models::add_audit_log;
-use crate::security::auth::{can_user_upload_for_link, get_ban_status};
+use crate::security::auth::{check_user_link_quota, get_ban_status, LinkQuotaCheck};
 use crate::security::client_ip::get_client_ip;
 use crate::security::file_validator::{
     extract_mp3_metadata, quarantine_file, sanitize_metadata_value, save_mp3, validate_mp3,
@@ -275,11 +275,13 @@ async fn upload_request(
     }
 
     if let Some(link_id) = user.source_link_id {
-        let (can_upload, deny_reason) = can_user_upload_for_link(&state.db, user.id, link_id)
+        match check_user_link_quota(&state.db, user.id, link_id, true)
             .await
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-        if !can_upload {
-            return Err(ApiError::too_many_requests(deny_reason));
+            .map_err(|e| ApiError::internal(e.to_string()))?
+        {
+            LinkQuotaCheck::Allowed => {}
+            LinkQuotaCheck::Forbidden(reason) => return Err(ApiError::forbidden(reason)),
+            LinkQuotaCheck::RateLimited(reason) => return Err(ApiError::too_many_requests(reason)),
         }
     }
 

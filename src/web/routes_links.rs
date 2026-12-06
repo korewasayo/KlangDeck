@@ -21,8 +21,9 @@ use crate::security::client_ip::get_client_ip;
 use crate::web::app::{peer_ip_from_opt, ApiError, AppState};
 
 const MAX_LINKS_PER_REQUEST: i64 = 100;
+const MAX_EXPIRY_MINUTES: i64 = 5_256_000; // 10 years ("Never" option)
 const ALLOWED_LINK_ROLES: &[&str] = &["guest", "user"];
-const ALLOWED_LINK_PURPOSES: &[&str] = &["login", "upload"];
+const ALLOWED_LINK_PURPOSES: &[&str] = &["all", "request", "upload", "upload_only", "login"];
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -37,6 +38,8 @@ struct GenerateLinksPayload {
     expiry_minutes: Option<i64>,
     purpose: Option<String>,
     allowed_role: Option<String>,
+    can_request: Option<bool>,
+    can_upload: Option<bool>,
     max_uses: Option<i64>,
     per_ip_limit: Option<i64>,
     per_user_agent_limit: Option<i64>,
@@ -60,16 +63,41 @@ async fn generate_links(
         .await?;
 
     let count = data.count.unwrap_or(1).clamp(1, MAX_LINKS_PER_REQUEST);
-    let purpose = data
-        .purpose
-        .unwrap_or_else(|| "upload".to_string())
-        .trim()
-        .to_lowercase();
-    if !ALLOWED_LINK_PURPOSES.contains(&purpose.as_str()) {
-        return Err(ApiError::bad_request(
-            "Invalid purpose: must be 'login' or 'upload'",
-        ));
-    }
+
+    let (can_request, can_upload, purpose) =
+        if data.can_request.is_some() || data.can_upload.is_some() {
+            let req_flag = data.can_request.unwrap_or(true);
+            let up_flag = data.can_upload.unwrap_or(true);
+            if !req_flag && !up_flag {
+                return Err(ApiError::bad_request(
+                    "Access link must allow at least one capability (requests or uploads)",
+                ));
+            }
+            let canonical_purpose = match (req_flag, up_flag) {
+                (true, true) => "all".to_string(),
+                (true, false) => "request".to_string(),
+                (false, true) => "upload_only".to_string(),
+                (false, false) => unreachable!(),
+            };
+            (req_flag, up_flag, canonical_purpose)
+        } else {
+            let raw_purpose = data
+                .purpose
+                .unwrap_or_else(|| "all".to_string())
+                .trim()
+                .to_lowercase();
+            if !ALLOWED_LINK_PURPOSES.contains(&raw_purpose.as_str()) {
+                return Err(ApiError::bad_request(
+                    "Invalid purpose: must be 'all', 'request', 'upload', 'upload_only', or 'login'",
+                ));
+            }
+            match raw_purpose.as_str() {
+                "all" | "upload" => (true, true, "all".to_string()),
+                "request" | "login" => (true, false, "request".to_string()),
+                "upload_only" => (false, true, "upload_only".to_string()),
+                _ => unreachable!(),
+            }
+        };
 
     let allowed_role = data
         .allowed_role
@@ -81,6 +109,16 @@ async fn generate_links(
             "Invalid allowed_role: must be 'guest' or 'user'",
         ));
     }
+
+    // Treat explicit 0 ("Never") as a 10-year expiry instead of collapsing to 1 minute.
+    let expiry_minutes = match data.expiry_minutes {
+        Some(0) => Some(MAX_EXPIRY_MINUTES),
+        Some(m) if m < 0 => {
+            return Err(ApiError::bad_request("expiry_minutes must be non-negative"));
+        }
+        Some(m) => Some(m.min(MAX_EXPIRY_MINUTES)),
+        None => None,
+    };
     let max_uses = data.max_uses.unwrap_or(1).max(1);
     let per_ip_limit = data.per_ip_limit.unwrap_or(1).max(1);
     let per_user_agent_limit = data.per_user_agent_limit.unwrap_or(1).max(1);
@@ -104,9 +142,11 @@ async fn generate_links(
             user.id,
             state.config.link_expiry_minutes,
             AccessLinkOptions {
-                expiry_minutes: data.expiry_minutes,
+                expiry_minutes,
                 purpose: purpose.clone(),
                 allowed_role: allowed_role.clone(),
+                can_request,
+                can_upload,
                 max_uses,
                 per_ip_limit,
                 per_user_agent_limit,
@@ -143,6 +183,8 @@ async fn generate_links(
         "urls": urls,
         "purpose": purpose,
         "allowed_role": allowed_role,
+        "can_request": can_request,
+        "can_upload": can_upload,
         "max_uses": max_uses,
         "per_ip_limit": per_ip_limit,
         "per_user_agent_limit": per_user_agent_limit,
