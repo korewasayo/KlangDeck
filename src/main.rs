@@ -92,7 +92,8 @@ async fn main() -> anyhow::Result<()> {
         cfg.ytdlp_path.clone(),
         cfg.vban_dest_port,
         cfg.downloader_proxies.clone(),
-    );
+    )
+    .with_music_output(cfg.music_stream_name.clone(), cfg.music_dest_ips.clone());
 
     // Optional Cloudflare Tunnel
     if args.tunnel {

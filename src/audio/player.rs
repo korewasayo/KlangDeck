@@ -13,7 +13,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::audio::downloader::extract_media_url;
 use crate::security::file_validator::extract_mp3_metadata;
@@ -129,6 +129,8 @@ pub struct AudioPlayer {
     ytdlp_path: String,
     udp_port: u16,
     downloader_proxies: Vec<String>,
+    music_stream_name: String,
+    music_dest_ips: Vec<IpAddr>,
     finished_tx: broadcast::Sender<PlaybackFinished>,
 }
 
@@ -150,8 +152,34 @@ impl AudioPlayer {
             ytdlp_path,
             udp_port,
             downloader_proxies,
+            music_stream_name: "CableAS1".to_string(),
+            music_dest_ips: Vec::new(),
             finished_tx,
         }
+    }
+
+    /// Configure the dedicated music VBAN output stream name and optional explicit destination IPs.
+    pub fn with_music_output(mut self, stream_name: String, dest_ips: Vec<String>) -> Self {
+        let trimmed: String = stream_name.trim().chars().take(16).collect();
+        if !trimmed.is_empty() {
+            self.music_stream_name = trimmed;
+        }
+        let mut parsed = Vec::new();
+        let mut seen = HashSet::new();
+        for raw in dest_ips {
+            match raw.trim().parse::<IpAddr>() {
+                Ok(ip) if !ip.is_unspecified() && !ip.is_multicast() => {
+                    if seen.insert(ip) {
+                        parsed.push(ip);
+                    }
+                }
+                _ => {
+                    warn!("Ignoring invalid MUSIC_DEST_IPS entry: '{raw}'");
+                }
+            }
+        }
+        self.music_dest_ips = parsed;
+        self
     }
 
     pub fn subscribe_finished(&self) -> broadcast::Receiver<PlaybackFinished> {
@@ -507,24 +535,43 @@ impl AudioPlayer {
     }
 
     fn collect_active_destinations(&self) -> Vec<(IpAddr, String)> {
+        if !self.music_dest_ips.is_empty() {
+            return self
+                .music_dest_ips
+                .iter()
+                .map(|ip| (*ip, self.music_stream_name.clone()))
+                .collect();
+        }
+
         let routes = self.vban_engine.get_routes();
         let mut active = HashSet::new();
         for (route_key, dest_list) in routes {
-            let Some((_, stream_name)) = route_key.rsplit_once("::") else {
+            let Some((_, source_stream)) = route_key.rsplit_once("::") else {
                 continue;
             };
             for dest in dest_list {
-                if dest.active {
-                    if let Ok(ip) = dest.dest_ip.parse::<IpAddr>() {
-                        active.insert((ip, stream_name.to_string()));
-                    }
+                if !dest.active {
+                    continue;
+                }
+                let matches_music_bus = source_stream == self.music_stream_name
+                    || dest.new_name == self.music_stream_name;
+                if !matches_music_bus {
+                    continue;
+                }
+                if let Ok(ip) = dest.dest_ip.parse::<IpAddr>() {
+                    let target_stream = if dest.new_name.trim().is_empty() {
+                        self.music_stream_name.clone()
+                    } else {
+                        dest.new_name
+                    };
+                    active.insert((ip, target_stream));
                 }
             }
         }
         if active.is_empty() {
             active.insert((
                 IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-                "CableAS1".to_string(),
+                self.music_stream_name.clone(),
             ));
         }
         active.into_iter().collect()
@@ -664,5 +711,67 @@ mod tests {
         let after_stall = after_pause + Duration::from_secs(2);
         assert_eq!(pacer.next_wait(after_stall), Duration::ZERO);
         assert_eq!(pacer.next_wait(after_stall), vban_packet_offset(1));
+    }
+
+    #[test]
+    fn music_output_targets_explicit_ips_or_matching_routes_only() {
+        let dir = tempdir().unwrap();
+        let engine = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        // Add an unrelated mic route and a matching music route
+        engine
+            .add_route("192.168.1.20", "StudioMic", "192.168.1.30", "MicOut")
+            .unwrap();
+        engine
+            .add_route("127.0.0.1", "MusicBus", "192.168.1.50", "VRMusic")
+            .unwrap();
+
+        // 1. Route-matching mode sends ONLY to matching music route, never StudioMic
+        let player = AudioPlayer::new(
+            Arc::clone(&engine),
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            6980,
+            vec![],
+        )
+        .with_music_output("MusicBus".to_string(), vec![]);
+        let dests = player.collect_active_destinations();
+        assert_eq!(
+            dests,
+            vec![("192.168.1.50".parse::<IpAddr>().unwrap(), "VRMusic".to_string())]
+        );
+
+        // 2. Explicit MUSIC_DEST_IPS overrides route matching completely
+        let explicit_player = AudioPlayer::new(
+            Arc::clone(&engine),
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            6980,
+            vec![],
+        )
+        .with_music_output(
+            "MusicBus".to_string(),
+            vec!["192.168.1.60".to_string(), "invalid-ip".to_string()],
+        );
+        assert_eq!(
+            explicit_player.collect_active_destinations(),
+            vec![("192.168.1.60".parse::<IpAddr>().unwrap(), "MusicBus".to_string())]
+        );
+
+        // 3. No matching route falls back to localhost with configured stream name
+        let fallback_player = AudioPlayer::new(
+            engine,
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            6980,
+            vec![],
+        )
+        .with_music_output("OtherBus".to_string(), vec![]);
+        assert_eq!(
+            fallback_player.collect_active_destinations(),
+            vec![("127.0.0.1".parse::<IpAddr>().unwrap(), "OtherBus".to_string())]
+        );
     }
 }

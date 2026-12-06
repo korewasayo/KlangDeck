@@ -182,6 +182,9 @@ async fn handle_dj_socket(
         }
     };
 
+    let mut cached_route_version: u64 = 0;
+    let mut cached_destinations: Vec<IpAddr> = Vec::new();
+
     while let Some(msg_res) = socket.recv().await {
         match msg_res {
             Ok(Message::Binary(data)) => {
@@ -200,24 +203,29 @@ async fn handle_dj_socket(
                     continue;
                 }
 
-                let routes = state.vban.get_routes();
-                let mut destinations = HashSet::new();
-                for dest_list in routes.into_values() {
-                    for dest in dest_list {
-                        if dest.active {
-                            destinations.insert(dest.dest_ip);
+                let current_version = state.vban.routes_version();
+                if current_version != cached_route_version {
+                    let routes = state.vban.get_routes();
+                    let mut dest_set = HashSet::new();
+                    for dest_list in routes.into_values() {
+                        for dest in dest_list {
+                            if dest.active {
+                                if let Ok(ip) = dest.dest_ip.parse::<IpAddr>() {
+                                    dest_set.insert(ip);
+                                }
+                            }
                         }
                     }
-                }
-                if destinations.is_empty() {
-                    destinations.insert("127.0.0.1".to_string());
+                    if dest_set.is_empty() {
+                        dest_set.insert(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+                    }
+                    cached_destinations = dest_set.into_iter().collect();
+                    cached_route_version = current_version;
                 }
 
                 for packet in &packets {
-                    for dest_ip in &destinations {
-                        if let Ok(ip) = dest_ip.parse::<IpAddr>() {
-                            let _ = udp_sock.send_to(packet, SocketAddr::new(ip, udp_port));
-                        }
+                    for ip in &cached_destinations {
+                        let _ = udp_sock.send_to(packet, SocketAddr::new(*ip, udp_port));
                     }
                 }
             }

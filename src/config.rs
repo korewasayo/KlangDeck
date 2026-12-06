@@ -53,9 +53,11 @@ pub struct AppConfig {
     pub cloudflare_tunnel_token: String,
     pub domain: String,
 
-    // DJ Live Mic
+    // DJ Live Mic & Music Output
     pub dj_stream_name: String,
     pub dj_sample_rate: u32,
+    pub music_stream_name: String,
+    pub music_dest_ips: Vec<String>,
 }
 
 impl AppConfig {
@@ -138,6 +140,21 @@ impl AppConfig {
         let dj_stream_name: String = raw_dj_name.chars().take(16).collect();
         let dj_sample_rate = env_parse("DJ_SAMPLE_RATE", 48000);
 
+        let raw_music_name = env_string("MUSIC_STREAM_NAME", "CableAS1");
+        let music_stream_name: String = {
+            let trimmed: String = raw_music_name.trim().chars().take(16).collect();
+            if trimmed.is_empty() {
+                "CableAS1".to_string()
+            } else {
+                trimmed
+            }
+        };
+        let music_dest_ips: Vec<String> = env_string("MUSIC_DEST_IPS", "")
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
         Self {
             udp_ip,
             udp_port,
@@ -170,6 +187,8 @@ impl AppConfig {
             domain,
             dj_stream_name,
             dj_sample_rate,
+            music_stream_name,
+            music_dest_ips,
         }
     }
 

@@ -338,13 +338,35 @@ pub fn build_vban_header(
 }
 
 fn save_config_nolock(path: &Path, routes: &RouteMap) {
-    match serde_json::to_string_pretty(routes) {
-        Ok(json) => {
-            if let Err(err) = fs::write(path, json) {
-                error!("Failed to save VBAN config: {err}");
-            }
+    let json = match serde_json::to_string_pretty(routes) {
+        Ok(j) => j,
+        Err(err) => {
+            error!("Failed to serialize VBAN config: {err}");
+            return;
         }
-        Err(err) => error!("Failed to serialize VBAN config: {err}"),
+    };
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if let Err(err) = fs::create_dir_all(parent) {
+        error!("Failed to create VBAN config directory: {err}");
+        return;
+    }
+
+    // Write to a sibling temp file and atomically rename into place.
+    let write_result = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        tmp.write_all(json.as_bytes())?;
+        tmp.flush()?;
+        tmp.persist(path).map_err(|e| e.error)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        error!("Failed to atomically save VBAN config: {err}");
     }
 }
 
@@ -401,6 +423,14 @@ mod tests {
             .delete_route("127.0.0.1", "CableAS3", "192.168.1.50")
             .unwrap();
         assert!(reloaded.get_routes().is_empty());
+
+        // Atomic writes must leave only vban_config.json with no leftover temp files
+        let entries: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["vban_config.json"]);
     }
 
     #[test]
