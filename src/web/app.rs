@@ -202,17 +202,33 @@ impl ApiError {
         }
     }
 
-    pub fn bad_gateway(detail: impl Into<String>) -> Self {
+    pub fn bad_gateway(internal_detail: impl Into<String>) -> Self {
+        let detail = internal_detail.into();
+        error!("Bad gateway error: {detail}");
         Self {
             status: StatusCode::BAD_GATEWAY,
-            detail: detail.into(),
+            detail: "Upstream media service failed.".to_string(),
         }
     }
 
-    pub fn internal(detail: impl Into<String>) -> Self {
+    pub fn internal(internal_detail: impl Into<String>) -> Self {
+        let detail = internal_detail.into();
+        error!("Internal server error: {detail}");
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
-            detail: detail.into(),
+            detail: "Internal server error".to_string(),
+        }
+    }
+
+    pub fn internal_with_client_message(
+        internal_detail: impl Into<String>,
+        client_message: impl Into<String>,
+    ) -> Self {
+        let detail = internal_detail.into();
+        error!("Internal server error: {detail}");
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            detail: client_message.into(),
         }
     }
 }
@@ -525,5 +541,30 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(csrf_res.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn internal_and_bad_gateway_errors_never_leak_raw_details() {
+        let internal_resp =
+            ApiError::internal("sqlx::Error: no such table: internal_secrets").into_response();
+        assert_eq!(internal_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = axum::body::to_bytes(internal_resp.into_body(), 1024)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.contains("Internal server error"));
+        assert!(!text.contains("sqlx"));
+        assert!(!text.contains("internal_secrets"));
+
+        let gw_resp =
+            ApiError::bad_gateway("yt-dlp failed: /secret/path/cookies.txt").into_response();
+        assert_eq!(gw_resp.status(), StatusCode::BAD_GATEWAY);
+        let body = axum::body::to_bytes(gw_resp.into_body(), 1024)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.contains("Upstream media service failed."));
+        assert!(!text.contains("cookies.txt"));
+        assert!(!text.contains("yt-dlp"));
     }
 }

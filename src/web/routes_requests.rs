@@ -23,6 +23,7 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::process::Command;
 use tokio_util::io::ReaderStream;
+use tracing::warn;
 
 use crate::audio::downloader::{download_audio_task, extract_media_url, validate_download_query};
 use crate::database::models::add_audit_log;
@@ -173,14 +174,16 @@ async fn submit_request(
     let (raw_title, raw_artist) = if content_type.starts_with("multipart/form-data") {
         let mut multipart = Multipart::from_request(req, &state)
             .await
-            .map_err(|e| ApiError::bad_request(format!("Invalid multipart form: {e}")))?;
+            .map_err(|e| {
+                warn!("Invalid multipart form on /api/requests/submit: {e}");
+                ApiError::bad_request("Invalid multipart form")
+            })?;
         let mut t = String::new();
         let mut a = String::new();
-        while let Some(field) = multipart
-            .next_field()
-            .await
-            .map_err(|e| ApiError::bad_request(format!("Invalid multipart field: {e}")))?
-        {
+        while let Some(field) = multipart.next_field().await.map_err(|e| {
+            warn!("Invalid multipart field on /api/requests/submit: {e}");
+            ApiError::bad_request("Invalid multipart field")
+        })? {
             match field.name() {
                 Some("title") => t = field.text().await.unwrap_or_default(),
                 Some("artist") => a = field.text().await.unwrap_or_default(),
@@ -191,7 +194,10 @@ async fn submit_request(
     } else {
         let Form(form) = Form::<SubmitRequestForm>::from_request(req, &state)
             .await
-            .map_err(|e| ApiError::bad_request(format!("Invalid form body: {e}")))?;
+            .map_err(|e| {
+                warn!("Invalid form body on /api/requests/submit: {e}");
+                ApiError::bad_request("Invalid form body")
+            })?;
         (form.title, form.artist)
     };
 
@@ -282,11 +288,10 @@ async fn upload_request(
     let mut filename = String::new();
     let mut file_data: Option<Vec<u8>> = None;
 
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|e| ApiError::bad_request(format!("Invalid multipart upload: {e}")))?
-    {
+    while let Some(field) = multipart.next_field().await.map_err(|e| {
+        warn!("Invalid multipart upload on /api/requests/upload: {e}");
+        ApiError::bad_request("Invalid multipart upload")
+    })? {
         let name = field.name().unwrap_or("").to_string();
         match name.as_str() {
             "title" => {
@@ -297,10 +302,10 @@ async fn upload_request(
             }
             "file" => {
                 filename = field.file_name().unwrap_or("upload.mp3").to_string();
-                let bytes = field
-                    .bytes()
-                    .await
-                    .map_err(|e| ApiError::bad_request(format!("Failed reading upload: {e}")))?;
+                let bytes = field.bytes().await.map_err(|e| {
+                    warn!("Failed reading upload on /api/requests/upload: {e}");
+                    ApiError::bad_request("Failed reading upload")
+                })?;
                 file_data = Some(bytes.to_vec());
             }
             _ => {}
@@ -922,7 +927,8 @@ async fn advance_player(
         .bind(next.id)
         .execute(&state.db)
         .await;
-        return Err(ApiError::internal(
+        return Err(ApiError::internal_with_client_message(
+            format!("advance_player failed to start VBAN playback for request {}", next.id),
             "Failed to play the next audio file via VBAN.",
         ));
     }
