@@ -19,7 +19,7 @@ use std::sync::Arc;
 use crate::database::models::add_audit_log;
 use crate::security::auth::{create_manual_ban, generate_invite_code, validate_invite_code};
 use crate::security::client_ip::get_client_ip;
-use crate::security::passwords::hash_password;
+use crate::security::passwords::hash_password_async;
 use crate::security::tokens::invalidate_all_user_sessions;
 use crate::web::app::{peer_ip_from_opt, ApiError, AppState};
 
@@ -186,7 +186,9 @@ async fn create_user(
         .ok_or_else(|| ApiError::bad_request("Username and password required"))?;
     let role = data.role.unwrap_or_else(|| "user".to_string());
 
-    let hashed_pw = hash_password(&password).map_err(|e| ApiError::internal(e.to_string()))?;
+    let hashed_pw = hash_password_async(password)
+        .await
+        .map_err(ApiError::internal)?;
 
     let res = sqlx::query("INSERT INTO users (username, password_hash, role) VALUES (?, ?, ?)")
         .bind(&username)
@@ -312,8 +314,9 @@ async fn change_user_password(
         .filter(|p| p.len() >= 4)
         .ok_or_else(|| ApiError::bad_request("Password must be at least 4 characters"))?;
 
-    let hashed_pw =
-        hash_password(&new_password).map_err(|e| ApiError::internal(e.to_string()))?;
+    let hashed_pw = hash_password_async(new_password)
+        .await
+        .map_err(ApiError::internal)?;
     sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?")
         .bind(&hashed_pw)
         .bind(user_id)

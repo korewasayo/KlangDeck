@@ -21,7 +21,7 @@ use crate::security::auth::{
     get_ban_status, register_failed_access, validate_and_consume_link, validate_invite_code,
 };
 use crate::security::client_ip::get_client_ip;
-use crate::security::passwords::verify_password;
+use crate::security::passwords::verify_password_constant_time;
 use crate::security::rbac::extract_session_cookie;
 use crate::security::tokens::{generate_session_token, invalidate_token};
 use crate::web::app::{peer_ip_from_opt, ApiError, AppState};
@@ -348,9 +348,11 @@ async fn admin_login(
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?;
 
-    let is_valid = user
+    let password_hash = user
         .as_ref()
-        .is_some_and(|u| u.is_active != 0 && verify_password(&form.password, &u.password_hash));
+        .filter(|u| u.is_active != 0 && !u.password_hash.is_empty())
+        .map(|u| u.password_hash.clone());
+    let is_valid = verify_password_constant_time(form.password, password_hash).await;
 
     if is_valid {
         let user_id = user.expect("checked is_some").id;
