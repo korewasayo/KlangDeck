@@ -44,6 +44,7 @@ pub struct AppConfig {
     pub session_ip_binding: SessionIpBinding,
     pub max_requests_per_minute: usize,
     pub link_expiry_minutes: i64,
+    pub audit_log_retention_days: i64,
 
     // Admin credentials
     pub super_admin_username: String,
@@ -129,6 +130,8 @@ impl AppConfig {
             SessionIpBinding::parse_env(&env_string("SESSION_IP_BINDING", "none"));
         let max_requests_per_minute = env_parse("MAX_REQUESTS_PER_MINUTE", 60);
         let link_expiry_minutes = env_parse("LINK_EXPIRY_MINUTES", 10);
+        let audit_log_retention_days =
+            env_parse::<i64>("AUDIT_LOG_RETENTION_DAYS", 30).clamp(1, 3650);
 
         let super_admin_username = env_string("SUPER_ADMIN_USERNAME", "admin");
         let super_admin_password = env_string("SUPER_ADMIN_PASSWORD", "");
@@ -181,6 +184,7 @@ impl AppConfig {
             session_ip_binding,
             max_requests_per_minute,
             link_expiry_minutes,
+            audit_log_retention_days,
             super_admin_username,
             super_admin_password,
             cloudflare_tunnel_token,

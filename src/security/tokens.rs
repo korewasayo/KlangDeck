@@ -220,11 +220,12 @@ pub async fn invalidate_all_user_sessions(
     Ok(())
 }
 
-#[allow(dead_code)]
 pub async fn cleanup_expired_sessions(pool: &SqlitePool) -> Result<u64, sqlx::Error> {
-    let res = sqlx::query("DELETE FROM sessions WHERE datetime(expires_at) < datetime('now')")
-        .execute(pool)
-        .await?;
+    let res = sqlx::query(
+        "DELETE FROM sessions WHERE datetime(expires_at) IS NULL OR datetime(expires_at) < datetime('now')",
+    )
+    .execute(pool)
+    .await?;
     Ok(res.rows_affected())
 }
 

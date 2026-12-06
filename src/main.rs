@@ -105,12 +105,19 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let bind_addr: SocketAddr = format!("{}:{}", cfg.web_host, web_port).parse()?;
+    let cleanup_upload_dir = cfg.upload_dir.clone();
+    let cleanup_audit_days = cfg.audit_log_retention_days;
     let app_state = Arc::new(AppState::new(cfg, db_pool.clone(), engine, player.clone()));
     let station_handle = audio::station::spawn_station_task(
         db_pool.clone(),
         player.clone(),
         Arc::clone(&app_state.advance_lock),
         app_state.events.clone(),
+    );
+    let cleanup_handle = database::cleanup::spawn_cleanup_task(
+        db_pool.clone(),
+        cleanup_upload_dir,
+        cleanup_audit_days,
     );
     let app = create_application(app_state);
 
@@ -124,6 +131,7 @@ async fn main() -> anyhow::Result<()> {
     .with_graceful_shutdown(shutdown_signal())
     .await?;
 
+    cleanup_handle.abort();
     station_handle.abort();
     player.stop();
     tunnel::stop_tunnel();
