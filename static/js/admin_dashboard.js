@@ -1,0 +1,1170 @@
+(function () {
+    'use strict';
+
+    let currentQueue = [];
+
+    // ---- Helpers ----
+    function isSafeHttpUrl(raw) {
+        if (!raw || typeof raw !== 'string') return false;
+        try {
+            const parsed = new URL(raw, window.location.origin);
+            return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+        } catch (_) {
+            return false;
+        }
+    }
+
+    function createEmptyRow(colSpan, text) {
+        const tr = document.createElement('tr');
+        const td = document.createElement('td');
+        td.colSpan = colSpan;
+        td.className = 'text-center';
+        td.textContent = text;
+        tr.appendChild(td);
+        return tr;
+    }
+
+    function createDefaultArtSvg() {
+        const svgNS = 'http://www.w3.org/2000/svg';
+        const svg = document.createElementNS(svgNS, 'svg');
+        svg.setAttribute('width', '24');
+        svg.setAttribute('height', '24');
+        svg.setAttribute('viewBox', '0 0 24 24');
+        svg.setAttribute('fill', 'currentColor');
+        const path = document.createElementNS(svgNS, 'path');
+        path.setAttribute(
+            'd',
+            'M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z'
+        );
+        svg.appendChild(path);
+        return svg;
+    }
+
+    function createButton(className, label, dataset) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = className;
+        btn.textContent = label;
+        if (dataset) {
+            Object.entries(dataset).forEach(([k, v]) => {
+                btn.dataset[k] = String(v);
+            });
+        }
+        return btn;
+    }
+
+    function formatDate(raw) {
+        if (!raw) return '-';
+        const d = new Date(raw);
+        return Number.isNaN(d.getTime()) ? String(raw) : d.toLocaleString();
+    }
+
+    function showToast(message, type = 'success') {
+        const container = document.getElementById('toast-container');
+        if (!container) return;
+        const toast = document.createElement('div');
+        toast.className = `toast ${type}`;
+        toast.textContent = (type === 'success' ? '✅ ' : '❌ ') + String(message ?? '');
+        container.appendChild(toast);
+        setTimeout(() => {
+            if (toast.parentNode) toast.parentNode.removeChild(toast);
+        }, 5000);
+    }
+
+    function getBadgeClass(status) {
+        if (!status) return 'badge-played';
+        switch (String(status).toLowerCase()) {
+            case 'pending': return 'badge-pending';
+            case 'approved': return 'badge-approved';
+            case 'playing': return 'badge-playing';
+            case 'played': return 'badge-played';
+            case 'rejected': return 'badge-rejected';
+            case 'active': return 'badge-approved';
+            case 'used': return 'badge-played';
+            case 'expired': return 'badge-rejected';
+            default: return 'badge-played';
+        }
+    }
+
+    async function fetchAPI(url, method = 'GET', body = null) {
+        const options = { method, headers: {} };
+        if (body !== null) {
+            options.headers['Content-Type'] = 'application/json';
+            options.body = JSON.stringify(body);
+        }
+        const res = await fetch(url, options);
+        if (!res.ok) {
+            const data = await res.json().catch(() => ({}));
+            throw new Error(data.detail || 'API Error');
+        }
+        return await res.json();
+    }
+
+    // ---- Tab Management ----
+    function switchAdminTab(btn, tabId) {
+        document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+        document.querySelectorAll('.tab-pane').forEach(pane => pane.classList.remove('active'));
+        if (btn) btn.classList.add('active');
+        const target = document.getElementById(`tab-${tabId}`);
+        if (target) target.classList.add('active');
+
+        if (tabId === 'queue') fetchQueue();
+        if (tabId === 'channels') fetchChannels();
+        if (tabId === 'links') fetchLinks();
+        if (tabId === 'invite') fetchInviteCodes();
+        if (tabId === 'users') fetchUsers();
+        if (tabId === 'bans') fetchBans();
+        if (tabId === 'audit') fetchAudit();
+    }
+
+    document.querySelectorAll('.tab-btn[data-tab]').forEach(btn => {
+        btn.addEventListener('click', () => switchAdminTab(btn, btn.dataset.tab));
+    });
+
+    // ---- Queue Management ----
+    async function fetchQueue() {
+        try {
+            const data = await fetchAPI('/admin/api/requests');
+            const tbody = document.getElementById('queue-tbody');
+            if (!tbody) return;
+            if (!data || data.length === 0) {
+                tbody.replaceChildren(createEmptyRow(8, 'No requests found.'));
+                updatePlayerBar(null);
+                return;
+            }
+
+            let playingItem = null;
+            currentQueue = data;
+            const fragment = document.createDocumentFragment();
+
+            data.forEach(item => {
+                const status = String(item.status || '').toLowerCase();
+                if (status === 'playing') {
+                    playingItem = item;
+                }
+
+                const tr = document.createElement('tr');
+                tr.style.transition = 'all 0.2s';
+                tr.style.background = status === 'playing' ? 'rgba(29, 185, 84, 0.1)' : 'transparent';
+
+                const tdId = document.createElement('td');
+                tdId.style.color = 'var(--text-secondary)';
+                tdId.style.width = '40px';
+                tdId.style.textAlign = 'center';
+                tdId.textContent = String(item.id);
+
+                const tdTitle = document.createElement('td');
+                tdTitle.style.fontWeight = '600';
+                tdTitle.style.color = status === 'playing' ? 'var(--accent-green)' : 'var(--text-primary)';
+                tdTitle.style.cursor = 'pointer';
+                tdTitle.title = 'Click to play';
+                tdTitle.dataset.action = 'play';
+                tdTitle.dataset.reqId = String(item.id);
+                tdTitle.textContent = item.title || '-';
+
+                const tdArtist = document.createElement('td');
+                tdArtist.style.color = 'var(--text-secondary)';
+                tdArtist.style.cursor = 'pointer';
+                tdArtist.title = 'Click to play';
+                tdArtist.dataset.action = 'play';
+                tdArtist.dataset.reqId = String(item.id);
+                tdArtist.textContent = item.artist || '-';
+
+                const tdType = document.createElement('td');
+                tdType.style.color = 'var(--text-secondary)';
+                tdType.style.fontSize = '0.9em';
+                tdType.textContent = item.source_url ? 'Live stream' : (item.source_type || '-');
+
+                const tdStatus = document.createElement('td');
+                const badge = document.createElement('span');
+                badge.className = `badge ${getBadgeClass(item.status)}`;
+                badge.textContent = item.status || '-';
+                tdStatus.appendChild(badge);
+
+                const tdBy = document.createElement('td');
+                tdBy.style.color = 'var(--text-secondary)';
+                tdBy.style.fontSize = '0.9em';
+                tdBy.textContent = item.requested_by || 'Unknown';
+
+                const tdTime = document.createElement('td');
+                tdTime.style.color = 'var(--text-secondary)';
+                tdTime.style.fontSize = '0.85em';
+                tdTime.textContent = formatDate(item.created_at);
+
+                const tdActions = document.createElement('td');
+                tdActions.appendChild(buildQueueActions(item));
+
+                tr.append(tdId, tdTitle, tdArtist, tdType, tdStatus, tdBy, tdTime, tdActions);
+                fragment.appendChild(tr);
+            });
+
+            tbody.replaceChildren(fragment);
+            updatePlayerBar(playingItem);
+        } catch (e) {
+            console.error(e);
+        }
+    }
+
+    function buildQueueActions(item) {
+        const wrap = document.createElement('div');
+        wrap.style.display = 'flex';
+        wrap.style.gap = '4px';
+
+        const status = String(item.status || '').toLowerCase();
+        const isLooping = item.is_looping === 1;
+        const loopStyle = isLooping ? 'btn-info active' : 'btn-outline-info';
+        const loopText = isLooping ? '🔁 Looping' : '🔁 Loop';
+        const reqId = String(item.id);
+
+        if (status === 'pending') {
+            wrap.appendChild(createButton('btn btn-success btn-sm', '✅', { action: 'approve', reqId }));
+            wrap.appendChild(createButton('btn btn-warning btn-sm', '❌', { action: 'reject', reqId }));
+            wrap.appendChild(createButton('btn btn-danger btn-sm', '🗑️', { action: 'delete', reqId }));
+        } else if (status === 'approved' || status === 'playing') {
+            if (status === 'approved') {
+                wrap.appendChild(createButton('btn btn-primary btn-sm', '▶️ Play', { action: 'play', reqId }));
+            } else {
+                wrap.appendChild(createButton('btn btn-secondary btn-sm', '⏹️ Stop', { action: 'stop', reqId }));
+            }
+            wrap.appendChild(createButton(`btn ${loopStyle} btn-sm`, loopText, { action: 'toggle_loop', reqId }));
+            wrap.appendChild(createButton('btn btn-danger btn-sm', '🗑️', { action: 'delete', reqId }));
+        } else {
+            wrap.appendChild(createButton('btn btn-primary btn-sm', '▶️ Replay', { action: 'play', reqId }));
+            wrap.appendChild(createButton(`btn ${loopStyle} btn-sm`, loopText, { action: 'toggle_loop', reqId }));
+            wrap.appendChild(createButton('btn btn-danger btn-sm', '🗑️', { action: 'delete', reqId }));
+        }
+        return wrap;
+    }
+
+    async function toggleLoop(id) {
+        try {
+            await fetchAPI(`/admin/api/requests/${encodeURIComponent(id)}/toggle_loop`, 'POST');
+            fetchQueue();
+        } catch (e) {
+            showToast(e.message, 'error');
+        }
+    }
+
+    async function updateReq(id, action, silent = false) {
+        try {
+            await fetchAPI(`/admin/api/requests/${encodeURIComponent(id)}/${encodeURIComponent(action)}`, 'POST');
+            if (!silent) showToast(`Request ${action}d successfully`);
+            fetchQueue();
+        } catch (e) {
+            if (!silent) showToast(e.message, 'error');
+        }
+    }
+
+    async function rejectReq(id) {
+        const reason = prompt('Reason for rejection:');
+        if (reason === null) return;
+        try {
+            await fetchAPI(`/admin/api/requests/${encodeURIComponent(id)}/reject`, 'POST', { reason });
+            showToast('Request rejected');
+            fetchQueue();
+        } catch (e) {
+            showToast(e.message, 'error');
+        }
+    }
+
+    async function deleteReq(id) {
+        if (!confirm('Are you sure you want to delete this request?')) return;
+        try {
+            await fetchAPI(`/admin/api/requests/${encodeURIComponent(id)}`, 'DELETE');
+            showToast('Request deleted');
+            fetchQueue();
+        } catch (e) {
+            showToast(e.message, 'error');
+        }
+    }
+
+    const queueTbody = document.getElementById('queue-tbody');
+    if (queueTbody) {
+        queueTbody.addEventListener('click', (e) => {
+            const target = e.target.closest('[data-action][data-req-id]');
+            if (!target) return;
+            const action = target.dataset.action;
+            const id = target.dataset.reqId;
+            if (action === 'approve' || action === 'play' || action === 'stop') {
+                updateReq(id, action);
+            } else if (action === 'reject') {
+                rejectReq(id);
+            } else if (action === 'delete') {
+                deleteReq(id);
+            } else if (action === 'toggle_loop') {
+                toggleLoop(id);
+            }
+        });
+    }
+
+    const refreshQueueBtn = document.getElementById('btn-refresh-queue');
+    if (refreshQueueBtn) {
+        refreshQueueBtn.addEventListener('click', fetchQueue);
+    }
+
+    // ---- Audio Channels (VBAN) ----
+    async function fetchChannels() {
+        const tbody = document.getElementById('channels-tbody');
+        if (!tbody) return;
+        try {
+            const data = await fetchAPI('/api/vban/status');
+            if (!data || data.length === 0) {
+                tbody.replaceChildren(createEmptyRow(5, 'No routes configured.'));
+                return;
+            }
+
+            const fragment = document.createDocumentFragment();
+            data.forEach(item => {
+                const tr = document.createElement('tr');
+
+                const tdStream = document.createElement('td');
+                tdStream.textContent = item.stream_name || '-';
+
+                const tdSrc = document.createElement('td');
+                tdSrc.textContent = item.source_ip || '-';
+
+                const tdDst = document.createElement('td');
+                tdDst.textContent = item.dest_ip || '-';
+
+                const tdStatus = document.createElement('td');
+                const badge = document.createElement('span');
+                badge.className = `badge ${item.active ? 'badge-approved' : 'badge-played'}`;
+                badge.textContent = item.active ? 'ON' : 'OFF';
+                tdStatus.appendChild(badge);
+
+                const tdActions = document.createElement('td');
+                tdActions.style.display = 'flex';
+                tdActions.style.gap = '6px';
+                const routeData = {
+                    sourceIp: item.source_ip,
+                    streamName: item.stream_name,
+                    destIp: item.dest_ip
+                };
+                tdActions.appendChild(
+                    createButton('btn btn-secondary btn-sm', 'Toggle', { ...routeData, routeAction: 'toggle' })
+                );
+                tdActions.appendChild(
+                    createButton('btn btn-danger btn-sm', '🗑️', { ...routeData, routeAction: 'delete' })
+                );
+
+                tr.append(tdStream, tdSrc, tdDst, tdStatus, tdActions);
+                fragment.appendChild(tr);
+            });
+
+            tbody.replaceChildren(fragment);
+        } catch (e) {
+            tbody.replaceChildren(createEmptyRow(5, 'Failed to load channels'));
+        }
+    }
+
+    async function toggleRoute(sourceIp, streamName, destIp) {
+        try {
+            await fetchAPI(
+                `/api/vban/toggle/${encodeURIComponent(sourceIp)}/${encodeURIComponent(streamName)}/${encodeURIComponent(destIp)}`,
+                'POST'
+            );
+            showToast('Route toggled');
+            fetchChannels();
+        } catch (e) {
+            showToast(e.message, 'error');
+        }
+    }
+
+    async function deleteRoute(sourceIp, streamName, destIp) {
+        if (!confirm('Are you sure you want to delete this route?')) return;
+        try {
+            await fetchAPI(
+                `/api/vban/delete/${encodeURIComponent(sourceIp)}/${encodeURIComponent(streamName)}/${encodeURIComponent(destIp)}`,
+                'DELETE'
+            );
+            showToast('Route deleted');
+            fetchChannels();
+        } catch (e) {
+            showToast(e.message, 'error');
+        }
+    }
+
+    const channelsTbody = document.getElementById('channels-tbody');
+    if (channelsTbody) {
+        channelsTbody.addEventListener('click', (e) => {
+            const btn = e.target.closest('[data-route-action]');
+            if (!btn) return;
+            const { routeAction, sourceIp, streamName, destIp } = btn.dataset;
+            if (routeAction === 'toggle') {
+                toggleRoute(sourceIp, streamName, destIp);
+            } else if (routeAction === 'delete') {
+                deleteRoute(sourceIp, streamName, destIp);
+            }
+        });
+    }
+
+    // ---- Access Links ----
+    async function fetchLinks() {
+        try {
+            const data = await fetchAPI('/admin/api/links');
+            const tbody = document.getElementById('links-tbody');
+            if (!tbody) return;
+            if (!data || data.length === 0) {
+                tbody.replaceChildren(createEmptyRow(6, 'No links found.'));
+                return;
+            }
+
+            const fragment = document.createDocumentFragment();
+            data.forEach(item => {
+                const tr = document.createElement('tr');
+
+                const tdTok = document.createElement('td');
+                const code = document.createElement('code');
+                code.style.background = 'var(--bg-main)';
+                code.style.padding = '2px 6px';
+                code.style.borderRadius = '4px';
+                code.textContent = item.token || '';
+                tdTok.appendChild(code);
+
+                const tdStatus = document.createElement('td');
+                const badge = document.createElement('span');
+                badge.className = `badge ${getBadgeClass(item.status)}`;
+                badge.textContent = item.status || '';
+                tdStatus.appendChild(badge);
+
+                const tdBy = document.createElement('td');
+                tdBy.textContent = item.created_by || 'System';
+
+                const tdCreated = document.createElement('td');
+                tdCreated.textContent = formatDate(item.created_at);
+
+                const tdUsed = document.createElement('td');
+                tdUsed.textContent = item.used_at ? formatDate(item.used_at) : '-';
+
+                const tdActions = document.createElement('td');
+                const stack = document.createElement('div');
+                stack.style.display = 'flex';
+                stack.style.flexDirection = 'column';
+                stack.style.gap = '4px';
+
+                const caps = [
+                    item.can_request ? 'Requests' : '',
+                    item.can_upload ? 'Uploads' : ''
+                ].filter(Boolean).join(' + ') || item.purpose || 'all';
+
+                const s1 = document.createElement('small');
+                s1.textContent = `${caps} · max ${item.max_uses || 1}`;
+                const s2 = document.createElement('small');
+                s2.textContent = `user ${item.per_user_limit || 1} · cooldown ${item.cooldown_minutes || 0}m`;
+                const s3 = document.createElement('small');
+                s3.textContent = `${item.max_uploads_per_window || 1}/${item.upload_window_minutes || 60}m`;
+
+                stack.append(s1, s2, s3);
+                if (item.status === 'active') {
+                    stack.appendChild(
+                        createButton('btn btn-warning btn-sm', 'Revoke', { revokeLinkId: item.id })
+                    );
+                }
+                tdActions.appendChild(stack);
+
+                tr.append(tdTok, tdStatus, tdBy, tdCreated, tdUsed, tdActions);
+                fragment.appendChild(tr);
+            });
+
+            tbody.replaceChildren(fragment);
+        } catch (e) {
+            console.error(e);
+        }
+    }
+
+    async function revokeLink(id) {
+        try {
+            await fetchAPI(`/admin/api/links/${encodeURIComponent(id)}`, 'DELETE');
+            showToast('Link revoked');
+            fetchLinks();
+        } catch (e) {
+            showToast(e.message, 'error');
+        }
+    }
+
+    const linksTbody = document.getElementById('links-tbody');
+    if (linksTbody) {
+        linksTbody.addEventListener('click', (e) => {
+            const btn = e.target.closest('[data-revoke-link-id]');
+            if (btn) revokeLink(btn.dataset.revokeLinkId);
+        });
+    }
+
+    const generateLinksForm = document.getElementById('generate-links-form');
+    if (generateLinksForm) {
+        generateLinksForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const count = document.getElementById('link_count').value;
+            const hours = document.getElementById('link_expiry').value;
+            const canRequest = document.getElementById('link_can_request').checked;
+            const canUpload = document.getElementById('link_can_upload').checked;
+            const maxUses = document.getElementById('link_max_uses').value;
+            const perUserLimit = document.getElementById('link_per_user_limit').value;
+            const cooldownMinutes = document.getElementById('link_cooldown').value;
+            const maxUploads = document.getElementById('link_max_uploads').value;
+            const windowMinutes = document.getElementById('link_window').value;
+
+            try {
+                const res = await fetchAPI('/admin/api/links/generate', 'POST', {
+                    count: parseInt(count, 10),
+                    expiry_minutes: parseInt(hours, 10) * 60,
+                    can_request: canRequest,
+                    can_upload: canUpload,
+                    max_uses: parseInt(maxUses, 10),
+                    per_user_limit: parseInt(perUserLimit, 10),
+                    cooldown_minutes: parseInt(cooldownMinutes, 10),
+                    max_uploads_per_window: parseInt(maxUploads, 10),
+                    upload_window_minutes: parseInt(windowMinutes, 10),
+                    per_ip_limit: 1,
+                    per_user_agent_limit: 1,
+                    quota_window_minutes: parseInt(windowMinutes, 10),
+                    is_public: true
+                });
+
+                const resultDiv = document.getElementById('generated-links-result');
+                if (resultDiv) {
+                    const frag = document.createDocumentFragment();
+                    (res.urls || []).forEach(url => {
+                        const row = document.createElement('div');
+                        if (isSafeHttpUrl(url)) {
+                            const a = document.createElement('a');
+                            a.href = url;
+                            a.target = '_blank';
+                            a.rel = 'noopener noreferrer';
+                            a.style.color = 'inherit';
+                            a.textContent = url;
+                            row.appendChild(a);
+                        } else {
+                            row.textContent = String(url);
+                        }
+                        frag.appendChild(row);
+                    });
+                    resultDiv.replaceChildren(frag);
+                    resultDiv.style.display = 'block';
+                }
+                showToast(`${(res.urls || []).length} links generated`);
+                fetchLinks();
+            } catch (err) {
+                showToast(err.message, 'error');
+            }
+        });
+    }
+
+    // ---- Invite Codes ----
+    async function fetchInviteCodes() {
+        try {
+            const data = await fetchAPI('/admin/api/invite-codes');
+            const tbody = document.getElementById('invite-codes-tbody');
+            if (!tbody) return;
+            if (!data || data.length === 0) {
+                tbody.replaceChildren(createEmptyRow(6, 'No invite codes found.'));
+                return;
+            }
+
+            const fragment = document.createDocumentFragment();
+            data.forEach(item => {
+                const tr = document.createElement('tr');
+
+                const tdCode = document.createElement('td');
+                const codeEl = document.createElement('code');
+                codeEl.style.background = 'var(--bg-main)';
+                codeEl.style.padding = '2px 6px';
+                codeEl.style.borderRadius = '4px';
+                codeEl.textContent = item.code || '';
+                tdCode.appendChild(codeEl);
+
+                const tdRole = document.createElement('td');
+                const badge = document.createElement('span');
+                badge.className = 'badge badge-played';
+                badge.textContent = item.role || 'guest';
+                tdRole.appendChild(badge);
+
+                const tdUses = document.createElement('td');
+                tdUses.textContent = `${item.used_count || 0}/${item.max_uses || 1}`;
+
+                const tdExp = document.createElement('td');
+                tdExp.textContent = item.expires_at ? formatDate(item.expires_at) : '-';
+
+                const tdPerms = document.createElement('td');
+                const perms = [
+                    Number(item.allow_uploads) ? 'Upload' : '',
+                    Number(item.allow_urls) ? 'URL' : ''
+                ].filter(Boolean).join(' · ') || 'None';
+                tdPerms.textContent = perms;
+
+                const tdCreated = document.createElement('td');
+                tdCreated.textContent = item.created_at ? formatDate(item.created_at) : '-';
+
+                tr.append(tdCode, tdRole, tdUses, tdExp, tdPerms, tdCreated);
+                fragment.appendChild(tr);
+            });
+
+            tbody.replaceChildren(fragment);
+        } catch (e) {
+            console.error(e);
+        }
+    }
+
+    const generateInviteForm = document.getElementById('generate-invite-form');
+    if (generateInviteForm) {
+        generateInviteForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const body = {
+                code: document.getElementById('invite_code').value.trim(),
+                role: document.getElementById('invite_role').value,
+                expires_minutes: parseInt(document.getElementById('invite_expiry').value || '60', 10),
+                max_uses: parseInt(document.getElementById('invite_max_uses').value || '1', 10),
+                allow_uploads: document.getElementById('invite_allow_uploads').checked,
+                allow_urls: document.getElementById('invite_allow_urls').checked
+            };
+            try {
+                const res = await fetchAPI('/admin/api/invite-codes/generate', 'POST', body);
+                const resultDiv = document.getElementById('generated-invite-result');
+                if (resultDiv) {
+                    const line1 = document.createElement('div');
+                    const strong = document.createElement('strong');
+                    strong.textContent = 'Invite Code: ';
+                    const code = document.createElement('code');
+                    code.textContent = res.code || '';
+                    line1.append(strong, code);
+
+                    const line2 = document.createElement('div');
+                    line2.textContent = `Role: ${res.role} · ${res.max_uses} uses · ${res.expires_minutes} min`;
+
+                    resultDiv.replaceChildren(line1, line2);
+                    resultDiv.style.display = 'block';
+                }
+                showToast('Invite code generated');
+                fetchInviteCodes();
+            } catch (err) {
+                showToast(err.message, 'error');
+            }
+        });
+    }
+
+    // ---- Users ----
+    async function fetchUsers() {
+        try {
+            const data = await fetchAPI('/admin/api/users');
+            const tbody = document.getElementById('users-tbody');
+            if (!tbody) return;
+            if (!data || data.length === 0) {
+                tbody.replaceChildren(createEmptyRow(5, 'No users found.'));
+                return;
+            }
+
+            const fragment = document.createDocumentFragment();
+            data.forEach(item => {
+                const tr = document.createElement('tr');
+
+                const tdUser = document.createElement('td');
+                tdUser.textContent = item.username || '';
+
+                const tdRole = document.createElement('td');
+                const roleBadge = document.createElement('span');
+                roleBadge.className = 'badge badge-played';
+                roleBadge.textContent = item.role || '';
+                tdRole.appendChild(roleBadge);
+
+                const tdActive = document.createElement('td');
+                const activeBadge = document.createElement('span');
+                activeBadge.className = `badge ${item.is_active ? 'badge-approved' : 'badge-rejected'}`;
+                activeBadge.textContent = item.is_active ? 'Active' : 'Inactive';
+                tdActive.appendChild(activeBadge);
+
+                const tdCreated = document.createElement('td');
+                tdCreated.textContent = formatDate(item.created_at);
+
+                const tdActions = document.createElement('td');
+                if (item.is_active) {
+                    tdActions.appendChild(
+                        createButton('btn btn-danger btn-sm', 'Deactivate', { deactivateUserId: item.id })
+                    );
+                }
+
+                tr.append(tdUser, tdRole, tdActive, tdCreated, tdActions);
+                fragment.appendChild(tr);
+            });
+
+            tbody.replaceChildren(fragment);
+        } catch (e) {
+            console.error(e);
+        }
+    }
+
+    async function deactivateUser(id) {
+        if (!confirm('Deactivate this user?')) return;
+        try {
+            await fetchAPI(`/admin/api/users/${encodeURIComponent(id)}`, 'DELETE');
+            showToast('User deactivated');
+            fetchUsers();
+        } catch (e) {
+            showToast(e.message, 'error');
+        }
+    }
+
+    const usersTbody = document.getElementById('users-tbody');
+    if (usersTbody) {
+        usersTbody.addEventListener('click', (e) => {
+            const btn = e.target.closest('[data-deactivate-user-id]');
+            if (btn) deactivateUser(btn.dataset.deactivateUserId);
+        });
+    }
+
+    const createUserForm = document.getElementById('create-user-form');
+    if (createUserForm) {
+        createUserForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const body = {
+                username: document.getElementById('new_username').value,
+                password: document.getElementById('new_password').value,
+                role: document.getElementById('new_role').value
+            };
+            try {
+                await fetchAPI('/admin/api/users', 'POST', body);
+                showToast('User created');
+                createUserForm.reset();
+                fetchUsers();
+            } catch (err) {
+                showToast(err.message, 'error');
+            }
+        });
+    }
+
+    // ---- Bans ----
+    async function fetchBans() {
+        try {
+            const data = await fetchAPI('/admin/api/bans');
+            const tbody = document.getElementById('bans-tbody');
+            if (!tbody) return;
+            if (!data || data.length === 0) {
+                tbody.replaceChildren(createEmptyRow(5, 'No active bans.'));
+                return;
+            }
+
+            const fragment = document.createDocumentFragment();
+            data.forEach(item => {
+                const tr = document.createElement('tr');
+
+                const tdUser = document.createElement('td');
+                tdUser.textContent = String(item.username || item.user_id || 'Unknown');
+
+                const tdIp = document.createElement('td');
+                tdIp.textContent = item.ip_address || '-';
+
+                const tdReason = document.createElement('td');
+                tdReason.textContent = item.reason || 'security_violation';
+
+                const tdUntil = document.createElement('td');
+                tdUntil.textContent = item.banned_until ? formatDate(item.banned_until) : '-';
+
+                const tdStatus = document.createElement('td');
+                const badge = document.createElement('span');
+                badge.className = `badge ${item.is_active ? 'badge-approved' : 'badge-rejected'}`;
+                badge.textContent = item.is_active ? 'Active' : 'Expired';
+                tdStatus.appendChild(badge);
+
+                tr.append(tdUser, tdIp, tdReason, tdUntil, tdStatus);
+                fragment.appendChild(tr);
+            });
+
+            tbody.replaceChildren(fragment);
+        } catch (e) {
+            console.error(e);
+        }
+    }
+
+    const refreshBansBtn = document.getElementById('btn-refresh-bans');
+    if (refreshBansBtn) {
+        refreshBansBtn.addEventListener('click', fetchBans);
+    }
+
+    // ---- Audit Log ----
+    async function fetchAudit() {
+        try {
+            const filters = new URLSearchParams({
+                category: document.getElementById('audit-category').value,
+                search: document.getElementById('audit-search').value,
+                limit: '200'
+            });
+            const data = await fetchAPI(`/admin/api/audit-log?${filters.toString()}`);
+            const tbody = document.getElementById('audit-tbody');
+            if (!tbody) return;
+            if (!data || data.length === 0) {
+                tbody.replaceChildren(createEmptyRow(8, 'No matching audit events.'));
+                return;
+            }
+
+            const fragment = document.createDocumentFragment();
+            data.forEach(item => {
+                const tr = document.createElement('tr');
+
+                const tdTime = document.createElement('td');
+                tdTime.textContent = formatDate(item.timestamp);
+
+                const tdCat = document.createElement('td');
+                tdCat.textContent = item.category || 'system';
+
+                const tdUser = document.createElement('td');
+                tdUser.textContent = item.username || 'System';
+
+                const tdAction = document.createElement('td');
+                const strong = document.createElement('strong');
+                strong.textContent = item.action || '-';
+                tdAction.appendChild(strong);
+
+                const tdDetails = document.createElement('td');
+                tdDetails.textContent = item.details || '-';
+
+                const tdIp = document.createElement('td');
+                tdIp.textContent = item.ip_address || '-';
+
+                const tdReq = document.createElement('td');
+                tdReq.textContent = `${item.request_method || ''} ${item.request_path || ''}`.trim() || '-';
+
+                const tdUa = document.createElement('td');
+                tdUa.title = item.user_agent || '';
+                tdUa.textContent = (item.user_agent || '-').slice(0, 48);
+
+                tr.append(tdTime, tdCat, tdUser, tdAction, tdDetails, tdIp, tdReq, tdUa);
+                fragment.appendChild(tr);
+            });
+
+            tbody.replaceChildren(fragment);
+        } catch (e) {
+            console.error(e);
+        }
+    }
+
+    const filterAuditBtn = document.getElementById('btn-filter-audit');
+    if (filterAuditBtn) {
+        filterAuditBtn.addEventListener('click', fetchAudit);
+    }
+
+    // ---- Player Bar State ----
+    let _playerElapsedInterval = null;
+    let _playerElapsedSeconds = 0;
+    let _playerCurrentId = null;
+    let _playerDuration = 0;
+    let _playerStatusInterval = null;
+    let _repeatEnabled = false;
+    let _wasPlaying = false;
+    let _monitorEnabled = false;
+    let _isPausedState = false;
+    let isDraggingVolume = false;
+    let isDraggingProgress = false;
+
+    const _monitorAudio = document.getElementById('local-monitor-audio');
+
+    function formatTime(totalSeconds) {
+        const m = Math.floor(totalSeconds / 60);
+        const s = totalSeconds % 60;
+        return `${m}:${s < 10 ? '0' : ''}${s}`;
+    }
+
+    async function fetchPlayerStatus() {
+        try {
+            const res = await fetchAPI('/admin/api/player/status');
+            _playerDuration = res.duration || 0;
+            document.getElementById('player-duration').textContent = res.is_live
+                ? 'LIVE'
+                : formatTime(Math.floor(_playerDuration));
+
+            if (res.elapsed !== undefined) {
+                if (!isDraggingProgress) {
+                    _playerElapsedSeconds = Math.floor(res.elapsed);
+                    document.getElementById('player-elapsed').textContent = formatTime(_playerElapsedSeconds);
+                    if (_playerDuration > 0) {
+                        const pct = Math.min(100, (_playerElapsedSeconds / _playerDuration) * 100);
+                        document.getElementById('player-progress-fill').style.width = `${pct}%`;
+                    }
+                }
+
+                if (_monitorEnabled && res.is_playing) {
+                    if (!res.is_live && Math.abs(_monitorAudio.currentTime - res.elapsed) > 2.0) {
+                        _monitorAudio.currentTime = res.elapsed;
+                    }
+                }
+            }
+
+            if (res.volume !== undefined && !isDraggingVolume) {
+                const volumeFillEl = document.querySelector('.sc-volume-fill');
+                if (volumeFillEl) {
+                    volumeFillEl.style.width = `${res.volume * 100}%`;
+                }
+                _monitorAudio.volume = res.volume;
+            }
+
+            if (_wasPlaying && !res.is_playing && _playerCurrentId) {
+                if (res.is_live || (_playerDuration > 0 && _playerElapsedSeconds >= _playerDuration - 3)) {
+                    if (_repeatEnabled) {
+                        updateReq(_playerCurrentId, 'play', true);
+                    } else {
+                        try {
+                            await fetchAPI('/admin/api/player/advance', 'POST');
+                            fetchQueue();
+                        } catch (e) {
+                            console.error(e);
+                        }
+                    }
+                }
+            }
+            _wasPlaying = res.is_playing;
+
+            const pauseIcon = document.getElementById('pause-icon');
+            const playIcon = document.getElementById('play-icon');
+            _isPausedState = res.is_paused;
+            if (_isPausedState || !res.is_playing) {
+                pauseIcon.style.display = 'none';
+                playIcon.style.display = '';
+                if (_monitorEnabled) _monitorAudio.pause();
+            } else {
+                pauseIcon.style.display = '';
+                playIcon.style.display = 'none';
+                if (_monitorEnabled && _monitorAudio.paused) {
+                    _monitorAudio.play().catch(e => console.log(e));
+                }
+            }
+        } catch (err) {
+            console.error('Status fetch error', err);
+        }
+    }
+
+    function updatePlayerBar(item) {
+        const bar = document.getElementById('player-bar');
+        if (!bar) return;
+        if (!item) {
+            bar.style.display = 'none';
+            if (_playerElapsedInterval) {
+                clearInterval(_playerElapsedInterval);
+                _playerElapsedInterval = null;
+            }
+            if (_playerStatusInterval) {
+                clearInterval(_playerStatusInterval);
+                _playerStatusInterval = null;
+            }
+            _playerCurrentId = null;
+            _playerElapsedSeconds = 0;
+            return;
+        }
+
+        bar.style.display = '';
+
+        if (_playerCurrentId !== item.id) {
+            _playerCurrentId = item.id;
+            document.getElementById('player-title').textContent = item.title || 'Unknown Title';
+            document.getElementById('player-artist').textContent = item.artist || 'Unknown Artist';
+
+            const artEl = document.getElementById('player-art');
+            if (isSafeHttpUrl(item.thumbnail_url)) {
+                const img = document.createElement('img');
+                img.src = item.thumbnail_url;
+                img.referrerPolicy = 'no-referrer';
+                img.alt = 'Cover Art';
+                img.style.width = '100%';
+                img.style.height = '100%';
+                img.style.objectFit = 'cover';
+                img.style.borderRadius = 'inherit';
+                img.addEventListener('error', () => {
+                    artEl.replaceChildren(createDefaultArtSvg());
+                });
+                artEl.replaceChildren(img);
+            } else {
+                artEl.replaceChildren(createDefaultArtSvg());
+            }
+
+            _monitorAudio.src = `/admin/api/requests/${encodeURIComponent(item.id)}/audio`;
+            if (_monitorEnabled && !_isPausedState) {
+                _monitorAudio.play().catch(e => console.log(e));
+            }
+            _playerElapsedSeconds = 0;
+            _playerDuration = 0;
+            document.getElementById('player-elapsed').textContent = '0:00';
+            document.getElementById('player-progress-fill').style.width = '0%';
+
+            _isPausedState = false;
+            document.getElementById('pause-icon').style.display = '';
+            document.getElementById('play-icon').style.display = 'none';
+
+            fetchPlayerStatus();
+
+            if (_playerElapsedInterval) clearInterval(_playerElapsedInterval);
+            if (_playerStatusInterval) clearInterval(_playerStatusInterval);
+
+            _playerStatusInterval = setInterval(fetchPlayerStatus, 5000);
+
+            _playerElapsedInterval = setInterval(() => {
+                if (!_isPausedState && !isDraggingProgress) {
+                    _playerElapsedSeconds++;
+                    document.getElementById('player-elapsed').textContent = formatTime(_playerElapsedSeconds);
+                    if (_playerDuration > 0) {
+                        const pct = Math.min(100, (_playerElapsedSeconds / _playerDuration) * 100);
+                        document.getElementById('player-progress-fill').style.width = `${pct}%`;
+                    }
+                }
+            }, 1000);
+        }
+    }
+
+    document.getElementById('player-stop-btn').addEventListener('click', () => {
+        if (_playerCurrentId !== null) {
+            updateReq(_playerCurrentId, 'stop');
+        }
+    });
+
+    document.getElementById('monitor-btn').addEventListener('click', () => {
+        _monitorEnabled = !_monitorEnabled;
+        const btn = document.getElementById('monitor-btn');
+        btn.style.color = _monitorEnabled ? 'var(--accent-blue)' : 'var(--text-secondary)';
+
+        if (_monitorEnabled && !_isPausedState && _playerCurrentId) {
+            _monitorAudio.play().catch(e => {
+                console.log('Autoplay blocked', e);
+                _monitorEnabled = false;
+                btn.style.color = 'var(--text-secondary)';
+                showToast('Playback blocked by browser. Please interact with the page first.', 'error');
+            });
+        } else {
+            _monitorAudio.pause();
+        }
+    });
+
+    document.getElementById('player-repeat-btn').addEventListener('click', () => {
+        _repeatEnabled = !_repeatEnabled;
+        document.getElementById('player-repeat-btn').classList.toggle('active', _repeatEnabled);
+    });
+
+    document.getElementById('player-prev-btn').addEventListener('click', async () => {
+        if (!currentQueue.length) return;
+        const currentIdx = currentQueue.findIndex(i => i.id === _playerCurrentId);
+        if (currentIdx > 0) {
+            _playerElapsedSeconds = 0;
+            await updateReq(currentQueue[currentIdx - 1].id, 'play', false);
+        }
+    });
+
+    document.getElementById('player-next-btn').addEventListener('click', async () => {
+        if (!currentQueue.length) return;
+        try {
+            await fetchAPI('/admin/api/player/advance', 'POST');
+            fetchQueue();
+        } catch (err) {
+            console.error('Advance error', err);
+            showToast(err.message, 'error');
+        }
+    });
+
+    document.getElementById('player-pause-btn').addEventListener('click', async () => {
+        try {
+            const res = await fetchAPI('/admin/api/player/pause', 'POST');
+            _isPausedState = res.is_paused;
+            const pauseIcon = document.getElementById('pause-icon');
+            const playIcon = document.getElementById('play-icon');
+            if (_isPausedState) {
+                pauseIcon.style.display = 'none';
+                playIcon.style.display = '';
+            } else {
+                pauseIcon.style.display = '';
+                playIcon.style.display = 'none';
+            }
+        } catch (err) {
+            console.error(err);
+            showToast(err.message, 'error');
+        }
+    });
+
+    // Volume bar
+    const volumeBar = document.querySelector('.sc-volume-bar');
+    const volumeFill = document.querySelector('.sc-volume-fill');
+
+    function updateVolumeUI(e) {
+        const rect = volumeBar.getBoundingClientRect();
+        let p = (e.clientX - rect.left) / rect.width;
+        p = Math.max(0, Math.min(1, p));
+        volumeFill.style.width = `${p * 100}%`;
+        return p;
+    }
+
+    if (volumeBar) {
+        volumeBar.addEventListener('mousedown', (e) => {
+            isDraggingVolume = true;
+            updateVolumeUI(e);
+        });
+    }
+
+    window.addEventListener('mousemove', (e) => {
+        if (isDraggingVolume) {
+            updateVolumeUI(e);
+        }
+    });
+
+    window.addEventListener('mouseup', async (e) => {
+        if (isDraggingVolume) {
+            isDraggingVolume = false;
+            const p = updateVolumeUI(e);
+            try {
+                await fetchAPI('/admin/api/player/volume', 'POST', { volume: p });
+            } catch (err) {
+                console.error('Volume error', err);
+                showToast(err.message, 'error');
+            }
+        }
+    });
+
+    // Progress bar
+    const progressBar = document.querySelector('.sc-progress-bar');
+
+    function updateProgressUI(e) {
+        if (!_playerDuration) return 0;
+        const rect = progressBar.getBoundingClientRect();
+        let p = (e.clientX - rect.left) / rect.width;
+        p = Math.max(0, Math.min(1, p));
+
+        document.getElementById('player-progress-fill').style.width = `${p * 100}%`;
+        _playerElapsedSeconds = Math.floor(p * _playerDuration);
+        document.getElementById('player-elapsed').textContent = formatTime(_playerElapsedSeconds);
+        return p;
+    }
+
+    if (progressBar) {
+        progressBar.addEventListener('mousedown', (e) => {
+            isDraggingProgress = true;
+            progressBar.classList.add('dragging');
+            updateProgressUI(e);
+        });
+    }
+
+    window.addEventListener('mousemove', (e) => {
+        if (isDraggingProgress) {
+            updateProgressUI(e);
+        }
+    });
+
+    window.addEventListener('mouseup', async (e) => {
+        if (isDraggingProgress) {
+            isDraggingProgress = false;
+            progressBar.classList.remove('dragging');
+            if (!_playerDuration) return;
+            const p = updateProgressUI(e);
+            const targetTime = p * _playerDuration;
+            if (_monitorEnabled && _monitorAudio) {
+                _monitorAudio.currentTime = targetTime;
+            }
+            try {
+                await fetchAPI('/admin/api/player/seek', 'POST', { time: targetTime });
+            } catch (err) {
+                console.error('Seek error', err);
+                showToast(err.message, 'error');
+            }
+        }
+    });
+
+    // Init
+    fetchQueue();
+    setInterval(() => {
+        const activePane = document.querySelector('.tab-pane.active');
+        if (activePane && activePane.id === 'tab-queue') {
+            fetchQueue();
+        }
+    }, 5000);
+})();
