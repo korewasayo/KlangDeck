@@ -2,6 +2,7 @@
     'use strict';
 
     let currentQueue = [];
+    const selectedRequestIds = new Set();
 
     // ---- Helpers ----
     function isSafeHttpUrl(raw) {
@@ -108,13 +109,17 @@
         const target = document.getElementById(`tab-${tabId}`);
         if (target) target.classList.add('active');
 
-        if (tabId === 'queue') fetchQueue();
+        if (tabId === 'queue') {
+            fetchQueue();
+            fetchStationRules();
+        }
         if (tabId === 'channels') fetchChannels();
         if (tabId === 'links') fetchLinks();
         if (tabId === 'invite') fetchInviteCodes();
         if (tabId === 'users') fetchUsers();
         if (tabId === 'bans') fetchBans();
         if (tabId === 'audit') fetchAudit();
+        if (tabId === 'system') fetchSystemInsights();
     }
 
     document.querySelectorAll('.tab-btn[data-tab]').forEach(btn => {
@@ -122,19 +127,58 @@
     });
 
     // ---- Queue Management ----
+    function isBulkSelectableStatus(status) {
+        return status === 'pending' || status === 'approved';
+    }
+
+    function updateBulkBarUI() {
+        const countEl = document.getElementById('bulk-selected-count');
+        const approveBtn = document.getElementById('btn-bulk-approve');
+        const rejectBtn = document.getElementById('btn-bulk-reject');
+        const clearBtn = document.getElementById('btn-bulk-clear');
+        const selectAllEl = document.getElementById('queue-select-all');
+
+        const count = selectedRequestIds.size;
+        if (countEl) countEl.textContent = `${count} selected`;
+        if (approveBtn) approveBtn.disabled = count === 0;
+        if (rejectBtn) rejectBtn.disabled = count === 0;
+        if (clearBtn) clearBtn.disabled = count === 0;
+
+        if (selectAllEl) {
+            const selectableIds = currentQueue
+                .filter(i => isBulkSelectableStatus(String(i.status || '').toLowerCase()))
+                .map(i => i.id);
+            selectAllEl.checked = selectableIds.length > 0
+                && selectableIds.every(id => selectedRequestIds.has(id));
+            selectAllEl.indeterminate = count > 0 && !selectAllEl.checked;
+        }
+    }
+
     async function fetchQueue() {
         try {
             const data = await fetchAPI('/admin/api/requests');
             const tbody = document.getElementById('queue-tbody');
             if (!tbody) return;
             if (!data || data.length === 0) {
-                tbody.replaceChildren(createEmptyRow(8, 'No requests found.'));
+                currentQueue = [];
+                selectedRequestIds.clear();
+                updateBulkBarUI();
+                tbody.replaceChildren(createEmptyRow(9, 'No requests found.'));
                 updatePlayerBar(null);
                 return;
             }
 
             let playingItem = null;
             currentQueue = data;
+            const selectableIdSet = new Set(
+                data
+                    .filter(i => isBulkSelectableStatus(String(i.status || '').toLowerCase()))
+                    .map(i => i.id)
+            );
+            Array.from(selectedRequestIds).forEach(id => {
+                if (!selectableIdSet.has(id)) selectedRequestIds.delete(id);
+            });
+
             const fragment = document.createDocumentFragment();
 
             data.forEach(item => {
@@ -146,6 +190,20 @@
                 const tr = document.createElement('tr');
                 tr.style.transition = 'all 0.2s';
                 tr.style.background = status === 'playing' ? 'rgba(29, 185, 84, 0.1)' : 'transparent';
+
+                const tdSelect = document.createElement('td');
+                tdSelect.style.textAlign = 'center';
+                const cb = document.createElement('input');
+                cb.type = 'checkbox';
+                cb.className = 'queue-row-select';
+                cb.dataset.selectId = String(item.id);
+                cb.ariaLabel = `Select request ${item.id}`;
+                if (isBulkSelectableStatus(status)) {
+                    cb.checked = selectedRequestIds.has(item.id);
+                } else {
+                    cb.disabled = true;
+                }
+                tdSelect.appendChild(cb);
 
                 const tdId = document.createElement('td');
                 tdId.style.color = 'var(--text-secondary)';
@@ -162,6 +220,14 @@
                 tdTitle.dataset.reqId = String(item.id);
                 const titleLine = document.createElement('div');
                 titleLine.textContent = item.title || '-';
+                if (Number(item.priority) > 0) {
+                    const prioBadge = document.createElement('span');
+                    prioBadge.className = 'badge badge-pending';
+                    prioBadge.style.marginLeft = '6px';
+                    prioBadge.style.fontSize = '0.72em';
+                    prioBadge.textContent = '⚡ Priority';
+                    titleLine.appendChild(prioBadge);
+                }
                 tdTitle.appendChild(titleLine);
                 if (item.dedication) {
                     const dedSub = document.createElement('div');
@@ -212,11 +278,12 @@
                 const tdActions = document.createElement('td');
                 tdActions.appendChild(buildQueueActions(item));
 
-                tr.append(tdId, tdTitle, tdArtist, tdType, tdStatus, tdBy, tdTime, tdActions);
+                tr.append(tdSelect, tdId, tdTitle, tdArtist, tdType, tdStatus, tdBy, tdTime, tdActions);
                 fragment.appendChild(tr);
             });
 
             tbody.replaceChildren(fragment);
+            updateBulkBarUI();
             updatePlayerBar(playingItem);
         } catch (e) {
             console.error(e);
@@ -227,6 +294,7 @@
         const wrap = document.createElement('div');
         wrap.style.display = 'flex';
         wrap.style.gap = '4px';
+        wrap.style.flexWrap = 'wrap';
 
         const status = String(item.status || '').toLowerCase();
         const isLooping = item.is_looping === 1;
@@ -236,11 +304,13 @@
 
         if (status === 'pending') {
             wrap.appendChild(createButton('btn btn-success btn-sm', '✅', { action: 'approve', reqId }));
+            wrap.appendChild(createButton('btn btn-primary btn-sm', '⬆️ Next', { action: 'play_next', reqId }));
             wrap.appendChild(createButton('btn btn-warning btn-sm', '❌', { action: 'reject', reqId }));
             wrap.appendChild(createButton('btn btn-danger btn-sm', '🗑️', { action: 'delete', reqId }));
         } else if (status === 'approved' || status === 'playing') {
             if (status === 'approved') {
                 wrap.appendChild(createButton('btn btn-primary btn-sm', '▶️ Play', { action: 'play', reqId }));
+                wrap.appendChild(createButton('btn btn-secondary btn-sm', '⬆️ Next', { action: 'play_next', reqId }));
             } else {
                 wrap.appendChild(createButton('btn btn-secondary btn-sm', '⏹️ Stop', { action: 'stop', reqId }));
             }
@@ -252,6 +322,36 @@
             wrap.appendChild(createButton('btn btn-danger btn-sm', '🗑️', { action: 'delete', reqId }));
         }
         return wrap;
+    }
+
+    async function playNextReq(id) {
+        try {
+            await fetchAPI(`/admin/api/requests/${encodeURIComponent(id)}/play-next`, 'POST');
+            showToast('Moved track to Play Next');
+            fetchQueue();
+        } catch (e) {
+            showToast(e.message, 'error');
+        }
+    }
+
+    async function runBulkModeration(action) {
+        const ids = Array.from(selectedRequestIds);
+        if (ids.length === 0) return;
+        let reason = undefined;
+        if (action === 'reject') {
+            const prompted = prompt(`Reason for rejecting ${ids.length} selected request(s):`);
+            if (prompted === null) return;
+            reason = prompted;
+        }
+        try {
+            const res = await fetchAPI('/admin/api/requests/bulk', 'POST', { action, ids, reason });
+            selectedRequestIds.clear();
+            updateBulkBarUI();
+            showToast(`Updated ${res.updated ?? ids.length} request(s)`);
+            fetchQueue();
+        } catch (e) {
+            showToast(e.message, 'error');
+        }
     }
 
     async function toggleLoop(id) {
@@ -305,6 +405,8 @@
             const id = target.dataset.reqId;
             if (action === 'approve' || action === 'play' || action === 'stop') {
                 updateReq(id, action);
+            } else if (action === 'play_next') {
+                playNextReq(id);
             } else if (action === 'reject') {
                 rejectReq(id);
             } else if (action === 'delete') {
@@ -313,11 +415,110 @@
                 toggleLoop(id);
             }
         });
+        queueTbody.addEventListener('change', (e) => {
+            const cb = e.target.closest('.queue-row-select');
+            if (!cb) return;
+            const id = parseInt(cb.dataset.selectId, 10);
+            if (Number.isNaN(id)) return;
+            if (cb.checked) {
+                selectedRequestIds.add(id);
+            } else {
+                selectedRequestIds.delete(id);
+            }
+            updateBulkBarUI();
+        });
+    }
+
+    const selectAllCheckbox = document.getElementById('queue-select-all');
+    if (selectAllCheckbox) {
+        selectAllCheckbox.addEventListener('change', () => {
+            const check = selectAllCheckbox.checked;
+            selectedRequestIds.clear();
+            if (check) {
+                currentQueue.forEach(item => {
+                    if (isBulkSelectableStatus(String(item.status || '').toLowerCase())) {
+                        selectedRequestIds.add(item.id);
+                    }
+                });
+            }
+            document.querySelectorAll('.queue-row-select:not(:disabled)').forEach(cb => {
+                cb.checked = check;
+            });
+            updateBulkBarUI();
+        });
+    }
+
+    const bulkApproveBtn = document.getElementById('btn-bulk-approve');
+    if (bulkApproveBtn) {
+        bulkApproveBtn.addEventListener('click', () => runBulkModeration('approve'));
+    }
+    const bulkRejectBtn = document.getElementById('btn-bulk-reject');
+    if (bulkRejectBtn) {
+        bulkRejectBtn.addEventListener('click', () => runBulkModeration('reject'));
+    }
+    const bulkClearBtn = document.getElementById('btn-bulk-clear');
+    if (bulkClearBtn) {
+        bulkClearBtn.addEventListener('click', () => {
+            selectedRequestIds.clear();
+            document.querySelectorAll('.queue-row-select').forEach(cb => {
+                cb.checked = false;
+            });
+            updateBulkBarUI();
+        });
     }
 
     const refreshQueueBtn = document.getElementById('btn-refresh-queue');
     if (refreshQueueBtn) {
         refreshQueueBtn.addEventListener('click', fetchQueue);
+    }
+
+    // ---- Station Rules & Content Filters ----
+    async function fetchStationRules() {
+        try {
+            const rules = await fetchAPI('/admin/api/station/rules');
+            const autoApproveEl = document.getElementById('rule-auto-approve');
+            const autoDjEl = document.getElementById('rule-auto-dj');
+            const maxDurEl = document.getElementById('rule-max-duration');
+            const dupWinEl = document.getElementById('rule-dup-window');
+            const kwEl = document.getElementById('rule-blocked-keywords');
+
+            if (autoApproveEl) autoApproveEl.checked = Boolean(rules.auto_approve);
+            if (autoDjEl) autoDjEl.checked = Boolean(rules.auto_dj_enabled);
+            if (maxDurEl) maxDurEl.value = String(rules.max_duration_secs ?? 0);
+            if (dupWinEl) dupWinEl.value = String(rules.duplicate_window_minutes ?? 0);
+            if (kwEl) kwEl.value = Array.isArray(rules.blocked_keywords) ? rules.blocked_keywords.join(', ') : '';
+        } catch (e) {
+            console.error('Failed to load station rules', e);
+        }
+    }
+
+    const stationRulesForm = document.getElementById('station-rules-form');
+    if (stationRulesForm) {
+        stationRulesForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            try {
+                const rawKw = document.getElementById('rule-blocked-keywords').value || '';
+                const blockedKeywords = rawKw
+                    .split(/[,\n]/)
+                    .map(s => s.trim())
+                    .filter(Boolean);
+                const payload = {
+                    auto_approve: document.getElementById('rule-auto-approve').checked,
+                    auto_dj_enabled: document.getElementById('rule-auto-dj').checked,
+                    max_duration_secs: parseInt(document.getElementById('rule-max-duration').value || '0', 10),
+                    duplicate_window_minutes: parseInt(document.getElementById('rule-dup-window').value || '0', 10),
+                    blocked_keywords: blockedKeywords
+                };
+                const saved = await fetchAPI('/admin/api/station/rules', 'PATCH', payload);
+                const kwEl = document.getElementById('rule-blocked-keywords');
+                if (kwEl && Array.isArray(saved.blocked_keywords)) {
+                    kwEl.value = saved.blocked_keywords.join(', ');
+                }
+                showToast('Station rules saved');
+            } catch (err) {
+                showToast(err.message, 'error');
+            }
+        });
     }
 
     // ---- Audio Quality & Mixer Settings ----
@@ -1092,6 +1293,211 @@
         filterAuditBtn.addEventListener('click', fetchAudit);
     }
 
+    // ---- System & Insights ----
+    async function fetchAdminStats() {
+        try {
+            const stats = await fetchAPI('/admin/api/stats');
+            const req = stats.requests || {};
+            const users = stats.users || {};
+
+            const totalEl = document.getElementById('stat-req-total');
+            const breakdownEl = document.getElementById('stat-req-breakdown');
+            const votesEl = document.getElementById('stat-total-votes');
+            const usersTotalEl = document.getElementById('stat-users-total');
+            const usersSummaryEl = document.getElementById('stat-users-summary');
+            const sessionsEl = document.getElementById('stat-active-sessions');
+
+            if (totalEl) totalEl.textContent = String(req.total ?? 0);
+            if (breakdownEl) {
+                breakdownEl.textContent = `${req.pending ?? 0} pending · ${req.approved ?? 0} queued · ${req.played ?? 0} played`;
+            }
+            if (votesEl) votesEl.textContent = String(stats.total_votes ?? 0);
+            if (usersTotalEl) usersTotalEl.textContent = String(users.total ?? 0);
+            if (usersSummaryEl) {
+                usersSummaryEl.textContent = `${users.active ?? 0} active (${users.guests ?? 0} guests)`;
+            }
+            if (sessionsEl) sessionsEl.textContent = String(stats.active_sessions ?? 0);
+
+            const tbody = document.getElementById('top-songs-tbody');
+            if (!tbody) return;
+            const songs = stats.top_songs || [];
+            if (songs.length === 0) {
+                tbody.replaceChildren(createEmptyRow(4, 'No song requests recorded yet.'));
+                return;
+            }
+            const frag = document.createDocumentFragment();
+            songs.forEach((song, idx) => {
+                const tr = document.createElement('tr');
+                const tdRank = document.createElement('td');
+                tdRank.textContent = String(idx + 1);
+                const tdTitle = document.createElement('td');
+                tdTitle.style.fontWeight = '600';
+                tdTitle.textContent = song.title || '-';
+                const tdArtist = document.createElement('td');
+                tdArtist.textContent = song.artist || '-';
+                const tdCount = document.createElement('td');
+                tdCount.textContent = String(song.count ?? 0);
+                tr.append(tdRank, tdTitle, tdArtist, tdCount);
+                frag.appendChild(tr);
+            });
+            tbody.replaceChildren(frag);
+        } catch (e) {
+            console.error('Failed to load admin stats', e);
+        }
+    }
+
+    async function fetchSystemHealth() {
+        const summaryEl = document.getElementById('health-summary');
+        const tbody = document.getElementById('health-binaries-tbody');
+        try {
+            const health = await fetchAPI('/admin/api/system/health');
+            if (summaryEl) {
+                const dbText = health.db_ok ? 'DB OK' : 'DB Degraded';
+                summaryEl.textContent = `${dbText} · UDP :${health.udp_port} · VBAN Dest :${health.vban_dest_port} · ${health.route_groups} route group(s)`;
+            }
+            if (!tbody) return;
+            const bins = health.binaries || {};
+            const entries = [
+                ['ffmpeg', bins.ffmpeg],
+                ['ffprobe', bins.ffprobe],
+                ['yt-dlp', bins.yt_dlp],
+                ['spotdl', bins.spotdl],
+                ['cloudflared', bins.cloudflared]
+            ];
+            const frag = document.createDocumentFragment();
+            entries.forEach(([name, info]) => {
+                const tr = document.createElement('tr');
+                const tdName = document.createElement('td');
+                tdName.style.fontWeight = '600';
+                tdName.textContent = name;
+
+                const tdStatus = document.createElement('td');
+                const badge = document.createElement('span');
+                const ok = Boolean(info && info.available);
+                badge.className = `badge ${ok ? 'badge-approved' : 'badge-rejected'}`;
+                badge.textContent = ok ? 'Available' : 'Missing';
+                tdStatus.appendChild(badge);
+
+                const tdDetails = document.createElement('td');
+                tdDetails.style.fontSize = '0.85em';
+                tdDetails.style.color = 'var(--text-secondary)';
+                tdDetails.textContent = ok
+                    ? (info.version || 'OK')
+                    : ((info && info.error) || 'Unavailable');
+
+                tr.append(tdName, tdStatus, tdDetails);
+                frag.appendChild(tr);
+            });
+            tbody.replaceChildren(frag);
+        } catch (e) {
+            if (summaryEl) summaryEl.textContent = 'Health check failed';
+            if (tbody) tbody.replaceChildren(createEmptyRow(3, 'Unable to load system health.'));
+        }
+    }
+
+    async function fetchActiveSessions() {
+        const tbody = document.getElementById('sessions-tbody');
+        if (!tbody) return;
+        try {
+            const sessions = await fetchAPI('/admin/api/sessions');
+            if (!sessions || sessions.length === 0) {
+                tbody.replaceChildren(createEmptyRow(6, 'No active sessions found.'));
+                return;
+            }
+            const frag = document.createDocumentFragment();
+            sessions.forEach(s => {
+                const tr = document.createElement('tr');
+
+                const tdUser = document.createElement('td');
+                tdUser.textContent = s.username || '-';
+                if (s.is_current) {
+                    const curBadge = document.createElement('span');
+                    curBadge.className = 'badge badge-playing';
+                    curBadge.style.marginLeft = '6px';
+                    curBadge.textContent = 'Current';
+                    tdUser.appendChild(curBadge);
+                }
+
+                const tdRole = document.createElement('td');
+                const roleBadge = document.createElement('span');
+                roleBadge.className = 'badge badge-played';
+                roleBadge.textContent = s.role || '-';
+                tdRole.appendChild(roleBadge);
+
+                const tdIp = document.createElement('td');
+                tdIp.textContent = s.ip_address || '-';
+
+                const tdCreated = document.createElement('td');
+                tdCreated.textContent = formatDate(s.created_at);
+
+                const tdExpires = document.createElement('td');
+                tdExpires.textContent = formatDate(s.expires_at);
+
+                const tdAction = document.createElement('td');
+                if (s.is_current) {
+                    const span = document.createElement('span');
+                    span.style.color = 'var(--text-secondary)';
+                    span.style.fontSize = '0.85em';
+                    span.textContent = 'This browser';
+                    tdAction.appendChild(span);
+                } else {
+                    tdAction.appendChild(
+                        createButton('btn btn-danger btn-sm', 'Revoke', { revokeSessionId: s.id })
+                    );
+                }
+
+                tr.append(tdUser, tdRole, tdIp, tdCreated, tdExpires, tdAction);
+                frag.appendChild(tr);
+            });
+            tbody.replaceChildren(frag);
+        } catch (e) {
+            tbody.replaceChildren(createEmptyRow(6, e.message || 'Unable to load active sessions.'));
+        }
+    }
+
+    async function fetchSystemInsights() {
+        await Promise.all([
+            fetchAdminStats(),
+            fetchSystemHealth(),
+            fetchActiveSessions()
+        ]);
+    }
+
+    const refreshSystemBtn = document.getElementById('btn-refresh-system');
+    if (refreshSystemBtn) {
+        refreshSystemBtn.addEventListener('click', fetchSystemInsights);
+    }
+
+    const sessionsTbody = document.getElementById('sessions-tbody');
+    if (sessionsTbody) {
+        sessionsTbody.addEventListener('click', async (e) => {
+            const btn = e.target.closest('[data-revoke-session-id]');
+            if (!btn) return;
+            if (!confirm('Revoke this active session?')) return;
+            try {
+                await fetchAPI(`/admin/api/sessions/${encodeURIComponent(btn.dataset.revokeSessionId)}`, 'DELETE');
+                showToast('Session revoked');
+                fetchSystemInsights();
+            } catch (err) {
+                showToast(err.message, 'error');
+            }
+        });
+    }
+
+    const revokeOtherSessionsBtn = document.getElementById('btn-revoke-other-sessions');
+    if (revokeOtherSessionsBtn) {
+        revokeOtherSessionsBtn.addEventListener('click', async () => {
+            if (!confirm('Log out all other active sessions? Your current session will remain logged in.')) return;
+            try {
+                const res = await fetchAPI('/admin/api/sessions/revoke-others', 'POST', {});
+                showToast(`Revoked ${res.revoked ?? 0} session(s)`);
+                fetchSystemInsights();
+            } catch (err) {
+                showToast(err.message, 'error');
+            }
+        });
+    }
+
     // ---- Player Bar State ----
     let _playerElapsedInterval = null;
     let _playerElapsedSeconds = 0;
@@ -1429,6 +1835,7 @@
     // Init
     fetchQueue();
     fetchAudioSettings();
+    fetchStationRules();
     setInterval(() => {
         const activePane = document.querySelector('.tab-pane.active');
         if (activePane && activePane.id === 'tab-channels') {

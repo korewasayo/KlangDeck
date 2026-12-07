@@ -22,7 +22,37 @@
         .user-info {
             display: flex;
             align-items: center;
-            gap: 15px;
+            flex-wrap: wrap;
+            gap: 10px;
+        }
+        .stats-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+            gap: 14px;
+            margin-bottom: 18px;
+        }
+        .stat-card {
+            background: var(--bg-element);
+            border: 1px solid var(--border-color);
+            border-radius: 12px;
+            padding: 14px 16px;
+        }
+        .stat-card-label {
+            font-size: 0.78rem;
+            text-transform: uppercase;
+            letter-spacing: 0.08em;
+            color: var(--text-secondary);
+        }
+        .stat-card-value {
+            font-size: 1.7rem;
+            font-weight: 700;
+            margin-top: 4px;
+            color: var(--text-primary);
+        }
+        .stat-card-sub {
+            font-size: 0.8rem;
+            color: var(--text-secondary);
+            margin-top: 4px;
         }
         .player-bar {
             position: fixed;
@@ -161,8 +191,12 @@
         <h2>VBAN Bridge Admin 🎛️</h2>
         <div class="user-info">
             <button type="button" id="btn-theme-toggle" class="btn btn-secondary btn-sm">☀️ Light</button>
+            <a href="/now-playing" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-sm">📺 TV Display</a>
+            <a href="/overlay/obs" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-sm">🎬 OBS Overlay</a>
+            <a href="/admin/poster" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-sm">🖨️ QR Poster</a>
+            <a href="/admin/api/history.csv" class="btn btn-secondary btn-sm">⬇️ Export CSV</a>
             <span>Logged in as <strong>{{ user.username if user else 'Admin' }}</strong> ({{ user.role if user else 'Role' }})</span>
-            <a href="/request" class="btn btn-primary btn-sm" style="margin-right: 8px;">Request Page</a>
+            <a href="/request" class="btn btn-primary btn-sm">Request Page</a>
             <form action="/logout" method="POST" style="display: inline; margin: 0;">
                 <button type="submit" class="btn btn-secondary btn-sm">Logout</button>
             </form>
@@ -178,6 +212,7 @@
             <button type="button" class="tab-btn" data-tab="users">Users</button>
             <button type="button" class="tab-btn" data-tab="bans">Bans</button>
             <button type="button" class="tab-btn" data-tab="audit">Audit Log</button>
+            <button type="button" class="tab-btn" data-tab="system">System &amp; Insights</button>
         </div>
 
         <!-- Music Queue Tab -->
@@ -216,10 +251,48 @@
                     <button type="submit" class="btn btn-primary btn-sm">Save Audio</button>
                 </form>
             </div>
+            <div class="card" style="background-color: var(--bg-element); margin-bottom: 16px; padding: 14px;">
+                <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:10px; gap:8px; flex-wrap:wrap;">
+                    <h4 style="margin:0;">Station Rules &amp; Content Filters</h4>
+                    <span style="font-size:0.8rem; color:var(--text-secondary);">0 = unlimited</span>
+                </div>
+                <form id="station-rules-form" class="flex-row" style="align-items: flex-end; flex-wrap: wrap; gap: 14px;">
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label><input type="checkbox" id="rule-auto-approve"> Auto-Approve</label>
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label><input type="checkbox" id="rule-auto-dj"> Auto-DJ Fallback</label>
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label for="rule-max-duration">Max Duration (s)</label>
+                        <input type="number" id="rule-max-duration" class="form-control" value="0" min="0" max="7200" step="30" style="width: 105px;">
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label for="rule-dup-window">Duplicate Window (min)</label>
+                        <input type="number" id="rule-dup-window" class="form-control" value="0" min="0" max="1440" step="5" style="width: 110px;">
+                    </div>
+                    <div class="form-group" style="margin-bottom:0; flex: 1; min-width: 210px;">
+                        <label for="rule-blocked-keywords">Blocked Keywords (comma-separated)</label>
+                        <input type="text" id="rule-blocked-keywords" class="form-control" placeholder="explicit, spoiler">
+                    </div>
+                    <button type="submit" class="btn btn-primary btn-sm">Save Rules</button>
+                </form>
+            </div>
+            <div id="bulk-actions-bar" style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin-bottom:10px;">
+                <span id="bulk-selected-count" style="font-size:0.9rem; color:var(--text-secondary);">0 selected</span>
+                <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                    <button type="button" id="btn-bulk-approve" class="btn btn-success btn-sm" disabled>✅ Approve Selected</button>
+                    <button type="button" id="btn-bulk-reject" class="btn btn-warning btn-sm" disabled>❌ Reject Selected</button>
+                    <button type="button" id="btn-bulk-clear" class="btn btn-secondary btn-sm" disabled>Clear</button>
+                </div>
+            </div>
             <div class="table-responsive">
                 <table class="table" id="queue-table">
                     <thead>
                         <tr>
+                            <th style="width:32px; text-align:center;">
+                                <input type="checkbox" id="queue-select-all" aria-label="Select all requests">
+                            </th>
                             <th>#</th>
                             <th>Title</th>
                             <th>Artist</th>
@@ -231,7 +304,7 @@
                         </tr>
                     </thead>
                     <tbody id="queue-tbody">
-                        <tr><td colspan="8" class="text-center">Loading...</td></tr>
+                        <tr><td colspan="9" class="text-center">Loading...</td></tr>
                     </tbody>
                 </table>
             </div>
@@ -538,6 +611,105 @@
                         <tr><td colspan="8" class="text-center">Loading...</td></tr>
                     </tbody>
                 </table>
+            </div>
+        </div>
+
+        <!-- System & Insights Tab -->
+        <div id="tab-system" class="tab-pane card">
+            <div class="card-header" style="border:none;">
+                <h3>System &amp; Insights</h3>
+                <div class="flex-row" style="gap: 8px; flex-wrap: wrap;">
+                    <a href="/admin/api/history.csv" class="btn btn-primary btn-sm">⬇️ Export History CSV</a>
+                    <a href="/metrics" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-sm">Prometheus /metrics</a>
+                    <button type="button" id="btn-refresh-system" class="btn btn-secondary btn-sm">Refresh</button>
+                </div>
+            </div>
+
+            <div class="stats-grid" id="stats-cards-grid">
+                <div class="stat-card">
+                    <div class="stat-card-label">Total Requests</div>
+                    <div class="stat-card-value" id="stat-req-total">-</div>
+                    <div class="stat-card-sub" id="stat-req-breakdown">Loading...</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-card-label">Total Votes</div>
+                    <div class="stat-card-value" id="stat-total-votes">-</div>
+                    <div class="stat-card-sub">Guest upvotes cast</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-card-label">Users &amp; Guests</div>
+                    <div class="stat-card-value" id="stat-users-total">-</div>
+                    <div class="stat-card-sub" id="stat-users-summary">-</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-card-label">Active Sessions</div>
+                    <div class="stat-card-value" id="stat-active-sessions">-</div>
+                    <div class="stat-card-sub">Non-expired tokens</div>
+                </div>
+            </div>
+
+            <div class="card" style="background-color: var(--bg-element); margin-bottom: 18px;">
+                <h4>Top Requested Songs</h4>
+                <div class="table-responsive">
+                    <table class="table">
+                        <thead>
+                            <tr>
+                                <th>#</th>
+                                <th>Title</th>
+                                <th>Artist</th>
+                                <th>Requests</th>
+                            </tr>
+                        </thead>
+                        <tbody id="top-songs-tbody">
+                            <tr><td colspan="4" class="text-center">Loading...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
+            <div class="card" style="background-color: var(--bg-element); margin-bottom: 18px;">
+                <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:10px;">
+                    <h4 style="margin:0;">System Health &amp; Dependencies</h4>
+                    <span id="health-summary" style="font-size:0.85rem; color:var(--text-secondary);">Checking...</span>
+                </div>
+                <div class="table-responsive">
+                    <table class="table">
+                        <thead>
+                            <tr>
+                                <th>Dependency</th>
+                                <th>Status</th>
+                                <th>Version / Details</th>
+                            </tr>
+                        </thead>
+                        <tbody id="health-binaries-tbody">
+                            <tr><td colspan="3" class="text-center">Loading...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
+            <div class="card" style="background-color: var(--bg-element);">
+                <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:10px;">
+                    <h4 style="margin:0;">Active Sessions</h4>
+                    <button type="button" id="btn-revoke-other-sessions" class="btn btn-warning btn-sm">🚪 Log Out Other Sessions</button>
+                </div>
+                <div class="table-responsive">
+                    <table class="table">
+                        <thead>
+                            <tr>
+                                <th>User</th>
+                                <th>Role</th>
+                                <th>IP Address</th>
+                                <th>Created</th>
+                                <th>Expires</th>
+                                <th>Action</th>
+                            </tr>
+                        </thead>
+                        <tbody id="sessions-tbody">
+                            <tr><td colspan="6" class="text-center">Loading...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
             </div>
         </div>
     </div>
