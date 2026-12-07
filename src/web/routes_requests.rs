@@ -26,7 +26,10 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio_util::io::ReaderStream;
 use tracing::warn;
 
-use crate::audio::downloader::{download_audio_task, extract_media_url, validate_download_query};
+use crate::audio::downloader::{
+    download_audio_task, extract_media_url, search_media_preview_async, validate_download_query,
+    SearchPreviewItem,
+};
 use crate::audio::loudness::measure_loudness_lufs_async;
 use crate::audio::mixer::MixerConfig;
 use crate::audio::station::{advance_queue, StationAdvanceError};
@@ -43,6 +46,7 @@ pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/request", get(request_page))
         .route("/api/events", get(sse_events))
+        .route("/api/requests/search", get(search_requests_preview))
         .route("/api/requests/submit", post(submit_request))
         .route("/api/requests/upload", post(upload_request))
         .route("/api/requests/queue", get(get_queue))
@@ -80,6 +84,12 @@ struct SubmitRequestForm {
     title: String,
     #[serde(default)]
     artist: String,
+}
+
+#[derive(Deserialize)]
+struct SearchPreviewQuery {
+    q: Option<String>,
+    limit: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -188,6 +198,48 @@ async fn request_page(
     Ok(state
         .render_template("request_page.html", context!(user => user))?
         .into_response())
+}
+
+async fn search_requests_preview(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Query(query): Query<SearchPreviewQuery>,
+) -> Result<Json<Vec<SearchPreviewItem>>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let user = state
+        .require_permission(&headers, peer, "submit_request")
+        .await?;
+    let ip = get_client_ip(peer, &headers);
+
+    if let Some(ban) = get_ban_status(&state.db, Some(user.id), Some(&ip))
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+    {
+        return Err(ApiError::forbidden(format!("Access blocked: {}", ban.reason)));
+    }
+
+    let raw_q = query.q.unwrap_or_default();
+    let trimmed = raw_q.trim();
+    if trimmed.len() < 2 {
+        return Err(ApiError::bad_request(
+            "Enter at least 2 characters to search.",
+        ));
+    }
+    validate_download_query(trimmed).map_err(ApiError::bad_request)?;
+
+    let limit = query.limit.unwrap_or(5).clamp(1, 5);
+    let results = search_media_preview_async(
+        trimmed,
+        &state.config.ytdlp_path,
+        &state.config.downloader_proxies,
+        limit,
+        std::time::Duration::from_secs(15),
+    )
+    .await
+    .map_err(ApiError::bad_gateway)?;
+
+    Ok(Json(results))
 }
 
 async fn submit_request(
@@ -2114,5 +2166,85 @@ mod tests {
         assert_eq!(updated["auto_duck_db"], -30.0);
         assert_eq!(updated["dj_mix_into_music"], true);
         assert_eq!(updated["crossfade_secs"], 10.0);
+    }
+
+    #[tokio::test]
+    async fn search_preview_enforces_auth_bans_and_input_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::load();
+        cfg.static_dir = dir.path().join("static");
+        cfg.templates_dir = dir.path().join("templates");
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+        seed_super_admin(&pool, "admin", "hash").await.unwrap();
+
+        let guest_id: i64 = sqlx::query_scalar(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('search_guest', '', 'guest', 1) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let guest_token = generate_session_token(&pool, guest_id, "unknown", 30)
+            .await
+            .unwrap();
+
+        let vban = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        let player = AudioPlayer::new(
+            Arc::clone(&vban),
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            6980,
+            vec![],
+        );
+        let state = Arc::new(AppState::new(cfg, pool.clone(), vban, player));
+        let app = create_application(state);
+
+        // Unauthenticated -> 401
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/requests/search?q=daft+punk")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Short query or CLI flag injection -> 400
+        for bad_q in ["a", "--exec=calc", "file:///etc/passwd"] {
+            let bad = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/requests/search?q={bad_q}"))
+                        .header(header::COOKIE, format!("session_token={guest_token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad.status(), StatusCode::BAD_REQUEST, "expected 400 for {bad_q}");
+        }
+
+        // Banned user -> 403
+        sqlx::query("INSERT INTO user_bans (user_id, reason, is_active) VALUES (?, 'spam', 1)")
+            .bind(guest_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let banned = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/requests/search?q=daft+punk")
+                    .header(header::COOKIE, format!("session_token={guest_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(banned.status(), StatusCode::FORBIDDEN);
     }
 }

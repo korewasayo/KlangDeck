@@ -19,6 +19,15 @@ use crate::security::file_validator::{extract_mp3_metadata, sanitize_metadata_va
 use crate::security::tokens::random_urlsafe_token;
 use crate::web::app::{AppEvent, DownloadQueueGuard};
 
+#[derive(Debug, Clone, serde::Serialize, PartialEq)]
+pub struct SearchPreviewItem {
+    pub title: String,
+    pub artist: String,
+    pub url: String,
+    pub duration_seconds: f64,
+    pub thumbnail_url: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct ExtractedMedia {
     pub url: String,
@@ -315,6 +324,193 @@ fn build_ytdlp_download_cmd(
     }
     cmd.arg("--").arg(webpage_url);
     cmd
+}
+
+fn build_ytdlp_search_cmd(
+    ytdlp_bin: &str,
+    target: &str,
+    is_url: bool,
+    proxy: Option<&str>,
+) -> Command {
+    let mut cmd = Command::new(ytdlp_bin);
+    cmd.args([
+        "--flat-playlist",
+        "--dump-json",
+        "--no-download",
+        "--quiet",
+        "--no-warnings",
+        "--socket-timeout",
+        "15",
+    ]);
+    if is_url {
+        cmd.arg("--no-playlist");
+    }
+    if let Some(p) = proxy {
+        cmd.args(["--proxy", p]);
+    }
+    cmd.arg("--").arg(target);
+    cmd
+}
+
+fn sanitize_http_thumbnail(raw: Option<&str>) -> String {
+    raw.map(str::trim)
+        .filter(|s| {
+            s.len() <= MAX_URL_LEN
+                && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+                && (s.starts_with("https://") || s.starts_with("http://"))
+        })
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Parse newline-delimited JSON objects returned by `yt-dlp --flat-playlist --dump-json`.
+pub fn parse_ytdlp_search_lines(stdout: &[u8], max_items: usize) -> Vec<SearchPreviewItem> {
+    let text = String::from_utf8_lossy(stdout);
+    let mut items = Vec::new();
+
+    for line in text.lines() {
+        if items.len() >= max_items {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(obj) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+
+        let live_status = obj
+            .get("live_status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if live_status == "is_upcoming" {
+            continue;
+        }
+
+        let resolved_url = obj
+            .get("webpage_url")
+            .and_then(|v| v.as_str())
+            .or_else(|| obj.get("url").and_then(|v| v.as_str()))
+            .and_then(|u| validate_media_url(u).ok())
+            .or_else(|| {
+                obj.get("id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|id| {
+                        (6..=32).contains(&id.len())
+                            && id
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                    })
+                    .map(|id| format!("https://www.youtube.com/watch?v={id}"))
+            });
+
+        let Some(url) = resolved_url else {
+            continue;
+        };
+
+        let title = sanitize_metadata_value(obj.get("title").and_then(|v| v.as_str()), 200);
+        if title.is_empty() {
+            continue;
+        }
+
+        let raw_artist = sanitize_metadata_value(
+            obj.get("channel")
+                .and_then(|v| v.as_str())
+                .or_else(|| obj.get("uploader").and_then(|v| v.as_str()))
+                .or_else(|| obj.get("artist").and_then(|v| v.as_str())),
+            200,
+        );
+        let artist = if raw_artist.is_empty() {
+            "Unknown Artist".to_string()
+        } else {
+            raw_artist
+        };
+
+        let duration_seconds = obj
+            .get("duration")
+            .and_then(|v| v.as_f64())
+            .filter(|d| d.is_finite() && *d >= 0.0)
+            .unwrap_or(0.0);
+
+        let direct_thumb = sanitize_http_thumbnail(obj.get("thumbnail").and_then(|v| v.as_str()));
+        let thumbnail_url = if !direct_thumb.is_empty() {
+            direct_thumb
+        } else {
+            obj.get("thumbnails")
+                .and_then(|v| v.as_array())
+                .and_then(|arr| {
+                    arr.iter().rev().find_map(|entry| {
+                        let url =
+                            sanitize_http_thumbnail(entry.get("url").and_then(|u| u.as_str()));
+                        if url.is_empty() {
+                            None
+                        } else {
+                            Some(url)
+                        }
+                    })
+                })
+                .unwrap_or_default()
+        };
+
+        items.push(SearchPreviewItem {
+            title,
+            artist,
+            url,
+            duration_seconds,
+            thumbnail_url,
+        });
+    }
+
+    items
+}
+
+/// Search YouTube (or preview an allowed media URL) asynchronously via `yt-dlp`.
+pub async fn search_media_preview_async(
+    query: &str,
+    ytdlp_path: &str,
+    proxies: &[String],
+    limit: usize,
+    timeout: Duration,
+) -> Result<Vec<SearchPreviewItem>, String> {
+    let clamped_limit = limit.clamp(1, 5);
+    let (target, is_url) = match validate_download_query(query)? {
+        ValidatedQuery::Search(q) => (format!("ytsearch{clamped_limit}:{q}"), false),
+        ValidatedQuery::MediaUrl(url) => (url, true),
+        ValidatedQuery::SpotifyUrl(_) => {
+            return Err("Spotify links can be submitted directly without search preview.".to_string());
+        }
+    };
+
+    let ytdlp_bin = if ytdlp_path.is_empty() {
+        "yt-dlp"
+    } else {
+        ytdlp_path
+    };
+
+    let mut last_error = "Search failed.".to_string();
+    for proxy in proxy_attempts(proxies) {
+        let cmd = build_ytdlp_search_cmd(ytdlp_bin, &target, is_url, proxy);
+        match run_command_with_timeout(cmd, timeout, "yt-dlp search").await {
+            Ok(out) if out.status.success() => {
+                return Ok(parse_ytdlp_search_lines(&out.stdout, clamped_limit));
+            }
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                last_error = if err.is_empty() {
+                    format!("yt-dlp exited with {}", out.status)
+                } else {
+                    err
+                };
+            }
+            Err(err) => {
+                last_error = err;
+            }
+        }
+    }
+
+    Err(last_error)
 }
 
 fn proxy_attempts(proxies: &[String]) -> Vec<Option<&str>> {
@@ -1049,6 +1245,44 @@ mod tests {
                 "https://www.youtube.com/watch?v=abc".to_string()
             ]
         );
+
+        let search = build_ytdlp_search_cmd("yt-dlp", "ytsearch5:daft punk", false, None);
+        let search_args: Vec<_> = search
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            &search_args[search_args.len() - 2..],
+            &["--".to_string(), "ytsearch5:daft punk".to_string()]
+        );
+    }
+
+    #[test]
+    fn parses_ytdlp_search_preview_ndjson_safely() {
+        let ndjson = concat!(
+            r#"{"id":"dQw4w9WgXcQ","title":"Never Gonna Give You Up","channel":"Rick Astley","duration":213,"thumbnails":[{"url":"javascript:alert(1)"},{"url":"https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"}]}"#,
+            "\n",
+            r#"{"id":"upcoming123","title":"Future Premiere","live_status":"is_upcoming","duration":0}"#,
+            "\n",
+            r#"{"webpage_url":"https://soundcloud.com/artist/track","title":"Club Mix","uploader":"DJ Test","duration":185.5,"thumbnail":"https://i1.sndcdn.com/art.jpg"}"#,
+            "\n",
+            "not json\n"
+        );
+
+        let results = parse_ytdlp_search_lines(ndjson.as_bytes(), 5);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].title, "Never Gonna Give You Up");
+        assert_eq!(results[0].artist, "Rick Astley");
+        assert_eq!(results[0].url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+        assert_eq!(results[0].duration_seconds, 213.0);
+        assert_eq!(
+            results[0].thumbnail_url,
+            "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"
+        );
+        assert_eq!(results[1].title, "Club Mix");
+        assert_eq!(results[1].artist, "DJ Test");
+        assert_eq!(results[1].url, "https://soundcloud.com/artist/track");
+        assert_eq!(results[1].thumbnail_url, "https://i1.sndcdn.com/art.jpg");
     }
 
     #[tokio::test]
