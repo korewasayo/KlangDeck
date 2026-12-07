@@ -3,6 +3,7 @@
 
     let currentQueue = [];
     const selectedRequestIds = new Set();
+    let draggedApprovedId = null;
 
     // ---- Helpers ----
     function isSafeHttpUrl(raw) {
@@ -191,6 +192,11 @@
                 const tr = document.createElement('tr');
                 tr.style.transition = 'all 0.2s';
                 tr.style.background = status === 'playing' ? 'rgba(29, 185, 84, 0.1)' : 'transparent';
+                if (status === 'approved') {
+                    tr.draggable = true;
+                    tr.dataset.dragId = String(item.id);
+                    tr.style.cursor = 'grab';
+                }
 
                 const tdSelect = document.createElement('td');
                 tdSelect.style.textAlign = 'center';
@@ -208,9 +214,12 @@
 
                 const tdId = document.createElement('td');
                 tdId.style.color = 'var(--text-secondary)';
-                tdId.style.width = '40px';
+                tdId.style.width = '56px';
                 tdId.style.textAlign = 'center';
-                tdId.textContent = String(item.id);
+                tdId.textContent = status === 'approved' ? `⠿ ${item.id}` : String(item.id);
+                if (status === 'approved') {
+                    tdId.title = 'Drag row to reorder approved queue';
+                }
 
                 const tdTitle = document.createElement('td');
                 tdTitle.style.fontWeight = '600';
@@ -284,6 +293,13 @@
             });
 
             tbody.replaceChildren(fragment);
+            const resetOrderBtn = document.getElementById('btn-reset-queue-order');
+            if (resetOrderBtn) {
+                const hasCustomOrder = data.some(
+                    i => String(i.status || '').toLowerCase() === 'approved' && i.queue_position !== null && i.queue_position !== undefined
+                );
+                resetOrderBtn.disabled = !hasCustomOrder;
+            }
             updateBulkBarUI();
             updatePlayerBar(playingItem);
         } catch (e) {
@@ -312,6 +328,8 @@
             if (status === 'approved') {
                 wrap.appendChild(createButton('btn btn-primary btn-sm', '▶️ Play', { action: 'play', reqId }));
                 wrap.appendChild(createButton('btn btn-secondary btn-sm', '⬆️ Next', { action: 'play_next', reqId }));
+                wrap.appendChild(createButton('btn btn-secondary btn-sm', '↑', { action: 'move_up', reqId }));
+                wrap.appendChild(createButton('btn btn-secondary btn-sm', '↓', { action: 'move_down', reqId }));
             } else {
                 wrap.appendChild(createButton('btn btn-secondary btn-sm', '⏹️ Stop', { action: 'stop', reqId }));
             }
@@ -397,8 +415,85 @@
         }
     }
 
+    async function persistApprovedOrder(orderedIds) {
+        if (!Array.isArray(orderedIds) || orderedIds.length === 0) return;
+        try {
+            await fetchAPI('/admin/api/requests/reorder', 'POST', { ids: orderedIds });
+            showToast('Queue order updated');
+            fetchQueue();
+        } catch (e) {
+            showToast(e.message, 'error');
+        }
+    }
+
+    function moveApprovedItem(reqId, delta) {
+        const approvedIds = currentQueue
+            .filter(i => String(i.status || '').toLowerCase() === 'approved')
+            .map(i => Number(i.id));
+        const idx = approvedIds.indexOf(Number(reqId));
+        if (idx < 0) return;
+        const targetIdx = idx + delta;
+        if (targetIdx < 0 || targetIdx >= approvedIds.length) return;
+        const [moved] = approvedIds.splice(idx, 1);
+        approvedIds.splice(targetIdx, 0, moved);
+        persistApprovedOrder(approvedIds);
+    }
+
     const queueTbody = document.getElementById('queue-tbody');
     if (queueTbody) {
+        queueTbody.addEventListener('dragstart', (e) => {
+            const row = e.target.closest('tr[data-drag-id]');
+            if (!row) return;
+            draggedApprovedId = Number(row.dataset.dragId);
+            row.style.opacity = '0.45';
+            if (e.dataTransfer) {
+                e.dataTransfer.effectAllowed = 'move';
+                e.dataTransfer.setData('text/plain', String(draggedApprovedId));
+            }
+        });
+        queueTbody.addEventListener('dragover', (e) => {
+            const row = e.target.closest('tr[data-drag-id]');
+            if (!row || draggedApprovedId === null) return;
+            e.preventDefault();
+            if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+            queueTbody.querySelectorAll('tr[data-drag-id]').forEach(r => {
+                r.style.borderTop = '';
+            });
+            if (Number(row.dataset.dragId) !== draggedApprovedId) {
+                row.style.borderTop = '2px solid var(--accent-green)';
+            }
+        });
+        queueTbody.addEventListener('dragleave', (e) => {
+            const row = e.target.closest('tr[data-drag-id]');
+            if (row) row.style.borderTop = '';
+        });
+        queueTbody.addEventListener('dragend', () => {
+            draggedApprovedId = null;
+            queueTbody.querySelectorAll('tr[data-drag-id]').forEach(r => {
+                r.style.opacity = '';
+                r.style.borderTop = '';
+            });
+        });
+        queueTbody.addEventListener('drop', (e) => {
+            const targetRow = e.target.closest('tr[data-drag-id]');
+            if (!targetRow || draggedApprovedId === null) return;
+            e.preventDefault();
+            const targetId = Number(targetRow.dataset.dragId);
+            const sourceId = draggedApprovedId;
+            draggedApprovedId = null;
+            targetRow.style.borderTop = '';
+            if (sourceId === targetId) return;
+
+            const approvedIds = currentQueue
+                .filter(i => String(i.status || '').toLowerCase() === 'approved')
+                .map(i => Number(i.id));
+            const fromIdx = approvedIds.indexOf(sourceId);
+            const toIdx = approvedIds.indexOf(targetId);
+            if (fromIdx < 0 || toIdx < 0) return;
+            const [moved] = approvedIds.splice(fromIdx, 1);
+            approvedIds.splice(toIdx, 0, moved);
+            persistApprovedOrder(approvedIds);
+        });
         queueTbody.addEventListener('click', (e) => {
             const target = e.target.closest('[data-action][data-req-id]');
             if (!target) return;
@@ -408,6 +503,10 @@
                 updateReq(id, action);
             } else if (action === 'play_next') {
                 playNextReq(id);
+            } else if (action === 'move_up') {
+                moveApprovedItem(id, -1);
+            } else if (action === 'move_down') {
+                moveApprovedItem(id, 1);
             } else if (action === 'reject') {
                 rejectReq(id);
             } else if (action === 'delete') {
@@ -446,6 +545,19 @@
                 cb.checked = check;
             });
             updateBulkBarUI();
+        });
+    }
+
+    const resetOrderBtn = document.getElementById('btn-reset-queue-order');
+    if (resetOrderBtn) {
+        resetOrderBtn.addEventListener('click', async () => {
+            try {
+                await fetchAPI('/admin/api/requests/reorder', 'DELETE');
+                showToast('Restored automatic fair queue ordering');
+                fetchQueue();
+            } catch (e) {
+                showToast(e.message, 'error');
+            }
         });
     }
 

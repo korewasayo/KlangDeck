@@ -94,18 +94,29 @@ pub async fn advance_queue(
         let next_req: Option<AdvanceCandidateRow> = sqlx::query_as(
             r#"WITH ranked AS (
                    SELECT r.id, r.title, r.artist, r.mp3_path, r.source_url, r.loudness_lufs,
-                          r.priority, r.created_at,
+                          r.priority, r.queue_position, r.created_at,
                           (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id) AS vote_count,
                           (ROW_NUMBER() OVER (
                               PARTITION BY COALESCE(r.user_id, -r.id)
-                              ORDER BY r.priority DESC, r.created_at ASC, r.id ASC
+                              ORDER BY
+                                  CASE WHEN r.queue_position IS NOT NULL THEN 0 ELSE 1 END ASC,
+                                  r.queue_position ASC,
+                                  r.priority DESC,
+                                  r.created_at ASC,
+                                  r.id ASC
                           ) - 1) AS user_slot
                    FROM music_requests r
                    WHERE r.status = 'approved'
                )
                SELECT id, title, artist, mp3_path, source_url, loudness_lufs
                FROM ranked
-               ORDER BY priority DESC, (vote_count - (user_slot * 2)) DESC, created_at ASC, id ASC
+               ORDER BY
+                   CASE WHEN queue_position IS NOT NULL THEN 0 ELSE 1 END ASC,
+                   queue_position ASC,
+                   priority DESC,
+                   (vote_count - (user_slot * 2)) DESC,
+                   created_at ASC,
+                   id ASC
                LIMIT 1"#,
         )
         .fetch_optional(db)
@@ -137,7 +148,9 @@ pub async fn advance_queue(
         };
 
         if started {
-            sqlx::query("UPDATE music_requests SET status = 'playing' WHERE id = ?")
+            sqlx::query(
+                "UPDATE music_requests SET status = 'playing', queue_position = NULL WHERE id = ?",
+            )
                 .bind(next.id)
                 .execute(db)
                 .await
@@ -351,7 +364,7 @@ pub async fn record_auto_transition(
         }
     }
 
-    sqlx::query("UPDATE music_requests SET status = 'playing' WHERE id = ?")
+    sqlx::query("UPDATE music_requests SET status = 'playing', queue_position = NULL WHERE id = ?")
         .bind(to_request_id)
         .execute(db)
         .await?;
@@ -386,11 +399,16 @@ pub async fn refresh_preload(db: &SqlitePool, player: &AudioPlayer) {
 
     let next_local: Option<(i64, String, Option<f64>)> = sqlx::query_as(
         r#"WITH ranked AS (
-               SELECT r.id, r.mp3_path, r.loudness_lufs, r.priority, r.created_at,
+               SELECT r.id, r.mp3_path, r.loudness_lufs, r.priority, r.queue_position, r.created_at,
                       (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id) AS vote_count,
                       (ROW_NUMBER() OVER (
                           PARTITION BY COALESCE(r.user_id, -r.id)
-                          ORDER BY r.priority DESC, r.created_at ASC, r.id ASC
+                          ORDER BY
+                              CASE WHEN r.queue_position IS NOT NULL THEN 0 ELSE 1 END ASC,
+                              r.queue_position ASC,
+                              r.priority DESC,
+                              r.created_at ASC,
+                              r.id ASC
                       ) - 1) AS user_slot
                FROM music_requests r
                WHERE r.status = 'approved'
@@ -399,7 +417,13 @@ pub async fn refresh_preload(db: &SqlitePool, player: &AudioPlayer) {
            )
            SELECT id, mp3_path, loudness_lufs
            FROM ranked
-           ORDER BY priority DESC, (vote_count - (user_slot * 2)) DESC, created_at ASC, id ASC
+           ORDER BY
+               CASE WHEN queue_position IS NOT NULL THEN 0 ELSE 1 END ASC,
+               queue_position ASC,
+               priority DESC,
+               (vote_count - (user_slot * 2)) DESC,
+               created_at ASC,
+               id ASC
            LIMIT 1"#,
     )
     .fetch_optional(db)

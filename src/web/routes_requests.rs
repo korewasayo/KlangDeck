@@ -66,6 +66,10 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/requests/:request_id/cancel", delete(cancel_own_request))
         .route("/admin/api/requests", get(admin_get_requests))
         .route("/admin/api/requests/bulk", post(bulk_moderate_requests))
+        .route(
+            "/admin/api/requests/reorder",
+            post(reorder_requests).delete(reset_requests_order),
+        )
         .route("/admin/api/requests/:request_id/approve", post(approve_request))
         .route("/admin/api/requests/:request_id/reject", post(reject_request))
         .route("/admin/api/requests/:request_id/play-next", post(play_next_request))
@@ -140,6 +144,11 @@ struct BulkModeratePayload {
     action: String,
     ids: Vec<i64>,
     reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ReorderRequestsPayload {
+    ids: Vec<i64>,
 }
 
 #[derive(Deserialize)]
@@ -334,6 +343,7 @@ struct AdminRequestItem {
     loudness_lufs: Option<f64>,
     dedication: Option<String>,
     priority: i64,
+    queue_position: Option<i64>,
     vote_count: i64,
 }
 
@@ -423,18 +433,29 @@ async fn get_public_now_playing(
 
     let up_next: Vec<PublicUpNextItem> = sqlx::query_as(
         r#"WITH ranked AS (
-               SELECT r.id, r.title, r.artist, r.dedication, r.priority, r.created_at,
+               SELECT r.id, r.title, r.artist, r.dedication, r.priority, r.queue_position, r.created_at,
                       (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id) AS vote_count,
                       (ROW_NUMBER() OVER (
                           PARTITION BY COALESCE(r.user_id, -r.id)
-                          ORDER BY r.priority DESC, r.created_at ASC, r.id ASC
+                          ORDER BY
+                              CASE WHEN r.queue_position IS NOT NULL THEN 0 ELSE 1 END ASC,
+                              r.queue_position ASC,
+                              r.priority DESC,
+                              r.created_at ASC,
+                              r.id ASC
                       ) - 1) AS user_slot
                FROM music_requests r
                WHERE r.status = 'approved'
            )
            SELECT title, artist, dedication
            FROM ranked
-           ORDER BY priority DESC, (vote_count - (user_slot * 2)) DESC, created_at ASC, id ASC
+           ORDER BY
+               CASE WHEN queue_position IS NOT NULL THEN 0 ELSE 1 END ASC,
+               queue_position ASC,
+               priority DESC,
+               (vote_count - (user_slot * 2)) DESC,
+               created_at ASC,
+               id ASC
            LIMIT 3"#,
     )
     .fetch_all(&state.db)
@@ -1242,18 +1263,29 @@ async fn compute_approved_eta_map(
 ) -> Result<HashMap<i64, (usize, f64)>, sqlx::Error> {
     let approved: Vec<(i64, f64)> = sqlx::query_as(
         r#"WITH ranked AS (
-               SELECT r.id, r.duration_seconds, r.priority, r.created_at,
+               SELECT r.id, r.duration_seconds, r.priority, r.queue_position, r.created_at,
                       (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id) AS vote_count,
                       (ROW_NUMBER() OVER (
                           PARTITION BY COALESCE(r.user_id, -r.id)
-                          ORDER BY r.priority DESC, r.created_at ASC, r.id ASC
+                          ORDER BY
+                              CASE WHEN r.queue_position IS NOT NULL THEN 0 ELSE 1 END ASC,
+                              r.queue_position ASC,
+                              r.priority DESC,
+                              r.created_at ASC,
+                              r.id ASC
                       ) - 1) AS user_slot
                FROM music_requests r
                WHERE r.status = 'approved'
            )
            SELECT id, duration_seconds
            FROM ranked
-           ORDER BY priority DESC, (vote_count - (user_slot * 2)) DESC, created_at ASC, id ASC"#,
+           ORDER BY
+               CASE WHEN queue_position IS NOT NULL THEN 0 ELSE 1 END ASC,
+               queue_position ASC,
+               priority DESC,
+               (vote_count - (user_slot * 2)) DESC,
+               created_at ASC,
+               id ASC"#,
     )
     .fetch_all(&state.db)
     .await?;
@@ -1291,7 +1323,7 @@ async fn get_queue(
         sqlx::query_as(
             r#"WITH ranked AS (
                    SELECT r.id, r.user_id, r.title, r.artist, r.duration_seconds, r.status, r.source_type,
-                          r.created_at, r.is_looping, r.thumbnail_url, r.dedication, r.priority,
+                          r.created_at, r.is_looping, r.thumbnail_url, r.dedication, r.priority, r.queue_position,
                           (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id) AS vote_count,
                           EXISTS(SELECT 1 FROM request_votes v WHERE v.request_id = r.id AND v.user_id = ?) AS user_voted,
                           CASE
@@ -1303,7 +1335,12 @@ async fn get_queue(
                               WHEN r.status = 'approved' THEN
                                   (ROW_NUMBER() OVER (
                                       PARTITION BY r.status, COALESCE(r.user_id, -r.id)
-                                      ORDER BY r.priority DESC, r.created_at ASC, r.id ASC
+                                      ORDER BY
+                                          CASE WHEN r.queue_position IS NOT NULL THEN 0 ELSE 1 END ASC,
+                                          r.queue_position ASC,
+                                          r.priority DESC,
+                                          r.created_at ASC,
+                                          r.id ASC
                                   ) - 1)
                               ELSE 0
                           END AS user_slot
@@ -1315,6 +1352,8 @@ async fn get_queue(
                FROM ranked
                ORDER BY
                    status_group ASC,
+                   CASE WHEN status_group = 1 AND queue_position IS NOT NULL THEN 0 ELSE 1 END ASC,
+                   CASE WHEN status_group = 1 THEN queue_position ELSE NULL END ASC,
                    CASE WHEN status_group = 1 THEN priority ELSE 0 END DESC,
                    CASE WHEN status_group = 1 THEN (vote_count - (user_slot * 2)) ELSE 0 END DESC,
                    created_at ASC,
@@ -1328,7 +1367,7 @@ async fn get_queue(
         sqlx::query_as(
             r#"WITH ranked AS (
                    SELECT r.id, r.user_id, r.title, r.artist, r.duration_seconds, r.status, r.source_type,
-                          r.created_at, r.is_looping, r.thumbnail_url, r.dedication, r.priority,
+                          r.created_at, r.is_looping, r.thumbnail_url, r.dedication, r.priority, r.queue_position,
                           (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id) AS vote_count,
                           EXISTS(SELECT 1 FROM request_votes v WHERE v.request_id = r.id AND v.user_id = ?) AS user_voted,
                           CASE
@@ -1340,7 +1379,12 @@ async fn get_queue(
                               WHEN r.status = 'approved' THEN
                                   (ROW_NUMBER() OVER (
                                       PARTITION BY r.status, COALESCE(r.user_id, -r.id)
-                                      ORDER BY r.priority DESC, r.created_at ASC, r.id ASC
+                                      ORDER BY
+                                          CASE WHEN r.queue_position IS NOT NULL THEN 0 ELSE 1 END ASC,
+                                          r.queue_position ASC,
+                                          r.priority DESC,
+                                          r.created_at ASC,
+                                          r.id ASC
                                   ) - 1)
                               ELSE 0
                           END AS user_slot
@@ -1352,6 +1396,8 @@ async fn get_queue(
                FROM ranked
                ORDER BY
                    status_group ASC,
+                   CASE WHEN status_group = 1 AND queue_position IS NOT NULL THEN 0 ELSE 1 END ASC,
+                   CASE WHEN status_group = 1 THEN queue_position ELSE NULL END ASC,
                    CASE WHEN status_group = 1 THEN priority ELSE 0 END DESC,
                    CASE WHEN status_group = 1 THEN (vote_count - (user_slot * 2)) ELSE 0 END DESC,
                    created_at ASC,
@@ -1665,9 +1711,13 @@ async fn admin_get_requests(
                 "SELECT r.id, r.title, r.artist, r.status, r.source_type, r.created_at, r.mp3_path, \
                         r.duration_seconds, r.is_looping, r.thumbnail_url, r.source_url, \
                         u.username as requested_by, r.loudness_lufs, r.dedication, r.priority, \
+                        r.queue_position, \
                         (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id) AS vote_count \
                  FROM music_requests r LEFT JOIN users u ON r.user_id = u.id \
-                 WHERE r.status = ? ORDER BY r.priority DESC, r.created_at ASC, r.id ASC LIMIT ? OFFSET ?",
+                 WHERE r.status = ? \
+                 ORDER BY CASE WHEN r.queue_position IS NOT NULL THEN 0 ELSE 1 END ASC, \
+                          r.queue_position ASC, r.priority DESC, r.created_at ASC, r.id ASC \
+                 LIMIT ? OFFSET ?",
             )
             .bind(&status)
             .bind(limit)
@@ -1686,9 +1736,12 @@ async fn admin_get_requests(
                 "SELECT r.id, r.title, r.artist, r.status, r.source_type, r.created_at, r.mp3_path, \
                         r.duration_seconds, r.is_looping, r.thumbnail_url, r.source_url, \
                         u.username as requested_by, r.loudness_lufs, r.dedication, r.priority, \
+                        r.queue_position, \
                         (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id) AS vote_count \
                  FROM music_requests r LEFT JOIN users u ON r.user_id = u.id \
-                 ORDER BY r.priority DESC, r.created_at ASC, r.id ASC LIMIT ? OFFSET ?",
+                 ORDER BY CASE WHEN r.queue_position IS NOT NULL THEN 0 ELSE 1 END ASC, \
+                          r.queue_position ASC, r.priority DESC, r.created_at ASC, r.id ASC \
+                 LIMIT ? OFFSET ?",
             )
             .bind(limit)
             .bind(offset)
@@ -1779,10 +1832,21 @@ async fn play_next_request(
     .map_err(|e| ApiError::internal(e.to_string()))?;
     let next_priority = max_priority.saturating_add(1);
 
+    let min_pos: Option<i64> = sqlx::query_scalar(
+        "SELECT MIN(queue_position) FROM music_requests WHERE status = 'approved' AND queue_position IS NOT NULL",
+    )
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+    let next_pos = min_pos.map(|m| m.saturating_sub(1));
+
     sqlx::query(
-        "UPDATE music_requests SET status = 'approved', priority = ?, reviewed_by = ?, reviewed_at = datetime('now') WHERE id = ?",
+        "UPDATE music_requests \
+         SET status = 'approved', priority = ?, queue_position = ?, reviewed_by = ?, reviewed_at = datetime('now') \
+         WHERE id = ?",
     )
     .bind(next_priority)
+    .bind(next_pos)
     .bind(user.id)
     .bind(request_id)
     .execute(&state.db)
@@ -1806,6 +1870,119 @@ async fn play_next_request(
 
     state.emit_event(AppEvent::QueueUpdated);
     Ok(Json(json!({"status": "success", "priority": next_priority})))
+}
+
+async fn reorder_requests(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Json(payload): Json<ReorderRequestsPayload>,
+) -> Result<Json<Value>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let user = state
+        .require_permission(&headers, peer, "manage_requests")
+        .await?;
+
+    if payload.ids.is_empty() || payload.ids.len() > 500 {
+        return Err(ApiError::bad_request(
+            "Provide between 1 and 500 request IDs to reorder",
+        ));
+    }
+
+    let mut seen = std::collections::HashSet::with_capacity(payload.ids.len());
+    let ordered_ids: Vec<i64> = payload
+        .ids
+        .into_iter()
+        .filter(|id| *id > 0 && seen.insert(*id))
+        .collect();
+    if ordered_ids.is_empty() {
+        return Err(ApiError::bad_request("No valid request IDs provided"));
+    }
+
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let mut reordered = 0i64;
+    for (idx, req_id) in ordered_ids.iter().enumerate() {
+        let pos = (idx as i64) + 1;
+        let res = sqlx::query(
+            "UPDATE music_requests SET queue_position = ? WHERE id = ? AND status = 'approved'",
+        )
+        .bind(pos)
+        .bind(*req_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+        if res.rows_affected() > 0 {
+            reordered += 1;
+        }
+    }
+    tx.commit()
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let ip = get_client_ip(peer, &headers);
+    let detail = format!("Reordered {reordered} approved queue item(s)");
+    let _ = add_audit_log(
+        &state.db,
+        Some(user.id),
+        "reorder_queue",
+        Some(&detail),
+        Some(&ip),
+        Some("media"),
+        Some("POST"),
+        Some("/admin/api/requests/reorder"),
+        None,
+    )
+    .await;
+
+    state.emit_event(AppEvent::QueueUpdated);
+    Ok(Json(json!({
+        "status": "success",
+        "reordered": reordered,
+    })))
+}
+
+async fn reset_requests_order(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let user = state
+        .require_permission(&headers, peer, "manage_requests")
+        .await?;
+
+    let res = sqlx::query(
+        "UPDATE music_requests SET queue_position = NULL WHERE queue_position IS NOT NULL",
+    )
+    .execute(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let ip = get_client_ip(peer, &headers);
+    let detail = format!("Reset custom queue order on {} item(s)", res.rows_affected());
+    let _ = add_audit_log(
+        &state.db,
+        Some(user.id),
+        "reset_queue_order",
+        Some(&detail),
+        Some(&ip),
+        Some("media"),
+        Some("DELETE"),
+        Some("/admin/api/requests/reorder"),
+        None,
+    )
+    .await;
+
+    state.emit_event(AppEvent::QueueUpdated);
+    Ok(Json(json!({
+        "status": "success",
+        "cleared": res.rows_affected(),
+    })))
 }
 
 async fn bulk_moderate_requests(
@@ -1991,7 +2168,7 @@ async fn reject_request(
 
     let reason = data.reason.unwrap_or_default();
     sqlx::query(
-        "UPDATE music_requests SET status = 'rejected', mp3_path = NULL, reviewed_by = ?, reviewed_at = datetime('now'), reject_reason = ? WHERE id = ?",
+        "UPDATE music_requests SET status = 'rejected', mp3_path = NULL, queue_position = NULL, reviewed_by = ?, reviewed_at = datetime('now'), reject_reason = ? WHERE id = ?",
     )
     .bind(user.id)
     .bind(&reason)
@@ -2067,7 +2244,7 @@ async fn play_request(
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
 
-    sqlx::query("UPDATE music_requests SET status = 'playing' WHERE id = ?")
+    sqlx::query("UPDATE music_requests SET status = 'playing', queue_position = NULL WHERE id = ?")
         .bind(request_id)
         .execute(&state.db)
         .await
@@ -4602,5 +4779,181 @@ mod tests {
             !cached_file.exists(),
             "unreferenced MP3 should be deleted once no library or request rows reference it"
         );
+    }
+
+    #[tokio::test]
+    async fn drag_and_drop_queue_reorder_overrides_order_and_play_next_jumps_top() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::load();
+        cfg.static_dir = dir.path().join("static");
+        cfg.templates_dir = dir.path().join("templates");
+
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+        seed_super_admin(&pool, "admin", "hash").await.unwrap();
+
+        let admin_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let guest_id: i64 = sqlx::query(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('guest_ord', '', 'guest', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        let admin_tok = generate_session_token(&pool, admin_id, "unknown", 30)
+            .await
+            .unwrap();
+        let guest_tok = generate_session_token(&pool, guest_id, "unknown", 30)
+            .await
+            .unwrap();
+
+        let vban = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        let player = AudioPlayer::new(
+            Arc::clone(&vban),
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            6980,
+            vec![],
+        );
+        let state = Arc::new(AppState::new(cfg, pool.clone(), vban, player));
+        let app = create_application(state);
+
+        let mut ids = Vec::new();
+        for name in ["Alpha", "Beta", "Gamma"] {
+            let id = sqlx::query(
+                "INSERT INTO music_requests (user_id, title, artist, status, source_type) VALUES (?, ?, 'Art', 'approved', 'text_request')",
+            )
+            .bind(guest_id)
+            .bind(name)
+            .execute(&pool)
+            .await
+            .unwrap()
+            .last_insert_rowid();
+            ids.push(id);
+        }
+
+        // Guest cannot reorder
+        let guest_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/api/requests/reorder")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={guest_tok}"))
+                    .body(Body::from(format!(r#"{{"ids":[{},{},{}]}}"#, ids[2], ids[0], ids[1])))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(guest_res.status(), StatusCode::FORBIDDEN);
+
+        // Admin reorders to [Gamma, Alpha, Beta]
+        let reorder_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/api/requests/reorder")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={admin_tok}"))
+                    .body(Body::from(format!(r#"{{"ids":[{},{},{}]}}"#, ids[2], ids[0], ids[1])))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reorder_res.status(), StatusCode::OK);
+
+        // Guest queue reflects exact custom order [Gamma, Alpha, Beta]
+        let q_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/requests/queue")
+                    .header(header::COOKIE, format!("session_token={guest_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let q_json: Vec<Value> = serde_json::from_slice(
+            &axum::body::to_bytes(q_res.into_body(), 16384).await.unwrap(),
+        )
+        .unwrap();
+        let titles: Vec<&str> = q_json.iter().map(|i| i["title"].as_str().unwrap()).collect();
+        assert_eq!(titles, vec!["Gamma", "Alpha", "Beta"]);
+
+        // Play Next on Beta jumps strictly ahead of Gamma
+        let pn_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/admin/api/requests/{}/play-next", ids[1]))
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::COOKIE, format!("session_token={admin_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pn_res.status(), StatusCode::OK);
+
+        let q2_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/public/now-playing")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let q2_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(q2_res.into_body(), 16384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let up_next: Vec<&str> = q2_json["up_next"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["title"].as_str().unwrap())
+            .collect();
+        assert_eq!(up_next, vec!["Beta", "Gamma", "Alpha"]);
+
+        // DELETE /admin/api/requests/reorder clears custom positions
+        let reset_res = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/admin/api/requests/reorder")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::COOKIE, format!("session_token={admin_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reset_res.status(), StatusCode::OK);
+        let pinned_left: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM music_requests WHERE queue_position IS NOT NULL",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(pinned_left, 0);
     }
 }
