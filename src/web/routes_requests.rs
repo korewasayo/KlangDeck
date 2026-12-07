@@ -2709,6 +2709,16 @@ async fn update_audio_settings(
     }
 
     let resp = build_audio_settings_response(&state);
+    // Persist audio settings into station_settings so changes survive restarts
+    let mut rt = crate::database::models::load_runtime_settings(&state.db, &state.config).await;
+    rt.loudness_normalize = resp.loudness_normalize;
+    rt.loudness_target_lufs = resp.loudness_target_lufs;
+    rt.crossfade_secs = resp.crossfade_secs;
+    rt.auto_duck_enabled = resp.auto_duck_enabled;
+    rt.auto_duck_db = resp.auto_duck_db;
+    rt.auto_duck_threshold_db = resp.auto_duck_threshold_db;
+    rt.dj_mix_into_music = resp.dj_mix_into_music;
+    let _ = crate::database::models::save_runtime_settings(&state.db, &rt).await;
     let ip = get_client_ip(peer, &headers);
     let detail = format!(
         "Updated audio settings (loudnorm={} {:.1} LUFS, duck={} {:.1} dB, mix_dj={}, crossfade={:.1}s)",

@@ -90,7 +90,8 @@ async fn main() -> anyhow::Result<()> {
     }
     info!("🎧 VBAN Audio Engine started.");
 
-    // Initialize audio player
+    // Initialize audio player and overlay persisted runtime settings from SQLite
+    let rt_settings = database::models::load_runtime_settings(&db_pool, &cfg).await;
     let player = AudioPlayer::new(
         Arc::clone(&engine),
         cfg.ffmpeg_path.clone(),
@@ -99,15 +100,15 @@ async fn main() -> anyhow::Result<()> {
         cfg.vban_dest_port,
         cfg.downloader_proxies.clone(),
     )
-    .with_music_output(cfg.music_stream_name.clone(), cfg.music_dest_ips.clone())
-    .with_loudness_normalization(cfg.loudness_normalize, cfg.loudness_target_lufs)
+    .with_music_output(rt_settings.music_stream_name.clone(), cfg.music_dest_ips.clone())
+    .with_loudness_normalization(rt_settings.loudness_normalize, rt_settings.loudness_target_lufs)
     .with_mixer_config(MixerConfig {
-        auto_duck_enabled: cfg.auto_duck_enabled,
-        auto_duck_db: cfg.auto_duck_db,
-        auto_duck_threshold_db: cfg.auto_duck_threshold_db,
-        dj_mix_into_music: cfg.dj_mix_into_music,
+        auto_duck_enabled: rt_settings.auto_duck_enabled,
+        auto_duck_db: rt_settings.auto_duck_db,
+        auto_duck_threshold_db: rt_settings.auto_duck_threshold_db,
+        dj_mix_into_music: rt_settings.dj_mix_into_music,
     })
-    .with_crossfade_secs(cfg.crossfade_secs)
+    .with_crossfade_secs(rt_settings.crossfade_secs)
     .with_vban_text(cfg.vban_text_enabled, cfg.vban_text_stream_name.clone());
 
     // Optional Cloudflare Tunnel
@@ -123,6 +124,9 @@ async fn main() -> anyhow::Result<()> {
     let cleanup_upload_dir = cfg.upload_dir.clone();
     let cleanup_audit_days = cfg.audit_log_retention_days;
     let app_state = Arc::new(AppState::new(cfg, db_pool.clone(), engine, player.clone()));
+    app_state
+        .rate_limiter
+        .set_max_requests(rt_settings.max_requests_per_minute);
     let station_handle = audio::station::spawn_station_task(
         db_pool.clone(),
         player.clone(),

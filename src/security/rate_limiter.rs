@@ -1,6 +1,7 @@
 //! Sliding-window per-IP rate limiter with bounded memory.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -25,7 +26,7 @@ impl LimiterState {
 
 #[derive(Debug)]
 pub struct RateLimiter {
-    max_requests: usize,
+    max_requests: AtomicUsize,
     window: Duration,
     max_tracked_ips: usize,
     state: Mutex<LimiterState>,
@@ -34,11 +35,17 @@ pub struct RateLimiter {
 impl RateLimiter {
     pub fn new(max_requests: usize, window_seconds: u64, max_tracked_ips: usize) -> Self {
         Self {
-            max_requests,
+            max_requests: AtomicUsize::new(max_requests.max(1)),
             window: Duration::from_secs(window_seconds),
             max_tracked_ips: max_tracked_ips.max(1),
             state: Mutex::new(LimiterState::new()),
         }
+    }
+
+    /// Hot-update the per-window request cap at runtime.
+    pub fn set_max_requests(&self, max_requests: usize) {
+        self.max_requests
+            .store(max_requests.clamp(1, 10_000), Ordering::Release);
     }
 
     pub fn is_allowed(&self, ip: &str) -> bool {
@@ -61,7 +68,7 @@ impl RateLimiter {
         }
 
         let window = self.window;
-        let max_requests = self.max_requests;
+        let max_requests = self.max_requests.load(Ordering::Acquire);
         let timestamps = guard.requests.get_mut(ip).expect("ip just inserted");
         timestamps.retain(|ts| now.saturating_duration_since(*ts) < window);
 

@@ -2048,11 +2048,97 @@
         });
     }
 
+    // ---- Runtime Settings, Backup/Restore & yt-dlp Self-Update ----
+    async function fetchRuntimeSettings() {
+        try {
+            const st = await fetchAPI('/admin/api/settings');
+            const rl = document.getElementById('rt-rate-limit');
+            const sess = document.getElementById('rt-session-timeout');
+            const link = document.getElementById('rt-link-expiry');
+            const dj = document.getElementById('rt-dj-stream');
+            const mus = document.getElementById('rt-music-stream');
+            if (rl) rl.value = String(st.max_requests_per_minute ?? 60);
+            if (sess) sess.value = String(st.session_timeout_minutes ?? 30);
+            if (link) link.value = String(st.link_expiry_minutes ?? 10);
+            if (dj) dj.value = st.dj_stream_name || 'DJLive';
+            if (mus) mus.value = st.music_stream_name || 'CableAS1';
+        } catch (err) {
+            console.error('Failed to fetch runtime settings', err);
+        }
+    }
+
+    const rtForm = document.getElementById('runtime-settings-form');
+    if (rtForm) {
+        rtForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            try {
+                await fetchAPI('/admin/api/settings', 'PATCH', {
+                    max_requests_per_minute: parseInt(document.getElementById('rt-rate-limit').value || '60', 10),
+                    session_timeout_minutes: parseInt(document.getElementById('rt-session-timeout').value || '30', 10),
+                    link_expiry_minutes: parseInt(document.getElementById('rt-link-expiry').value || '10', 10),
+                    dj_stream_name: document.getElementById('rt-dj-stream').value.trim(),
+                    music_stream_name: document.getElementById('rt-music-stream').value.trim()
+                });
+                showToast('Runtime settings saved');
+                fetchRuntimeSettings();
+            } catch (err) {
+                showToast(err.message, 'error');
+            }
+        });
+    }
+
+    const restoreForm = document.getElementById('backup-restore-form');
+    if (restoreForm) {
+        restoreForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const fileEl = document.getElementById('backup-file-input');
+            if (!fileEl || !fileEl.files || !fileEl.files[0]) {
+                showToast('Choose a backup JSON file first', 'error');
+                return;
+            }
+            if (!confirm('Restore settings and VBAN routes from this backup? Existing VBAN routes will be replaced.')) {
+                return;
+            }
+            try {
+                const text = await fileEl.files[0].text();
+                const parsed = JSON.parse(text);
+                const res = await fetchAPI('/admin/api/backup/restore', 'POST', parsed);
+                fileEl.value = '';
+                showToast(`Restored ${res.settings_restored} settings & ${res.routes_restored} VBAN routes`);
+                fetchSystemInsights();
+                fetchStationRules();
+                fetchAudioSettings();
+            } catch (err) {
+                showToast(err.message || 'Invalid backup JSON', 'error');
+            }
+        });
+    }
+
+    const updateYtdlpBtn = document.getElementById('btn-update-ytdlp');
+    if (updateYtdlpBtn) {
+        updateYtdlpBtn.addEventListener('click', async () => {
+            updateYtdlpBtn.disabled = true;
+            updateYtdlpBtn.textContent = '⏳ Updating...';
+            try {
+                const res = await fetchAPI('/admin/api/system/update-ytdlp', 'POST');
+                const summary = (res.output || '').split('\n')[0] || res.status;
+                showToast(`yt-dlp: ${summary}`, res.status === 'success' ? 'success' : 'error');
+                fetchSystemHealth();
+            } catch (err) {
+                showToast(err.message, 'error');
+            } finally {
+                updateYtdlpBtn.disabled = false;
+                updateYtdlpBtn.textContent = '🔄 Update yt-dlp';
+            }
+        });
+    }
+
     async function fetchSystemInsights() {
         await Promise.all([
             fetchAdminStats(),
             fetchSystemHealth(),
             fetchWebhooksConfig(),
+            fetchRuntimeSettings(),
             fetch2faStatus(),
             fetchActiveSessions()
         ]);

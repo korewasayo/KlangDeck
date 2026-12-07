@@ -18,7 +18,10 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::database::models::add_audit_log;
+use crate::audio::mixer::MixerConfig;
+use crate::database::models::{
+    add_audit_log, load_runtime_settings, save_runtime_settings, RuntimeSettings,
+};
 use crate::security::auth::{create_manual_ban, generate_invite_code, validate_invite_code};
 use crate::security::client_ip::get_client_ip;
 use crate::security::passwords::hash_password_async;
@@ -27,7 +30,8 @@ use crate::security::tokens::{
     hash_session_token, invalidate_all_user_sessions, parse_utc_timestamp,
 };
 use crate::security::totp::{build_otpauth_uri, generate_totp_secret, verify_totp_code};
-use crate::web::app::{peer_ip_from_opt, ApiError, AppState};
+use crate::vban_engine::RouteMap;
+use crate::web::app::{peer_ip_from_opt, ApiError, AppEvent, AppState};
 use crate::web::qr::encode_qr_svg;
 use crate::webhooks::{
     deliver_webhook_notification, load_webhook_config, save_webhook_config,
@@ -78,6 +82,13 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/admin/api/auth/2fa/enable", post(enable_2fa))
         .route("/admin/api/auth/2fa/disable", post(disable_2fa))
         .route("/admin/api/users/:user_id/reset-2fa", post(reset_user_2fa))
+        .route(
+            "/admin/api/settings",
+            get(get_runtime_settings).patch(update_runtime_settings),
+        )
+        .route("/admin/api/backup", get(export_backup_json))
+        .route("/admin/api/backup/restore", post(restore_backup_json))
+        .route("/admin/api/system/update-ytdlp", post(update_ytdlp_binary))
         .route("/metrics", get(get_prometheus_metrics))
 }
 
@@ -1820,6 +1831,416 @@ async fn reset_user_2fa(
     Ok(Json(json!({ "status": "reset", "user_id": target_user_id })))
 }
 
+#[derive(Deserialize)]
+struct RuntimeSettingsPatch {
+    session_timeout_minutes: Option<i64>,
+    link_expiry_minutes: Option<i64>,
+    max_requests_per_minute: Option<usize>,
+    dj_stream_name: Option<String>,
+    music_stream_name: Option<String>,
+    loudness_normalize: Option<bool>,
+    loudness_target_lufs: Option<f64>,
+    crossfade_secs: Option<f32>,
+    auto_duck_enabled: Option<bool>,
+    auto_duck_db: Option<f32>,
+    auto_duck_threshold_db: Option<f32>,
+    dj_mix_into_music: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct BackupRestorePayload {
+    schema_version: u32,
+    #[serde(default)]
+    station_settings: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    vban_routes: RouteMap,
+}
+
+fn apply_runtime_settings_live(state: &AppState, settings: &RuntimeSettings) {
+    state
+        .rate_limiter
+        .set_max_requests(settings.max_requests_per_minute);
+    state
+        .player
+        .set_loudness_normalization(settings.loudness_normalize, settings.loudness_target_lufs);
+    state.player.set_crossfade_secs(settings.crossfade_secs);
+    state.player.mixer().set_config(MixerConfig {
+        auto_duck_enabled: settings.auto_duck_enabled,
+        auto_duck_db: settings.auto_duck_db,
+        auto_duck_threshold_db: settings.auto_duck_threshold_db,
+        dj_mix_into_music: settings.dj_mix_into_music,
+    });
+}
+
+async fn get_runtime_settings(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Json<RuntimeSettings>, ApiError> {
+    state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "view_dashboard")
+        .await?;
+    let settings = load_runtime_settings(&state.db, &state.config).await;
+    Ok(Json(settings))
+}
+
+async fn update_runtime_settings(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Json(patch): Json<RuntimeSettingsPatch>,
+) -> Result<Json<RuntimeSettings>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let user = state
+        .require_permission(&headers, peer, "manage_users")
+        .await?;
+
+    let mut current = load_runtime_settings(&state.db, &state.config).await;
+    if let Some(v) = patch.session_timeout_minutes {
+        current.session_timeout_minutes = v;
+    }
+    if let Some(v) = patch.link_expiry_minutes {
+        current.link_expiry_minutes = v;
+    }
+    if let Some(v) = patch.max_requests_per_minute {
+        current.max_requests_per_minute = v;
+    }
+    if let Some(v) = patch.dj_stream_name {
+        current.dj_stream_name = v;
+    }
+    if let Some(v) = patch.music_stream_name {
+        current.music_stream_name = v;
+    }
+    if let Some(v) = patch.loudness_normalize {
+        current.loudness_normalize = v;
+    }
+    if let Some(v) = patch.loudness_target_lufs {
+        current.loudness_target_lufs = v;
+    }
+    if let Some(v) = patch.crossfade_secs {
+        current.crossfade_secs = v;
+    }
+    if let Some(v) = patch.auto_duck_enabled {
+        current.auto_duck_enabled = v;
+    }
+    if let Some(v) = patch.auto_duck_db {
+        current.auto_duck_db = v;
+    }
+    if let Some(v) = patch.auto_duck_threshold_db {
+        current.auto_duck_threshold_db = v;
+    }
+    if let Some(v) = patch.dj_mix_into_music {
+        current.dj_mix_into_music = v;
+    }
+
+    let saved = save_runtime_settings(&state.db, &current)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    apply_runtime_settings_live(&state, &saved);
+
+    let ip = get_client_ip(peer, &headers);
+    let detail = format!(
+        "Updated runtime settings (rate_limit={}/min, session={}m, link_expiry={}m)",
+        saved.max_requests_per_minute, saved.session_timeout_minutes, saved.link_expiry_minutes
+    );
+    let _ = add_audit_log(
+        &state.db,
+        Some(user.id),
+        "update_runtime_settings",
+        Some(&detail),
+        Some(&ip),
+        Some("administration"),
+        Some("PATCH"),
+        Some("/admin/api/settings"),
+        None,
+    )
+    .await;
+
+    Ok(Json(saved))
+}
+
+fn validate_backup_ip(raw: &str) -> Result<String, String> {
+    let parsed: std::net::IpAddr = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("Invalid IP address in backup: '{raw}'"))?;
+    if parsed.is_unspecified() || parsed.is_multicast() {
+        return Err(format!("Disallowed IP address in backup: '{raw}'"));
+    }
+    if let std::net::IpAddr::V4(v4) = parsed {
+        if v4.is_broadcast() {
+            return Err(format!("Broadcast IP address disallowed in backup: '{raw}'"));
+        }
+    }
+    Ok(parsed.to_string())
+}
+
+fn validate_backup_stream(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 16
+        || trimmed.contains("::")
+        || !trimmed.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+    {
+        return Err(format!("Invalid VBAN stream name in backup: '{raw}'"));
+    }
+    Ok(trimmed.to_string())
+}
+
+async fn export_backup_json(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let user = state
+        .require_permission(&headers, peer, "manage_users")
+        .await?;
+
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT key, value FROM station_settings ORDER BY key ASC")
+            .fetch_all(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let mut settings_map = std::collections::HashMap::new();
+    for (k, v) in rows {
+        // Exclude secret webhook tokens and internal one-time migration markers
+        if k == "webhooks_config" || k == "vban_routes_migrated_from_json" {
+            continue;
+        }
+        settings_map.insert(k, v);
+    }
+
+    let vban_routes = state.vban.get_routes();
+    let library_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media_library")
+        .fetch_one(&state.db)
+        .await
+        .unwrap_or(0);
+    let soundboard_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM soundboard_clips")
+        .fetch_one(&state.db)
+        .await
+        .unwrap_or(0);
+
+    let payload = json!({
+        "schema_version": 1,
+        "exported_at": Utc::now().to_rfc3339(),
+        "station_settings": settings_map,
+        "vban_routes": vban_routes,
+        "inventory": {
+            "media_library_tracks": library_count,
+            "soundboard_clips": soundboard_count,
+        }
+    });
+
+    let ip = get_client_ip(peer, &headers);
+    let _ = add_audit_log(
+        &state.db,
+        Some(user.id),
+        "export_backup",
+        Some("Exported KlangDeck settings and VBAN routes backup JSON"),
+        Some(&ip),
+        Some("administration"),
+        Some("GET"),
+        Some("/admin/api/backup"),
+        None,
+    )
+    .await;
+
+    let pretty = serde_json::to_string_pretty(&payload)
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let filename = format!(
+        "attachment; filename=\"klangdeck-backup-{}.json\"",
+        Utc::now().format("%Y%m%d-%H%M%S")
+    );
+
+    let mut resp = pretty.into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    if let Ok(cd) = HeaderValue::from_str(&filename) {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, cd);
+    }
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    Ok(resp)
+}
+
+async fn restore_backup_json(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Json(payload): Json<BackupRestorePayload>,
+) -> Result<Json<Value>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let user = state
+        .require_permission(&headers, peer, "manage_users")
+        .await?;
+
+    if payload.schema_version != 1 {
+        return Err(ApiError::bad_request(
+            "Unsupported backup schema_version (expected 1)",
+        ));
+    }
+    if payload.station_settings.len() > 200 || payload.vban_routes.len() > 200 {
+        return Err(ApiError::bad_request("Backup payload exceeds size limits"));
+    }
+
+    // Validate all VBAN routes before mutating anything
+    let mut validated_routes: RouteMap = std::collections::HashMap::new();
+    let mut route_count = 0usize;
+    for (route_key, dests) in payload.vban_routes {
+        let Some((raw_src, raw_stream)) = route_key.rsplit_once("::") else {
+            return Err(ApiError::bad_request(format!(
+                "Invalid VBAN route key: '{route_key}'"
+            )));
+        };
+        let src_ip = validate_backup_ip(raw_src).map_err(ApiError::bad_request)?;
+        let stream_name = validate_backup_stream(raw_stream).map_err(ApiError::bad_request)?;
+        let clean_key = format!("{src_ip}::{stream_name}");
+        let mut clean_dests = Vec::with_capacity(dests.len());
+        for mut d in dests {
+            d.dest_ip = validate_backup_ip(&d.dest_ip).map_err(ApiError::bad_request)?;
+            d.new_name = validate_backup_stream(&d.new_name).map_err(ApiError::bad_request)?;
+            d.gain = if d.gain.is_finite() {
+                d.gain.clamp(0.0, crate::vban_engine::MAX_ROUTE_GAIN)
+            } else {
+                1.0
+            };
+            clean_dests.push(d);
+            route_count += 1;
+        }
+        if !clean_dests.is_empty() {
+            validated_routes.insert(clean_key, clean_dests);
+        }
+    }
+
+    // Restore station_settings safely in a single transaction
+    let mut restored_settings = 0usize;
+    let mut tx = state
+        .db
+        .begin()
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    for (key, value) in payload.station_settings {
+        if key.is_empty()
+            || key.len() > 64
+            || value.len() > 8192
+            || key == "webhooks_config"
+            || key == "vban_routes_migrated_from_json"
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            continue;
+        }
+        sqlx::query(
+            "INSERT INTO station_settings (key, value, updated_at) VALUES (?, ?, datetime('now')) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')",
+        )
+        .bind(&key)
+        .bind(&value)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+        restored_settings += 1;
+    }
+    tx.commit()
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    state
+        .vban
+        .replace_all_routes_persisted(validated_routes, Some(user.id))
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let refreshed = load_runtime_settings(&state.db, &state.config).await;
+    apply_runtime_settings_live(&state, &refreshed);
+    state.emit_event(AppEvent::RoutesUpdated);
+
+    let ip = get_client_ip(peer, &headers);
+    let detail = format!(
+        "Restored backup ({restored_settings} settings, {route_count} VBAN routes)"
+    );
+    let _ = add_audit_log(
+        &state.db,
+        Some(user.id),
+        "restore_backup",
+        Some(&detail),
+        Some(&ip),
+        Some("administration"),
+        Some("POST"),
+        Some("/admin/api/backup/restore"),
+        None,
+    )
+    .await;
+
+    Ok(Json(json!({
+        "status": "restored",
+        "settings_restored": restored_settings,
+        "routes_restored": route_count,
+    })))
+}
+
+async fn update_ytdlp_binary(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let user = state
+        .require_permission(&headers, peer, "manage_users")
+        .await?;
+
+    let bin = state.config.ytdlp_path.clone();
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.arg("-U")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let output = tokio::time::timeout(Duration::from_secs(90), cmd.output())
+        .await
+        .map_err(|_| ApiError::bad_gateway("yt-dlp self-update timed out after 90s"))?
+        .map_err(|e| ApiError::bad_gateway(format!("Failed to execute yt-dlp -U: {e}")))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined: String = format!("{stdout}\n{stderr}")
+        .trim()
+        .chars()
+        .take(2048)
+        .collect();
+    let ok = output.status.success();
+    let code = output.status.code().unwrap_or(-1);
+
+    let ip = get_client_ip(peer, &headers);
+    let detail = format!("Ran yt-dlp -U (success={ok}, exit_code={code})");
+    let _ = add_audit_log(
+        &state.db,
+        Some(user.id),
+        "update_ytdlp",
+        Some(&detail),
+        Some(&ip),
+        Some("administration"),
+        Some("POST"),
+        Some("/admin/api/system/update-ytdlp"),
+        None,
+    )
+    .await;
+
+    Ok(Json(json!({
+        "status": if ok { "success" } else { "failed" },
+        "exit_code": code,
+        "output": combined,
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2675,5 +3096,116 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn runtime_settings_and_backup_restore_roundtrip_work() {
+        let (app, pool, admin_token, _dir) = build_admin_test_app().await;
+
+        // 1. Update runtime settings and verify persistence + clamping
+        let patch_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/admin/api/settings")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::from(
+                        r#"{"max_requests_per_minute":120,"session_timeout_minutes":45,"dj_stream_name":"StudioMic","crossfade_secs":4.5}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patch_res.status(), StatusCode::OK);
+        let patched: Value = serde_json::from_slice(
+            &axum::body::to_bytes(patch_res.into_body(), 8192)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(patched["max_requests_per_minute"], 120);
+        assert_eq!(patched["session_timeout_minutes"], 45);
+        assert_eq!(patched["dj_stream_name"], "StudioMic");
+
+        // 2. Export backup JSON
+        let export_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/api/backup")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(export_res.status(), StatusCode::OK);
+        let backup: Value = serde_json::from_slice(
+            &axum::body::to_bytes(export_res.into_body(), 32_768)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(backup["schema_version"], 1);
+        assert_eq!(backup["station_settings"]["rt_dj_stream_name"], "StudioMic");
+
+        // 3. Reject invalid backup restore (bad IP)
+        let bad_restore = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/api/backup/restore")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::from(
+                        r#"{"schema_version":1,"station_settings":{},"vban_routes":{"127.0.0.1::A":[{"dest_ip":"0.0.0.0","new_name":"B","active":true}]}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_restore.status(), StatusCode::BAD_REQUEST);
+
+        // 4. Restore valid backup with a VBAN route and updated setting
+        let ok_restore = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/api/backup/restore")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::from(
+                        r#"{"schema_version":1,"station_settings":{"rt_max_requests_per_minute":"250"},"vban_routes":{"127.0.0.1::MainIn":[{"dest_ip":"192.168.1.44","new_name":"HallOut","active":true,"gain":0.9,"muted":false}]}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_restore.status(), StatusCode::OK);
+        let restored: Value = serde_json::from_slice(
+            &axum::body::to_bytes(ok_restore.into_body(), 8192)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(restored["settings_restored"], 1);
+        assert_eq!(restored["routes_restored"], 1);
+
+        let stored_rl: String = sqlx::query_scalar(
+            "SELECT value FROM station_settings WHERE key = 'rt_max_requests_per_minute'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stored_rl, "250");
     }
 }

@@ -460,6 +460,205 @@ pub async fn save_station_rules(
     Ok(clean)
 }
 
+/// Runtime-configurable station settings persisted in `station_settings` (with `.env` defaults).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RuntimeSettings {
+    pub session_timeout_minutes: i64,
+    pub link_expiry_minutes: i64,
+    pub max_requests_per_minute: usize,
+    pub dj_stream_name: String,
+    pub music_stream_name: String,
+    pub loudness_normalize: bool,
+    pub loudness_target_lufs: f64,
+    pub crossfade_secs: f32,
+    pub auto_duck_enabled: bool,
+    pub auto_duck_db: f32,
+    pub auto_duck_threshold_db: f32,
+    pub dj_mix_into_music: bool,
+}
+
+impl RuntimeSettings {
+    pub fn from_app_config(cfg: &crate::config::AppConfig) -> Self {
+        Self {
+            session_timeout_minutes: cfg.session_timeout_minutes,
+            link_expiry_minutes: cfg.link_expiry_minutes,
+            max_requests_per_minute: cfg.max_requests_per_minute,
+            dj_stream_name: cfg.dj_stream_name.clone(),
+            music_stream_name: cfg.music_stream_name.clone(),
+            loudness_normalize: cfg.loudness_normalize,
+            loudness_target_lufs: cfg.loudness_target_lufs,
+            crossfade_secs: cfg.crossfade_secs,
+            auto_duck_enabled: cfg.auto_duck_enabled,
+            auto_duck_db: cfg.auto_duck_db,
+            auto_duck_threshold_db: cfg.auto_duck_threshold_db,
+            dj_mix_into_music: cfg.dj_mix_into_music,
+        }
+        .normalized()
+    }
+
+    pub fn normalized(mut self) -> Self {
+        self.session_timeout_minutes = self.session_timeout_minutes.clamp(5, 10_080);
+        self.link_expiry_minutes = self.link_expiry_minutes.clamp(1, 43_200);
+        self.max_requests_per_minute = self.max_requests_per_minute.clamp(10, 10_000);
+        self.dj_stream_name = sanitize_vban_stream_label(&self.dj_stream_name, "DJLive");
+        self.music_stream_name = sanitize_vban_stream_label(&self.music_stream_name, "CableAS1");
+        self.loudness_target_lufs = if self.loudness_target_lufs.is_finite() {
+            self.loudness_target_lufs.clamp(-30.0, -5.0)
+        } else {
+            -14.0
+        };
+        self.crossfade_secs = if self.crossfade_secs.is_finite() {
+            self.crossfade_secs.clamp(0.0, 10.0)
+        } else {
+            2.0
+        };
+        self.auto_duck_db = if self.auto_duck_db.is_finite() {
+            self.auto_duck_db.clamp(-30.0, 0.0)
+        } else {
+            -12.0
+        };
+        self.auto_duck_threshold_db = if self.auto_duck_threshold_db.is_finite() {
+            self.auto_duck_threshold_db.clamp(-60.0, -6.0)
+        } else {
+            -36.0
+        };
+        self
+    }
+}
+
+fn sanitize_vban_stream_label(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .take(16)
+        .collect();
+    if cleaned.is_empty() || cleaned.contains("::") {
+        fallback.to_string()
+    } else {
+        cleaned
+    }
+}
+
+pub async fn load_runtime_settings(
+    pool: &SqlitePool,
+    cfg: &crate::config::AppConfig,
+) -> RuntimeSettings {
+    let mut settings = RuntimeSettings::from_app_config(cfg);
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT key, value FROM station_settings WHERE key LIKE 'rt_%'")
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default();
+
+    for (k, v) in rows {
+        match k.as_str() {
+            "rt_session_timeout_minutes" => {
+                if let Ok(n) = v.parse::<i64>() {
+                    settings.session_timeout_minutes = n;
+                }
+            }
+            "rt_link_expiry_minutes" => {
+                if let Ok(n) = v.parse::<i64>() {
+                    settings.link_expiry_minutes = n;
+                }
+            }
+            "rt_max_requests_per_minute" => {
+                if let Ok(n) = v.parse::<usize>() {
+                    settings.max_requests_per_minute = n;
+                }
+            }
+            "rt_dj_stream_name" => settings.dj_stream_name = v,
+            "rt_music_stream_name" => settings.music_stream_name = v,
+            "rt_loudness_normalize" => {
+                settings.loudness_normalize = v == "1" || v.eq_ignore_ascii_case("true");
+            }
+            "rt_loudness_target_lufs" => {
+                if let Ok(n) = v.parse::<f64>() {
+                    settings.loudness_target_lufs = n;
+                }
+            }
+            "rt_crossfade_secs" => {
+                if let Ok(n) = v.parse::<f32>() {
+                    settings.crossfade_secs = n;
+                }
+            }
+            "rt_auto_duck_enabled" => {
+                settings.auto_duck_enabled = v == "1" || v.eq_ignore_ascii_case("true");
+            }
+            "rt_auto_duck_db" => {
+                if let Ok(n) = v.parse::<f32>() {
+                    settings.auto_duck_db = n;
+                }
+            }
+            "rt_auto_duck_threshold_db" => {
+                if let Ok(n) = v.parse::<f32>() {
+                    settings.auto_duck_threshold_db = n;
+                }
+            }
+            "rt_dj_mix_into_music" => {
+                settings.dj_mix_into_music = v == "1" || v.eq_ignore_ascii_case("true");
+            }
+            _ => {}
+        }
+    }
+    settings.normalized()
+}
+
+pub async fn save_runtime_settings(
+    pool: &SqlitePool,
+    settings: &RuntimeSettings,
+) -> Result<RuntimeSettings, sqlx::Error> {
+    let clean = settings.clone().normalized();
+    let pairs: [(&str, String); 12] = [
+        (
+            "rt_session_timeout_minutes",
+            clean.session_timeout_minutes.to_string(),
+        ),
+        ("rt_link_expiry_minutes", clean.link_expiry_minutes.to_string()),
+        (
+            "rt_max_requests_per_minute",
+            clean.max_requests_per_minute.to_string(),
+        ),
+        ("rt_dj_stream_name", clean.dj_stream_name.clone()),
+        ("rt_music_stream_name", clean.music_stream_name.clone()),
+        (
+            "rt_loudness_normalize",
+            if clean.loudness_normalize { "1" } else { "0" }.to_string(),
+        ),
+        (
+            "rt_loudness_target_lufs",
+            format!("{:.2}", clean.loudness_target_lufs),
+        ),
+        ("rt_crossfade_secs", format!("{:.2}", clean.crossfade_secs)),
+        (
+            "rt_auto_duck_enabled",
+            if clean.auto_duck_enabled { "1" } else { "0" }.to_string(),
+        ),
+        ("rt_auto_duck_db", format!("{:.2}", clean.auto_duck_db)),
+        (
+            "rt_auto_duck_threshold_db",
+            format!("{:.2}", clean.auto_duck_threshold_db),
+        ),
+        (
+            "rt_dj_mix_into_music",
+            if clean.dj_mix_into_music { "1" } else { "0" }.to_string(),
+        ),
+    ];
+
+    for (key, val) in pairs {
+        sqlx::query(
+            "INSERT INTO station_settings (key, value, updated_at) VALUES (?, ?, datetime('now')) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')",
+        )
+        .bind(key)
+        .bind(val)
+        .execute(pool)
+        .await?;
+    }
+    Ok(clean)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

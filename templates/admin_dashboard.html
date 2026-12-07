@@ -744,7 +744,10 @@
             <div class="card" style="background-color: var(--bg-element); margin-bottom: 18px;">
                 <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:10px;">
                     <h4 style="margin:0;">System Health &amp; Dependencies</h4>
-                    <span id="health-summary" style="font-size:0.85rem; color:var(--text-secondary);">Checking...</span>
+                    <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                        <span id="health-summary" style="font-size:0.85rem; color:var(--text-secondary);">Checking...</span>
+                        <button type="button" id="btn-update-ytdlp" class="btn btn-secondary btn-sm">🔄 Update yt-dlp</button>
+                    </div>
                 </div>
                 <div class="table-responsive">
                     <table class="table">
@@ -789,6 +792,41 @@
                         <label><input type="checkbox" id="wh-evt-skip" checked> Track Skips</label>
                         <button type="submit" class="btn btn-primary btn-sm">💾 Save Webhooks</button>
                     </div>
+                </form>
+            </div>
+
+            <div class="card" style="background-color: var(--bg-element); margin-bottom: 18px;">
+                <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:10px;">
+                    <h4 style="margin:0;">Runtime Settings &amp; Backup / Restore</h4>
+                    <a href="/admin/api/backup" class="btn btn-secondary btn-sm">📦 Download Backup JSON</a>
+                </div>
+                <form id="runtime-settings-form" class="flex-row" style="align-items: flex-end; flex-wrap: wrap; gap: 12px; margin-bottom: 14px;">
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label for="rt-rate-limit">Rate Limit (req/min)</label>
+                        <input type="number" id="rt-rate-limit" class="form-control" min="10" max="10000" style="width: 115px;">
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label for="rt-session-timeout">Session (min)</label>
+                        <input type="number" id="rt-session-timeout" class="form-control" min="5" max="10080" style="width: 105px;">
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label for="rt-link-expiry">Link Expiry (min)</label>
+                        <input type="number" id="rt-link-expiry" class="form-control" min="1" max="43200" style="width: 115px;">
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label for="rt-dj-stream">DJ Stream Name</label>
+                        <input type="text" id="rt-dj-stream" class="form-control" maxlength="16" style="width: 135px;">
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label for="rt-music-stream">Music Stream Name</label>
+                        <input type="text" id="rt-music-stream" class="form-control" maxlength="16" style="width: 140px;">
+                    </div>
+                    <button type="submit" class="btn btn-primary btn-sm">💾 Save Settings</button>
+                </form>
+                <form id="backup-restore-form" class="flex-row" style="align-items: center; flex-wrap: wrap; gap: 10px; border-top: 1px solid rgba(255,255,255,0.08); padding-top: 12px;">
+                    <label for="backup-file-input" style="margin:0; font-size:0.88rem;">Restore Backup JSON:</label>
+                    <input type="file" id="backup-file-input" class="form-control" accept=".json,application/json" style="max-width: 280px;">
+                    <button type="submit" class="btn btn-warning btn-sm">♻️ Restore Backup</button>
                 </form>
             </div>
 
