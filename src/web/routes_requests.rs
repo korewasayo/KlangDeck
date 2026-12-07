@@ -749,6 +749,14 @@ async fn submit_request(
             }
         }
         (t, a, d)
+    } else if content_type.starts_with("application/json") {
+        let Json(form) = Json::<SubmitRequestForm>::from_request(req, &state)
+            .await
+            .map_err(|e| {
+                warn!("Invalid JSON body on /api/requests/submit: {e}");
+                ApiError::bad_request("Invalid JSON body")
+            })?;
+        (form.title, form.artist, form.dedication)
     } else {
         let Form(form) = Form::<SubmitRequestForm>::from_request(req, &state)
             .await
@@ -836,6 +844,13 @@ async fn submit_request(
         .map_err(|e| ApiError::internal(e.to_string()))?;
 
         let request_id = res.last_insert_rowid();
+        if let Some(rewritten_cover) = rewrite_scoped_cover_url(&cached.thumbnail_url, request_id) {
+            let _ = sqlx::query("UPDATE music_requests SET thumbnail_url = ? WHERE id = ?")
+                .bind(&rewritten_cover)
+                .bind(request_id)
+                .execute(&state.db)
+                .await;
+        }
         let detail = format!(
             "Submitted request {} reusing Media Library track {} ({})",
             request_id, cached.id, cached.title
@@ -1127,10 +1142,16 @@ async fn upload_request(
     let temp_path_guard = uploaded.temp_path;
 
     let (saved_path, metadata) = tokio::task::spawn_blocking(move || {
+        // Extract original ID3 tags BEFORE ffmpeg strips metadata during re-encoding.
+        let mut orig_meta = extract_mp3_metadata(&ffprobe_path, temp_path_guard.as_ref());
         let saved = save_mp3_from_path(temp_path_guard.as_ref(), &upload_dir, &ffmpeg_path)?;
-        let meta = extract_mp3_metadata(&ffprobe_path, &saved);
+        let saved_meta = extract_mp3_metadata(&ffprobe_path, &saved);
+        if saved_meta.duration > 0.0 {
+            orig_meta.duration = saved_meta.duration;
+        }
+        orig_meta.has_cover_art = saved_meta.has_cover_art;
         drop(temp_path_guard);
-        Ok::<_, String>((saved, meta))
+        Ok::<_, String>((saved, orig_meta))
     })
     .await
     .map_err(|e| ApiError::internal(format!("Upload processing task panicked: {e}")))?
@@ -2038,16 +2059,34 @@ async fn admin_get_requests(
                     .await
                     .map_err(|e| ApiError::internal(e.to_string()))?;
             let rows = sqlx::query_as(
-                "SELECT r.id, r.title, r.artist, r.status, r.source_type, r.created_at, r.mp3_path, \
-                        r.duration_seconds, r.is_looping, r.thumbnail_url, r.source_url, \
-                        u.username as requested_by, r.loudness_lufs, r.dedication, r.priority, \
-                        r.queue_position, \
-                        (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id) AS vote_count \
-                 FROM music_requests r LEFT JOIN users u ON r.user_id = u.id \
-                 WHERE r.status = ? \
-                 ORDER BY CASE WHEN r.queue_position IS NOT NULL THEN 0 ELSE 1 END ASC, \
-                          r.queue_position ASC, r.priority DESC, r.created_at ASC, r.id ASC \
-                 LIMIT ? OFFSET ?",
+                r#"WITH ranked AS (
+                       SELECT r.id, r.title, r.artist, r.status, r.source_type, r.created_at, r.mp3_path,
+                              r.duration_seconds, r.is_looping, r.thumbnail_url, r.source_url,
+                              u.username AS requested_by, r.loudness_lufs, r.dedication, r.priority,
+                              r.queue_position,
+                              (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id) AS vote_count,
+                              (ROW_NUMBER() OVER (
+                                  PARTITION BY COALESCE(r.user_id, -r.id)
+                                  ORDER BY
+                                      CASE WHEN r.queue_position IS NOT NULL THEN 0 ELSE 1 END ASC,
+                                      r.queue_position ASC,
+                                      r.priority DESC,
+                                      r.created_at ASC,
+                                      r.id ASC
+                              ) - 1) AS user_slot
+                       FROM music_requests r LEFT JOIN users u ON r.user_id = u.id
+                       WHERE r.status = ?
+                   )
+                   SELECT id, title, artist, status, source_type, created_at, mp3_path,
+                          duration_seconds, is_looping, thumbnail_url, source_url,
+                          requested_by, loudness_lufs, dedication, priority,
+                          queue_position, vote_count
+                   FROM ranked
+                   ORDER BY CASE WHEN queue_position IS NOT NULL THEN 0 ELSE 1 END ASC,
+                            queue_position ASC, priority DESC,
+                            (vote_count - (user_slot * 2)) DESC,
+                            created_at ASC, id ASC
+                   LIMIT ? OFFSET ?"#,
             )
             .bind(&status)
             .bind(limit)
@@ -2063,15 +2102,40 @@ async fn admin_get_requests(
                 .await
                 .map_err(|e| ApiError::internal(e.to_string()))?;
             let rows = sqlx::query_as(
-                "SELECT r.id, r.title, r.artist, r.status, r.source_type, r.created_at, r.mp3_path, \
-                        r.duration_seconds, r.is_looping, r.thumbnail_url, r.source_url, \
-                        u.username as requested_by, r.loudness_lufs, r.dedication, r.priority, \
-                        r.queue_position, \
-                        (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id) AS vote_count \
-                 FROM music_requests r LEFT JOIN users u ON r.user_id = u.id \
-                 ORDER BY CASE WHEN r.queue_position IS NOT NULL THEN 0 ELSE 1 END ASC, \
-                          r.queue_position ASC, r.priority DESC, r.created_at ASC, r.id ASC \
-                 LIMIT ? OFFSET ?",
+                r#"WITH ranked AS (
+                       SELECT r.id, r.title, r.artist, r.status, r.source_type, r.created_at, r.mp3_path,
+                              r.duration_seconds, r.is_looping, r.thumbnail_url, r.source_url,
+                              u.username AS requested_by, r.loudness_lufs, r.dedication, r.priority,
+                              r.queue_position,
+                              (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id) AS vote_count,
+                              (ROW_NUMBER() OVER (
+                                  PARTITION BY r.status, COALESCE(r.user_id, -r.id)
+                                  ORDER BY
+                                      CASE WHEN r.queue_position IS NOT NULL THEN 0 ELSE 1 END ASC,
+                                      r.queue_position ASC,
+                                      r.priority DESC,
+                                      r.created_at ASC,
+                                      r.id ASC
+                              ) - 1) AS user_slot
+                       FROM music_requests r LEFT JOIN users u ON r.user_id = u.id
+                   )
+                   SELECT id, title, artist, status, source_type, created_at, mp3_path,
+                          duration_seconds, is_looping, thumbnail_url, source_url,
+                          requested_by, loudness_lufs, dedication, priority,
+                          queue_position, vote_count
+                   FROM ranked
+                   ORDER BY CASE status
+                                WHEN 'playing' THEN 0
+                                WHEN 'approved' THEN 1
+                                WHEN 'pending' THEN 2
+                                WHEN 'played' THEN 3
+                                ELSE 4
+                            END ASC,
+                            CASE WHEN queue_position IS NOT NULL THEN 0 ELSE 1 END ASC,
+                            queue_position ASC, priority DESC,
+                            CASE WHEN status = 'approved' THEN (vote_count - (user_slot * 2)) ELSE 0 END DESC,
+                            created_at ASC, id ASC
+                   LIMIT ? OFFSET ?"#,
             )
             .bind(limit)
             .bind(offset)
@@ -2232,6 +2296,12 @@ async fn reorder_requests(
     let mut tx = state
         .db
         .begin()
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    // Clear stale queue_position values on all approved rows first so omitted rows never collide.
+    sqlx::query("UPDATE music_requests SET queue_position = NULL WHERE status = 'approved'")
+        .execute(&mut *tx)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
 
@@ -2748,12 +2818,11 @@ async fn stream_audio_request(
             ApiError::bad_gateway("Could not open live audio monitor: missing stdout")
         })?;
 
-        // Keep child process alive until stream finishes or drops
-        tokio::spawn(async move {
-            let _ = child.wait().await;
+        // Tie ffmpeg child lifetime directly to the HTTP stream so client disconnect kills it immediately.
+        let stream = ReaderStream::new(DropGuardReader {
+            inner: stdout,
+            _guard: child,
         });
-
-        let stream = ReaderStream::new(stdout);
         return Ok((
             [(header::CONTENT_TYPE, "audio/mpeg")],
             Body::from_stream(stream),
@@ -2789,9 +2858,23 @@ async fn get_request_cover(
         return Err(ApiError::not_found("Cover art not found"));
     };
 
-    let can_view = has_permission(&user.role, "view_dashboard")
+    let mut can_view = has_permission(&user.role, "view_dashboard")
         || matches!(status.as_str(), "approved" | "playing")
         || owner_id == Some(user.id);
+    if !can_view {
+        if let Some(ref shared_path) = mp3_path {
+            let active_refs: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM music_requests WHERE mp3_path = ? AND status IN ('approved', 'playing')",
+            )
+            .bind(shared_path)
+            .fetch_one(&state.db)
+            .await
+            .unwrap_or(0);
+            if active_refs > 0 {
+                can_view = true;
+            }
+        }
+    }
     if !can_view {
         return Err(ApiError::forbidden("Forbidden"));
     }
@@ -2871,7 +2954,12 @@ async fn range_file_response(
     };
 
     let Some((start, end)) = parse_byte_range(range_raw, file_size) else {
-        return Ok((StatusCode::RANGE_NOT_SATISFIABLE, "Range Not Satisfiable").into_response());
+        let mut resp =
+            (StatusCode::RANGE_NOT_SATISFIABLE, "Range Not Satisfiable").into_response();
+        if let Ok(cr) = HeaderValue::from_str(&format!("bytes */{file_size}")) {
+            resp.headers_mut().insert(header::CONTENT_RANGE, cr);
+        }
+        return Ok(resp);
     };
 
     let chunk_size = end - start + 1;
@@ -2908,15 +2996,28 @@ fn parse_byte_range(range_header: &str, file_size: u64) -> Option<(u64, u64)> {
     let spec = range_header.strip_prefix("bytes=")?;
     let (start_str, end_str) = spec.split_once('-')?;
     let start: u64 = start_str.trim().parse().ok()?;
-    let end: u64 = if end_str.trim().is_empty() {
+    if start >= file_size {
+        return None;
+    }
+    let raw_end: u64 = if end_str.trim().is_empty() {
         file_size - 1
     } else {
         end_str.trim().parse().ok()?
     };
-    if start >= file_size || end >= file_size || start > end {
+    // RFC 9110 §14.1.2: clamp end position to last byte of representation when end >= file_size.
+    let end = raw_end.min(file_size - 1);
+    if start > end {
         return None;
     }
     Some((start, end))
+}
+
+fn rewrite_scoped_cover_url(thumbnail_url: &str, new_request_id: i64) -> Option<String> {
+    if thumbnail_url.starts_with("/admin/api/requests/") && thumbnail_url.ends_with("/cover") {
+        Some(format!("/admin/api/requests/{new_request_id}/cover"))
+    } else {
+        None
+    }
 }
 
 async fn pause_player(
@@ -3373,23 +3474,29 @@ async fn admin_queue_library_item(
     }
 
     let play_next = payload.map(|Json(p)| p.play_next).unwrap_or(false);
-    let priority: i64 = if play_next {
+    let (priority, queue_position): (i64, Option<i64>) = if play_next {
         let max_prio: i64 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(priority), 0) FROM music_requests WHERE status = 'approved'",
         )
         .fetch_one(&state.db)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
-        max_prio + 1
+        let min_pos: Option<i64> = sqlx::query_scalar(
+            "SELECT MIN(queue_position) FROM music_requests WHERE status = 'approved' AND queue_position IS NOT NULL",
+        )
+        .fetch_one(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+        (max_prio.saturating_add(1), min_pos.map(|m| m.saturating_sub(1)))
     } else {
-        0
+        (0, None)
     };
 
     let res = sqlx::query(
         "INSERT INTO music_requests \
          (user_id, title, artist, status, mp3_path, duration_seconds, source_type, \
-          reviewed_by, reviewed_at, thumbnail_url, loudness_lufs, priority, library_id) \
-         VALUES (?, ?, ?, 'approved', ?, ?, 'text_request', ?, datetime('now'), ?, ?, ?, ?)",
+          reviewed_by, reviewed_at, thumbnail_url, loudness_lufs, priority, queue_position, library_id) \
+         VALUES (?, ?, ?, 'approved', ?, ?, 'text_request', ?, datetime('now'), ?, ?, ?, ?, ?)",
     )
     .bind(user.id)
     .bind(&item.title)
@@ -3400,12 +3507,20 @@ async fn admin_queue_library_item(
     .bind(&item.thumbnail_url)
     .bind(item.loudness_lufs)
     .bind(priority)
+    .bind(queue_position)
     .bind(item.id)
     .execute(&state.db)
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?;
 
     let request_id = res.last_insert_rowid();
+    if let Some(rewritten_cover) = rewrite_scoped_cover_url(&item.thumbnail_url, request_id) {
+        let _ = sqlx::query("UPDATE music_requests SET thumbnail_url = ? WHERE id = ?")
+            .bind(&rewritten_cover)
+            .bind(request_id)
+            .execute(&state.db)
+            .await;
+    }
     let ip = get_client_ip(peer, &headers);
     let detail = format!(
         "Queued Media Library track {} ('{}') as request {} (play_next={})",
@@ -3558,7 +3673,15 @@ async fn admin_import_playlist(
             .execute(&state.db)
             .await
             .map_err(|e| ApiError::internal(e.to_string()))?;
-            queued_ids.push(res.last_insert_rowid());
+            let req_id = res.last_insert_rowid();
+            if let Some(rewritten_cover) = rewrite_scoped_cover_url(&cached.thumbnail_url, req_id) {
+                let _ = sqlx::query("UPDATE music_requests SET thumbnail_url = ? WHERE id = ?")
+                    .bind(&rewritten_cover)
+                    .bind(req_id)
+                    .execute(&state.db)
+                    .await;
+            }
+            queued_ids.push(req_id);
             reused_from_library += 1;
         } else {
             let res = sqlx::query(
@@ -3660,6 +3783,8 @@ mod tests {
     fn parses_valid_and_invalid_byte_ranges() {
         assert_eq!(parse_byte_range("bytes=0-99", 1000), Some((0, 99)));
         assert_eq!(parse_byte_range("bytes=500-", 1000), Some((500, 999)));
+        // RFC 9110 §14.1.2: end >= file_size clamps to file_size - 1
+        assert_eq!(parse_byte_range("bytes=0-1048575", 1000), Some((0, 999)));
         assert_eq!(parse_byte_range("bytes=1000-1010", 1000), None);
         assert_eq!(parse_byte_range("bytes=200-100", 1000), None);
     }
@@ -5975,5 +6100,153 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(a.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn json_submit_library_play_next_and_reorder_stale_clear_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::load();
+        cfg.static_dir = dir.path().join("static");
+        cfg.templates_dir = dir.path().join("templates");
+        cfg.upload_dir = dir.path().join("mp3");
+        std::fs::create_dir_all(&cfg.upload_dir).unwrap();
+
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+        seed_super_admin(&pool, "admin", "hash").await.unwrap();
+        let admin_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let admin_tok = generate_session_token(&pool, admin_id, "unknown", 30)
+            .await
+            .unwrap();
+
+        let vban = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        let player = AudioPlayer::new(
+            Arc::clone(&vban),
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            6980,
+            vec![],
+        );
+        let state = Arc::new(AppState::new(cfg.clone(), pool.clone(), vban, player));
+        let app = create_application(state);
+
+        // Create a real dummy MP3 file in media_library with request-scoped cover URL
+        let mp3_file = cfg.upload_dir.join("cached.mp3");
+        std::fs::write(&mp3_file, b"ID3dummy").unwrap();
+        let mp3_str = mp3_file.to_string_lossy().into_owned();
+        let lib_id: i64 = sqlx::query(
+            "INSERT INTO media_library (title, artist, mp3_path, file_sha256, canonical_source_url, file_size_bytes, duration_seconds, thumbnail_url, source_type) \
+             VALUES ('Sandstorm', 'Darude', ?, 'deadbeef', 'https://www.youtube.com/watch?v=y6120QOlsfU', 8, 180.0, '/admin/api/requests/777/cover', 'download')",
+        )
+        .bind(&mp3_str)
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        // 1. application/json submit works cleanly and rewrites request-scoped cover URL to the new request ID
+        let sub_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/requests/submit")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={admin_tok}"))
+                    .body(Body::from(
+                        r#"{"title":"https://www.youtube.com/watch?v=y6120QOlsfU","dedication":"Party!"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sub_res.status(), StatusCode::OK);
+        let sub_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(sub_res.into_body(), 8192).await.unwrap(),
+        )
+        .unwrap();
+        let first_req_id = sub_json["request_id"].as_i64().unwrap();
+        let stored_thumb: String =
+            sqlx::query_scalar("SELECT thumbnail_url FROM music_requests WHERE id = ?")
+                .bind(first_req_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored_thumb, format!("/admin/api/requests/{first_req_id}/cover"));
+
+        // 2. Manual reorder clears stale queue_position on omitted approved tracks
+        let r1: i64 = sqlx::query(
+            "INSERT INTO music_requests (title, artist, status, source_type, queue_position) VALUES ('A', 'X', 'approved', 'upload', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        let r2: i64 = sqlx::query(
+            "INSERT INTO music_requests (title, artist, status, source_type, queue_position) VALUES ('B', 'Y', 'approved', 'upload', 2)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        let reo = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/api/requests/reorder")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={admin_tok}"))
+                    .body(Body::from(json!({ "ids": [r2] }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reo.status(), StatusCode::OK);
+        let r1_pos: Option<i64> =
+            sqlx::query_scalar("SELECT queue_position FROM music_requests WHERE id = ?")
+                .bind(r1)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(r1_pos, None, "omitted approved row must have stale queue_position cleared");
+
+        // 3. Queueing a Media Library track with play_next: true places it strictly ahead of manual queue_position
+        let qlib = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/admin/api/library/{lib_id}/queue"))
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={admin_tok}"))
+                    .body(Body::from(r#"{"play_next":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(qlib.status(), StatusCode::OK);
+        let qlib_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(qlib.into_body(), 4096).await.unwrap(),
+        )
+        .unwrap();
+        let new_lib_req_id = qlib_json["request_id"].as_i64().unwrap();
+        let new_pos: Option<i64> =
+            sqlx::query_scalar("SELECT queue_position FROM music_requests WHERE id = ?")
+                .bind(new_lib_req_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(new_pos, Some(0), "play_next from Media Library must jump ahead of position 1");
     }
 }

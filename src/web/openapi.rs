@@ -175,14 +175,14 @@ const ENDPOINTS: &[EndpointSpec] = &[
         secured: true,
     },
     EndpointSpec {
-        path: "/admin/api/soundboard",
+        path: "/api/soundboard",
         method: "post",
         tag: "Soundboard",
-        summary: "Upload a new Soundboard jingle clip (multipart MP3/WAV/OGG)",
+        summary: "Upload a new Soundboard jingle clip (multipart MP3, max 30s)",
         secured: true,
     },
     EndpointSpec {
-        path: "/admin/api/soundboard/{clip_id}",
+        path: "/api/soundboard/{clip_id}",
         method: "delete",
         tag: "Soundboard",
         summary: "Delete a Soundboard jingle clip",
@@ -210,10 +210,38 @@ const ENDPOINTS: &[EndpointSpec] = &[
         secured: true,
     },
     EndpointSpec {
-        path: "/api/vban/routes",
+        path: "/api/vban/discovered",
+        method: "get",
+        tag: "VBAN",
+        summary: "List unrouted incoming VBAN streams discovered on the UDP listener",
+        secured: true,
+    },
+    EndpointSpec {
+        path: "/api/vban/add",
         method: "post",
         tag: "VBAN",
-        summary: "Create or update a persisted SQLite VBAN route",
+        summary: "Create a persisted SQLite VBAN route",
+        secured: true,
+    },
+    EndpointSpec {
+        path: "/api/vban/toggle/{source_ip}/{stream_name}/{dest_ip}",
+        method: "post",
+        tag: "VBAN",
+        summary: "Toggle an existing VBAN route active/inactive",
+        secured: true,
+    },
+    EndpointSpec {
+        path: "/api/vban/route/{source_ip}/{stream_name}/{dest_ip}/gain",
+        method: "patch",
+        tag: "VBAN",
+        summary: "Update per-route VBAN gain and mute state",
+        secured: true,
+    },
+    EndpointSpec {
+        path: "/api/vban/delete/{source_ip}/{stream_name}/{dest_ip}",
+        method: "delete",
+        tag: "VBAN",
+        summary: "Delete a persisted VBAN route",
         secured: true,
     },
     EndpointSpec {
@@ -227,7 +255,7 @@ const ENDPOINTS: &[EndpointSpec] = &[
         path: "/admin/api/requests/bulk",
         method: "post",
         tag: "Admin",
-        summary: "Bulk approve, reject, or delete multiple music requests",
+        summary: "Bulk approve or reject multiple music requests",
         secured: true,
     },
     EndpointSpec {
@@ -597,9 +625,9 @@ async fn get_api_docs_html() -> Html<String> {
       </div>
     </div>
     <pre style="margin-top:14px; padding:12px; border-radius:8px; background:rgba(255,255,255,0.04); overflow-x:auto;"><code># Example: trigger playback advance or submit a track with a scoped Bearer API key
-curl -X POST -H "Authorization: Bearer kd_your_api_key_here" http://localhost:5000/admin/api/player/advance
+curl -X POST -H "Authorization: Bearer kd_your_api_key_here" http://localhost:8000/admin/api/player/advance
 curl -X POST -H "X-API-Key: kd_your_api_key_here" -H "Content-Type: application/json" \
-  -d '{{"title":"Darude Sandstorm"}}' http://localhost:5000/api/requests/submit</code></pre>
+  -d '{{"title":"Darude Sandstorm"}}' http://localhost:8000/api/requests/submit</code></pre>
   </div>
   <div class="card">
     <div class="table-responsive">

@@ -197,10 +197,16 @@ async fn upload_clip(
 
     let (saved_path, meta) = tokio::task::spawn_blocking(move || {
         let _ = fs::create_dir_all(&sb_dir);
+        // Extract original ID3 tags BEFORE ffmpeg strips metadata during re-encoding.
+        let mut orig_meta = extract_mp3_metadata(&ffprobe_path, uploaded_path.as_ref());
         let saved = save_mp3_from_path(uploaded_path.as_ref(), &sb_dir, &ffmpeg_path)?;
-        let meta = extract_mp3_metadata(&ffprobe_path, &saved);
+        let saved_meta = extract_mp3_metadata(&ffprobe_path, &saved);
+        if saved_meta.duration > 0.0 {
+            orig_meta.duration = saved_meta.duration;
+        }
+        orig_meta.has_cover_art = saved_meta.has_cover_art;
         drop(uploaded_path);
-        Ok::<_, String>((saved, meta))
+        Ok::<_, String>((saved, orig_meta))
     })
     .await
     .map_err(|e| ApiError::internal(format!("Soundboard processing panicked: {e}")))?

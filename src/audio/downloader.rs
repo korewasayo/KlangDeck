@@ -117,9 +117,15 @@ fn extract_http_host(url: &str) -> Result<String, String> {
         r
     } else if let Some(r) = trimmed.strip_prefix("http://") {
         r
-    } else if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+    } else if trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
         &trimmed[8..]
-    } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+    } else if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
         &trimmed[7..]
     } else {
         return Err("Only http:// and https:// URLs are allowed.".to_string());
@@ -988,24 +994,30 @@ pub async fn download_audio_async(
         match run_command_with_timeout(dl_cmd, timeout, "yt-dlp").await {
             Ok(out) if out.status.success() => {
                 let final_path = upload_dir.join(format!("{file_id}.mp3"));
-                let duration_seconds = if meta.duration > 0.0 {
-                    meta.duration
+                if !final_path.is_file() {
+                    cleanup_partial_download_files(upload_dir, &file_id);
+                    last_error = "yt-dlp finished without producing an MP3 file.".to_string();
                 } else {
-                    probe_mp3_metadata_async(ffprobe_path.to_string(), final_path.clone())
-                        .await
-                        .duration
-                };
-                return Ok(DownloadOutcome::File {
-                    mp3_path: final_path,
-                    title: meta.title,
-                    artist: meta.artist,
-                    thumbnail_url: meta.thumbnail,
-                    duration_seconds,
-                    has_embedded_cover: false,
-                    webpage_url: meta.webpage_url,
-                });
+                    let duration_seconds = if meta.duration > 0.0 {
+                        meta.duration
+                    } else {
+                        probe_mp3_metadata_async(ffprobe_path.to_string(), final_path.clone())
+                            .await
+                            .duration
+                    };
+                    return Ok(DownloadOutcome::File {
+                        mp3_path: final_path,
+                        title: meta.title,
+                        artist: meta.artist,
+                        thumbnail_url: meta.thumbnail,
+                        duration_seconds,
+                        has_embedded_cover: false,
+                        webpage_url: meta.webpage_url,
+                    });
+                }
             }
             Ok(out) => {
+                cleanup_partial_download_files(upload_dir, &file_id);
                 let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
                 last_error = if err.is_empty() {
                     format!("yt-dlp download exited with {}", out.status)
@@ -1014,6 +1026,7 @@ pub async fn download_audio_async(
                 };
             }
             Err(err) => {
+                cleanup_partial_download_files(upload_dir, &file_id);
                 last_error = err;
             }
         }
@@ -1024,6 +1037,18 @@ pub async fn download_audio_async(
     }
 
     Err(last_error)
+}
+
+fn cleanup_partial_download_files(upload_dir: &Path, file_prefix: &str) {
+    let prefix = format!("{file_prefix}.");
+    if let Ok(entries) = fs::read_dir(upload_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with(&prefix) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
 }
 
 struct YtdlpMetadata {
@@ -1175,6 +1200,17 @@ pub async fn download_audio_task(
             thumbnail_url,
             source_url,
         } => {
+            let rules = load_station_rules(&pool).await;
+            if rules.matching_blocked_keyword(&[&title, &artist]).is_some() {
+                let _ = sqlx::query(
+                    "UPDATE music_requests SET status = 'rejected', source_url = NULL, reject_reason = 'Blocked by station content filter.' WHERE id = ? AND status != 'playing'",
+                )
+                .bind(request_id)
+                .execute(&pool)
+                .await;
+                let _ = events.send(AppEvent::QueueUpdated);
+                return;
+            }
             if let Err(err) = sqlx::query(
                 "UPDATE music_requests SET source_url = ?, title = ?, artist = ?, thumbnail_url = ?, duration_seconds = 0 WHERE id = ? AND status != 'rejected'",
             )
@@ -1201,6 +1237,20 @@ pub async fn download_audio_task(
             has_embedded_cover,
             webpage_url,
         } => {
+            // Re-verify the request wasn't rejected/deleted while downloading BEFORE registering in media_library.
+            let live_status: Option<String> =
+                sqlx::query_scalar("SELECT status FROM music_requests WHERE id = ?")
+                    .bind(request_id)
+                    .fetch_optional(&pool)
+                    .await
+                    .ok()
+                    .flatten();
+            if matches!(live_status.as_deref(), None | Some("rejected")) {
+                let _ = fs::remove_file(&mp3_path);
+                info!("Discarded finished download for already-rejected/deleted request {request_id}.");
+                return;
+            }
+
             let rules = load_station_rules(&pool).await;
             let filter_rejection = if rules.matching_blocked_keyword(&[&title, &artist]).is_some() {
                 Some("Blocked by station content filter.".to_string())
@@ -1240,7 +1290,7 @@ pub async fn download_audio_task(
                 Some(query.as_str())
             };
 
-            let (final_path_str, final_lufs, library_id) =
+            let (final_path_str, final_lufs, library_id, was_dedup) =
                 match crate::database::library::register_or_dedup_media(
                     &pool,
                     &title,
@@ -1254,10 +1304,15 @@ pub async fn download_audio_task(
                 )
                 .await
                 {
-                    Ok(reg) => (reg.mp3_path, reg.loudness_lufs, Some(reg.library_id)),
+                    Ok(reg) => (
+                        reg.mp3_path,
+                        reg.loudness_lufs,
+                        Some(reg.library_id),
+                        reg.reused_existing,
+                    ),
                     Err(err) => {
                         warn!("Media library registration failed for request {request_id}: {err}");
-                        (mp3_path.to_string_lossy().into_owned(), loudness_lufs, None)
+                        (mp3_path.to_string_lossy().into_owned(), loudness_lufs, None, false)
                     }
                 };
 
@@ -1276,7 +1331,16 @@ pub async fn download_audio_task(
             .await
             {
                 Ok(res) if res.rows_affected() == 0 => {
-                    // Request was deleted or rejected while downloading — remove MP3 only if unreferenced.
+                    // Request was deleted/rejected right during registration — remove any freshly
+                    // created library row so the MP3 is no longer pinned by media_library.
+                    if !was_dedup {
+                        if let Some(lib_id) = library_id {
+                            let _ = sqlx::query("DELETE FROM media_library WHERE id = ?")
+                                .bind(lib_id)
+                                .execute(&pool)
+                                .await;
+                        }
+                    }
                     crate::database::library::remove_mp3_if_unreferenced(
                         &pool,
                         &final_path_str,
@@ -1394,6 +1458,10 @@ mod tests {
             "  --batch-file /etc/passwd",
             "--exec calc.exe",
             "file:///etc/passwd",
+            // Multi-byte UTF-8 around byte offsets 7/8 must never panic
+            "aaaaaaaé://evil.example/x",
+            "aaaaaaé://evil.example/x",
+            "a🎵🎵://evil.example/x",
             "file:/etc/passwd",
             "ftp://example.com/audio.mp3",
             "javascript:alert(1)",

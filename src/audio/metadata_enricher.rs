@@ -402,26 +402,64 @@ pub async fn apply_enriched_metadata(
         return Ok(false);
     }
 
-    sqlx::query(
-        "UPDATE music_requests SET title = ?, artist = ?, thumbnail_url = ? WHERE id = ? AND status != 'rejected'",
-    )
-    .bind(next_title)
-    .bind(next_artist)
-    .bind(next_thumb)
-    .bind(current.request_id)
-    .execute(pool)
-    .await?;
-
-    if let Some(lib_id) = current.library_id {
-        let _ = sqlx::query(
-            "UPDATE media_library SET title = ?, artist = ?, thumbnail_url = ? WHERE id = ?",
+    let res = if force_overwrite {
+        sqlx::query(
+            "UPDATE music_requests SET title = ?, artist = ?, thumbnail_url = ? WHERE id = ? AND status != 'rejected'",
         )
         .bind(next_title)
         .bind(next_artist)
         .bind(next_thumb)
-        .bind(lib_id)
+        .bind(current.request_id)
         .execute(pool)
-        .await;
+        .await?
+    } else {
+        // Optimistic concurrency guard: do not clobber manual edits made while enrichment ran.
+        sqlx::query(
+            "UPDATE music_requests \
+             SET title = ?, artist = ?, thumbnail_url = ? \
+             WHERE id = ? AND status != 'rejected' \
+               AND title = ? AND COALESCE(artist, '') = ? AND COALESCE(thumbnail_url, '') = ?",
+        )
+        .bind(next_title)
+        .bind(next_artist)
+        .bind(next_thumb)
+        .bind(current.request_id)
+        .bind(current.title)
+        .bind(current.artist)
+        .bind(current.thumbnail_url)
+        .execute(pool)
+        .await?
+    };
+
+    if res.rows_affected() == 0 {
+        return Ok(false);
+    }
+
+    if let Some(lib_id) = current.library_id {
+        if force_overwrite {
+            let _ = sqlx::query(
+                "UPDATE media_library SET title = ?, artist = ?, thumbnail_url = ? WHERE id = ?",
+            )
+            .bind(next_title)
+            .bind(next_artist)
+            .bind(next_thumb)
+            .bind(lib_id)
+            .execute(pool)
+            .await;
+        } else {
+            // Only fill blank/generic fields on shared media_library rows; never overwrite existing metadata.
+            let _ = sqlx::query(
+                "UPDATE media_library \
+                 SET artist = CASE WHEN TRIM(COALESCE(artist, '')) IN ('', 'Unknown Artist', 'Unknown', 'Spotify Download') THEN ? ELSE artist END, \
+                     thumbnail_url = CASE WHEN TRIM(COALESCE(thumbnail_url, '')) = '' THEN ? ELSE thumbnail_url END \
+                 WHERE id = ?",
+            )
+            .bind(next_artist)
+            .bind(next_thumb)
+            .bind(lib_id)
+            .execute(pool)
+            .await;
+        }
     }
 
     Ok(true)
