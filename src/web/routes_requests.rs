@@ -26,8 +26,8 @@ use tokio_util::io::ReaderStream;
 use tracing::warn;
 
 use crate::audio::downloader::{
-    download_audio_task, extract_media_url, search_media_preview_async, validate_download_query,
-    SearchPreviewItem,
+    download_audio_task, extract_media_url, resolve_playlist_async, search_media_preview_async,
+    validate_download_query, SearchPreviewItem,
 };
 use crate::audio::loudness::measure_loudness_lufs_async;
 use crate::audio::mixer::MixerConfig;
@@ -115,6 +115,7 @@ pub fn router() -> Router<Arc<AppState>> {
             "/admin/api/library/:library_id",
             delete(admin_delete_library_item),
         )
+        .route("/admin/api/playlists/import", post(admin_import_playlist))
 }
 
 #[derive(Deserialize)]
@@ -178,6 +179,13 @@ struct AdminLibraryQuery {
 struct QueueLibraryPayload {
     #[serde(default)]
     play_next: bool,
+}
+
+#[derive(Deserialize)]
+struct PlaylistImportPayload {
+    url: String,
+    max_tracks: Option<usize>,
+    auto_approve: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -3248,6 +3256,159 @@ async fn admin_delete_library_item(
     })))
 }
 
+async fn admin_import_playlist(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Json(payload): Json<PlaylistImportPayload>,
+) -> Result<Json<Value>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let user = state
+        .require_permission(&headers, peer, "manage_requests")
+        .await?;
+    let ip = get_client_ip(peer, &headers);
+
+    let raw_url = payload.url.trim();
+    if raw_url.is_empty() {
+        return Err(ApiError::bad_request("Playlist URL is required"));
+    }
+    let max_tracks = payload.max_tracks.unwrap_or(20).clamp(1, 50);
+    let auto_approve = payload.auto_approve.unwrap_or(true);
+    let status_val = if auto_approve { "approved" } else { "pending" };
+
+    let timeout = std::time::Duration::from_secs(state.config.download_timeout_secs.clamp(15, 180));
+    let entries = resolve_playlist_async(
+        raw_url,
+        &state.config.ytdlp_path,
+        &state.config.spotdl_path,
+        &state.config.downloader_proxies,
+        max_tracks,
+        timeout,
+    )
+    .await
+    .map_err(ApiError::bad_request)?;
+
+    let rules = load_station_rules(&state.db).await;
+    let mut queued_ids = Vec::new();
+    let mut to_download: Vec<(i64, String)> = Vec::new();
+    let mut reused_from_library = 0usize;
+    let mut skipped_filtered = 0usize;
+
+    for entry in &entries {
+        if rules
+            .matching_blocked_keyword(&[&entry.title, &entry.artist])
+            .is_some()
+            || rules.exceeds_max_duration(entry.duration_seconds)
+        {
+            skipped_filtered += 1;
+            continue;
+        }
+
+        if let Ok(Some(cached)) = find_library_by_source_url(&state.db, &entry.url).await {
+            let res = sqlx::query(
+                "INSERT INTO music_requests \
+                 (user_id, title, artist, mp3_path, duration_seconds, status, source_type, \
+                  reviewed_by, reviewed_at, thumbnail_url, loudness_lufs, library_id) \
+                 VALUES (?, ?, ?, ?, ?, ?, 'text_request', ?, datetime('now'), ?, ?, ?)",
+            )
+            .bind(user.id)
+            .bind(&cached.title)
+            .bind(&cached.artist)
+            .bind(&cached.mp3_path)
+            .bind(cached.duration_seconds)
+            .bind(status_val)
+            .bind(user.id)
+            .bind(&cached.thumbnail_url)
+            .bind(cached.loudness_lufs)
+            .bind(cached.id)
+            .execute(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+            queued_ids.push(res.last_insert_rowid());
+            reused_from_library += 1;
+        } else {
+            let res = sqlx::query(
+                "INSERT INTO music_requests \
+                 (user_id, title, artist, duration_seconds, status, source_type, \
+                  reviewed_by, reviewed_at, thumbnail_url) \
+                 VALUES (?, ?, ?, ?, ?, 'text_request', ?, datetime('now'), ?)",
+            )
+            .bind(user.id)
+            .bind(&entry.title)
+            .bind(&entry.artist)
+            .bind(entry.duration_seconds)
+            .bind(status_val)
+            .bind(user.id)
+            .bind(&entry.thumbnail_url)
+            .execute(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+            let req_id = res.last_insert_rowid();
+            queued_ids.push(req_id);
+            to_download.push((req_id, entry.url.clone()));
+        }
+    }
+
+    if !to_download.is_empty() {
+        let state_bg = Arc::clone(&state);
+        let uid = Some(user.id);
+        let ip_bg = ip.clone();
+        tokio::spawn(async move {
+            for (req_id, track_url) in to_download {
+                // Wait cleanly if download slots are busy before starting next track in batch
+                let guard = loop {
+                    if let Some(g) = state_bg.try_reserve_download_slot() {
+                        break g;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                };
+                download_audio_task(
+                    state_bg.db.clone(),
+                    state_bg.config.clone(),
+                    track_url,
+                    req_id,
+                    uid,
+                    ip_bg.clone(),
+                    Arc::clone(&state_bg.download_semaphore),
+                    guard,
+                    state_bg.events.clone(),
+                )
+                .await;
+            }
+        });
+    }
+
+    let detail = format!(
+        "Imported playlist ({} resolved, {} queued, {} library cache hits, {} filtered)",
+        entries.len(),
+        queued_ids.len(),
+        reused_from_library,
+        skipped_filtered
+    );
+    let _ = add_audit_log(
+        &state.db,
+        Some(user.id),
+        "import_playlist",
+        Some(&detail),
+        Some(&ip),
+        Some("media"),
+        Some("POST"),
+        Some("/admin/api/playlists/import"),
+        None,
+    )
+    .await;
+
+    state.emit_event(AppEvent::QueueUpdated);
+    Ok(Json(json!({
+        "status": "success",
+        "resolved": entries.len(),
+        "queued": queued_ids.len(),
+        "reused_from_library": reused_from_library,
+        "skipped_filtered": skipped_filtered,
+        "request_ids": queued_ids,
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5318,5 +5479,88 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(new_status, "played");
+    }
+
+    #[tokio::test]
+    async fn playlist_import_enforces_rbac_and_url_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::load();
+        cfg.static_dir = dir.path().join("static");
+        cfg.templates_dir = dir.path().join("templates");
+
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+        seed_super_admin(&pool, "admin", "hash").await.unwrap();
+
+        let admin_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let guest_id: i64 = sqlx::query(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('guest_pl', '', 'guest', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        let admin_tok = generate_session_token(&pool, admin_id, "unknown", 30)
+            .await
+            .unwrap();
+        let guest_tok = generate_session_token(&pool, guest_id, "unknown", 30)
+            .await
+            .unwrap();
+
+        let vban = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        let player = AudioPlayer::new(
+            Arc::clone(&vban),
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            6980,
+            vec![],
+        );
+        let state = Arc::new(AppState::new(cfg, pool.clone(), vban, player));
+        let app = create_application(state);
+
+        // Guest forbidden
+        let g_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/api/playlists/import")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={guest_tok}"))
+                    .body(Body::from(
+                        r#"{"url":"https://www.youtube.com/playlist?list=PL123"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(g_res.status(), StatusCode::FORBIDDEN);
+
+        // Disallowed host & CLI flag injection rejected with 400
+        for bad in ["https://evil.example/playlist", "--exec calc", "plain search"] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/admin/api/playlists/import")
+                        .header(header::HOST, "localhost")
+                        .header(header::ORIGIN, "http://localhost")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::COOKIE, format!("session_token={admin_tok}"))
+                        .body(Body::from(json!({ "url": bad }).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "expected 400 for {bad}");
+        }
     }
 }

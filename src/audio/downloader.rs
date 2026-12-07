@@ -351,6 +351,181 @@ fn build_ytdlp_search_cmd(
     cmd
 }
 
+fn build_ytdlp_playlist_cmd(
+    ytdlp_bin: &str,
+    url: &str,
+    max_items: usize,
+    proxy: Option<&str>,
+) -> Command {
+    let limit = max_items.clamp(1, 50).to_string();
+    let mut cmd = Command::new(ytdlp_bin);
+    cmd.args([
+        "--flat-playlist",
+        "--yes-playlist",
+        "--dump-json",
+        "--no-download",
+        "--playlist-end",
+        &limit,
+        "--quiet",
+        "--no-warnings",
+        "--ignore-errors",
+        "--socket-timeout",
+        "20",
+    ]);
+    if let Some(p) = proxy {
+        cmd.args(["--proxy", p]);
+    }
+    cmd.arg("--").arg(url);
+    cmd
+}
+
+/// Parse a `spotdl save --save-file` JSON array into bounded `SearchPreviewItem` entries.
+pub fn parse_spotdl_save_json(raw: &[u8], limit: usize) -> Vec<SearchPreviewItem> {
+    let clamped = limit.clamp(1, 50);
+    let Ok(Value::Array(entries)) = serde_json::from_slice::<Value>(raw) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(entries.len().min(clamped));
+    for item in entries {
+        if out.len() >= clamped {
+            break;
+        }
+        let Some(url) = item
+            .get("url")
+            .and_then(|v| v.as_str())
+            .and_then(|u| validate_media_url(u).ok())
+        else {
+            continue;
+        };
+        let title = sanitize_metadata_value(item.get("name").and_then(|v| v.as_str()), 200);
+        if title.is_empty() {
+            continue;
+        }
+        let artist_raw = item
+            .get("artists")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .or_else(|| item.get("artist").and_then(|v| v.as_str()).map(String::from))
+            .unwrap_or_default();
+        let artist = {
+            let clean = sanitize_metadata_value(Some(&artist_raw), 200);
+            if clean.is_empty() {
+                "Unknown Artist".to_string()
+            } else {
+                clean
+            }
+        };
+        let duration_seconds = item
+            .get("duration")
+            .and_then(|v| v.as_f64())
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .unwrap_or(0.0);
+        let thumbnail_url = sanitize_http_thumbnail(item.get("cover_url").and_then(|v| v.as_str()));
+
+        out.push(SearchPreviewItem {
+            title,
+            artist,
+            duration_seconds,
+            thumbnail_url,
+            url,
+        });
+    }
+    out
+}
+
+/// Resolve a YouTube, SoundCloud, Bandcamp, or Spotify playlist URL into up to `max_items`
+/// individual track entries without downloading audio yet.
+pub async fn resolve_playlist_async(
+    raw_url: &str,
+    ytdlp_path: &str,
+    spotdl_path: &str,
+    proxies: &[String],
+    max_items: usize,
+    timeout: Duration,
+) -> Result<Vec<SearchPreviewItem>, String> {
+    let clamped = max_items.clamp(1, 50);
+    match validate_download_query(raw_url)? {
+        ValidatedQuery::Search(_) => {
+            Err("Playlist import requires a valid YouTube, Spotify, or SoundCloud URL.".to_string())
+        }
+        ValidatedQuery::MediaUrl(url) => {
+            let ytdlp_bin = if ytdlp_path.is_empty() {
+                "yt-dlp"
+            } else {
+                ytdlp_path
+            };
+            let mut last_error = "Playlist resolution failed.".to_string();
+            for proxy in proxy_attempts(proxies) {
+                let cmd = build_ytdlp_playlist_cmd(ytdlp_bin, &url, clamped, proxy);
+                match run_command_with_timeout(cmd, timeout, "yt-dlp playlist").await {
+                    Ok(out) if out.status.success() => {
+                        let items = parse_ytdlp_search_lines(&out.stdout, clamped);
+                        if !items.is_empty() {
+                            return Ok(items);
+                        }
+                        last_error = "No playable tracks found in playlist.".to_string();
+                    }
+                    Ok(out) => {
+                        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        last_error = if err.is_empty() {
+                            format!("yt-dlp exited with {}", out.status)
+                        } else {
+                            err
+                        };
+                    }
+                    Err(err) => last_error = err,
+                }
+            }
+            Err(last_error)
+        }
+        ValidatedQuery::SpotifyUrl(url) => {
+            let spotdl_bin = if spotdl_path.is_empty() {
+                "spotdl"
+            } else {
+                spotdl_path
+            };
+            let tmp_dir = tempfile::tempdir()
+                .map_err(|e| format!("Failed creating temp dir for Spotify playlist: {e}"))?;
+            let save_file = tmp_dir.path().join("playlist.spotdl");
+            let mut last_error = "Spotify playlist resolution failed.".to_string();
+            for proxy in proxy_attempts(proxies) {
+                let mut cmd = Command::new(spotdl_bin);
+                cmd.arg("save").arg("--save-file").arg(&save_file);
+                if let Some(p) = proxy {
+                    cmd.args(["--proxy", p]);
+                }
+                cmd.arg("--").arg(&url);
+                match run_command_with_timeout(cmd, timeout, "spotdl playlist save").await {
+                    Ok(out) if out.status.success() && save_file.is_file() => {
+                        if let Ok(bytes) = fs::read(&save_file) {
+                            let items = parse_spotdl_save_json(&bytes, clamped);
+                            if !items.is_empty() {
+                                return Ok(items);
+                            }
+                        }
+                        last_error = "Spotify playlist contained no tracks.".to_string();
+                    }
+                    Ok(out) => {
+                        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        last_error = if err.is_empty() {
+                            format!("spotdl exited with {}", out.status)
+                        } else {
+                            err
+                        };
+                    }
+                    Err(err) => last_error = err,
+                }
+            }
+            Err(last_error)
+        }
+    }
+}
+
 fn sanitize_http_thumbnail(raw: Option<&str>) -> String {
     raw.map(str::trim)
         .filter(|s| {
@@ -1311,6 +1486,37 @@ mod tests {
                 "https://www.youtube.com/watch?v=abc".to_string()
             ]
         );
+
+        let pl_cmd = build_ytdlp_playlist_cmd(
+            "yt-dlp",
+            "https://www.youtube.com/playlist?list=PL123",
+            15,
+            None,
+        );
+        let pl_args: Vec<_> = pl_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(pl_args.contains(&"--yes-playlist".to_string()));
+        assert!(pl_args.contains(&"15".to_string()));
+        assert_eq!(
+            &pl_args[pl_args.len() - 2..],
+            &[
+                "--".to_string(),
+                "https://www.youtube.com/playlist?list=PL123".to_string()
+            ]
+        );
+
+        let spotdl_json = br#"[
+            {"name":"Track A","artists":["Artist 1","Artist 2"],"url":"https://open.spotify.com/track/abc123","duration":185,"cover_url":"https://i.scdn.co/image/a.jpg"},
+            {"name":"Bad URL","artists":["X"],"url":"https://evil.example/track/1","duration":100},
+            {"name":"Track B","artists":["Solo"],"url":"https://open.spotify.com/track/def456","duration":200}
+        ]"#;
+        let parsed = parse_spotdl_save_json(spotdl_json, 2);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].title, "Track A");
+        assert_eq!(parsed[0].artist, "Artist 1, Artist 2");
+        assert_eq!(parsed[1].title, "Track B");
 
         let search = build_ytdlp_search_cmd("yt-dlp", "ytsearch5:daft punk", false, None);
         let search_args: Vec<_> = search

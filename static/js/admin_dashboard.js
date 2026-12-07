@@ -810,6 +810,39 @@
         libraryRefreshBtn.addEventListener('click', fetchLibrary);
     }
 
+    const playlistImportForm = document.getElementById('playlist-import-form');
+    if (playlistImportForm) {
+        playlistImportForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const urlEl = document.getElementById('pl-url');
+            const maxEl = document.getElementById('pl-max-tracks');
+            const autoEl = document.getElementById('pl-auto-approve');
+            const submitBtn = document.getElementById('btn-import-playlist');
+            if (!urlEl || !urlEl.value.trim()) return;
+            if (submitBtn) {
+                submitBtn.disabled = true;
+                submitBtn.textContent = '⏳ Importing...';
+            }
+            try {
+                const res = await fetchAPI('/admin/api/playlists/import', 'POST', {
+                    url: urlEl.value.trim(),
+                    max_tracks: parseInt((maxEl && maxEl.value) || '15', 10),
+                    auto_approve: Boolean(autoEl && autoEl.checked)
+                });
+                urlEl.value = '';
+                showToast(`Queued ${res.queued} tracks (${res.reused_from_library} from library, ${res.skipped_filtered} filtered)`);
+                fetchQueue();
+            } catch (err) {
+                showToast(err.message, 'error');
+            } finally {
+                if (submitBtn) {
+                    submitBtn.disabled = false;
+                    submitBtn.textContent = '📥 Import Playlist';
+                }
+            }
+        });
+    }
+
     const librarySearchInput = document.getElementById('library-search-input');
     if (librarySearchInput) {
         let libSearchTimer = null;
