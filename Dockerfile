@@ -1,4 +1,4 @@
-# Multi-stage production build for KlangDeck / VBAN-Bridge
+# Multi-stage production build for KlangDeck
 FROM rust:1-bookworm AS builder
 
 WORKDIR /build
@@ -31,7 +31,7 @@ RUN useradd --system --create-home --home-dir /app --shell /usr/sbin/nologin kla
 
 WORKDIR /app
 
-COPY --from=builder /build/target/release/vban-bridge /usr/local/bin/klangdeck
+COPY --from=builder /build/target/release/klangdeck /usr/local/bin/klangdeck
 COPY templates ./templates
 COPY static ./static
 COPY .env.example ./.env.example

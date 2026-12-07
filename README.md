@@ -1,4 +1,4 @@
-# KlangDeck (VBAN-Bridge)
+# KlangDeck
 
 A self-hosted Rust/Axum music request jukebox, live DJ microphone console, and VBAN UDP audio router with SQLite persistence, broadcast-grade audio processing, and zero-dependency client UI.
 
@@ -112,7 +112,7 @@ docker compose up -d --build
 cargo build --release --locked
 sudo useradd --system --home-dir /opt/klangdeck --shell /usr/sbin/nologin klangdeck
 sudo mkdir -p /opt/klangdeck/data /opt/klangdeck/uploads
-sudo cp target/release/vban-bridge /opt/klangdeck/klangdeck
+sudo cp target/release/klangdeck /opt/klangdeck/klangdeck
 sudo cp -r templates static .env.example /opt/klangdeck/
 sudo cp /opt/klangdeck/.env.example /opt/klangdeck/.env
 # Edit /opt/klangdeck/.env (set SUPER_ADMIN_PASSWORD and UPLOAD_BASE=/opt/klangdeck/uploads)

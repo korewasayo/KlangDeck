@@ -1,4 +1,4 @@
-//! KlangDeck / VBAN-Bridge Server Entry Point.
+//! KlangDeck Server Entry Point.
 //!
 //! Starts the SQLite database, seeds the super admin, launches the VBAN UDP
 //! routing engine, optionally spawns a Cloudflare Tunnel, and serves the Axum
@@ -25,7 +25,7 @@ use crate::vban_engine::VbanEngine;
 use crate::web::app::{create_application, AppState};
 
 #[derive(Parser, Debug)]
-#[command(name = "klangdeck", about = "VBAN-Bridge / KlangDeck Music Request System")]
+#[command(name = "klangdeck", about = "KlangDeck — Music Request Jukebox, Live DJ Console & VBAN Router")]
 struct CliArgs {
     /// Start Cloudflare Tunnel alongside the server
     #[arg(long)]

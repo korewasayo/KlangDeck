@@ -1,5 +1,5 @@
 [Unit]
-Description=KlangDeck / VBAN-Bridge Music Request & Audio Routing Server
+Description=KlangDeck Music Request & VBAN Audio Routing Server
 Documentation=https://github.com/AEVRSA/KlangDeck
 After=network-online.target
 Wants=network-online.target

@@ -90,7 +90,7 @@ impl AppConfig {
         let config_file = base_dir.join("vban_config.json");
 
         let data_dir = base_dir.join("data");
-        let database_path = data_dir.join("vban_bridge.db");
+        let database_path = resolve_database_path(&data_dir);
         let templates_dir = base_dir.join("templates");
         let static_dir = base_dir.join("static");
 
@@ -250,27 +250,36 @@ impl AppConfig {
     }
 }
 
-/// Resolve the project root directory.
-///
-/// Supports launching either from the repo root (`VBAN-bridge/`) or from `VBAN-bridge/rust/`.
-fn resolve_base_dir() -> PathBuf {
-    if let Ok(explicit) = env::var("VBAN_BASE_DIR") {
-        let p = PathBuf::from(explicit.trim());
-        if p.is_dir() {
-            return p;
+/// Resolve the SQLite database path: honors `DATABASE_PATH`, falls back to legacy
+/// `data/vban_bridge.db` if it exists without `data/klangdeck.db`, and defaults to `data/klangdeck.db`.
+fn resolve_database_path(data_dir: &Path) -> PathBuf {
+    if let Ok(explicit) = env::var("DATABASE_PATH") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
         }
     }
+    let preferred = data_dir.join("klangdeck.db");
+    let legacy = data_dir.join("vban_bridge.db");
+    if !preferred.exists() && legacy.exists() {
+        legacy
+    } else {
+        preferred
+    }
+}
 
-    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    // If running inside `<repo>/rust`, step up to `<repo>` when sibling markers exist.
-    if cwd.file_name().and_then(|n| n.to_str()) == Some("rust") {
-        if let Some(parent) = cwd.parent() {
-            if parent.join("templates").is_dir() || parent.join(".env").is_file() {
-                return parent.to_path_buf();
+/// Resolve the project root directory (honoring `KLANGDECK_BASE_DIR` or legacy `VBAN_BASE_DIR`).
+fn resolve_base_dir() -> PathBuf {
+    for key in ["KLANGDECK_BASE_DIR", "VBAN_BASE_DIR"] {
+        if let Ok(explicit) = env::var(key) {
+            let p = PathBuf::from(explicit.trim());
+            if p.is_dir() {
+                return p;
             }
         }
     }
-    cwd
+
+    env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
 fn env_string(key: &str, default: &str) -> String {
@@ -466,9 +475,6 @@ fn resolve_downloader_binary(env_key: &str, name: &str, base_dir: &Path) -> Stri
         base_dir.join("bin").join(&bin_name),
         base_dir.join(&venv_rel),
     ];
-    if let Some(parent) = base_dir.parent() {
-        candidates.push(parent.join("VBAN-bridge").join(&venv_rel));
-    }
 
     if cfg!(windows) {
         if let Ok(local_app_data) = env::var("LOCALAPPDATA") {
@@ -498,4 +504,29 @@ fn resolve_downloader_binary(env_key: &str, name: &str, base_dir: &Path) -> Stri
     }
 
     name.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_database_path_prefers_klangdeck_db_with_legacy_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        // Fresh data directory defaults to klangdeck.db
+        assert_eq!(
+            resolve_database_path(dir.path()),
+            dir.path().join("klangdeck.db")
+        );
+
+        // Existing legacy vban_bridge.db is preserved automatically
+        let legacy = dir.path().join("vban_bridge.db");
+        fs::write(&legacy, b"").unwrap();
+        assert_eq!(resolve_database_path(dir.path()), legacy);
+
+        // Once klangdeck.db exists, it takes precedence
+        let preferred = dir.path().join("klangdeck.db");
+        fs::write(&preferred, b"").unwrap();
+        assert_eq!(resolve_database_path(dir.path()), preferred);
+    }
 }

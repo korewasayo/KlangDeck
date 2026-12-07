@@ -991,6 +991,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "klangdeck"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64",
+ "bcrypt",
+ "chrono",
+ "clap",
+ "dotenvy",
+ "hex",
+ "infer",
+ "minijinja",
+ "rand",
+ "serde",
+ "serde_json",
+ "sha2",
+ "socket2 0.5.10",
+ "sqlx",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "which",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2291,37 +2322,6 @@ name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
-
-[[package]]
-name = "vban-bridge"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "base64",
- "bcrypt",
- "chrono",
- "clap",
- "dotenvy",
- "hex",
- "infer",
- "minijinja",
- "rand",
- "serde",
- "serde_json",
- "sha2",
- "socket2 0.5.10",
- "sqlx",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "tower",
- "tower-http",
- "tracing",
- "tracing-subscriber",
- "which",
-]
 
 [[package]]
 name = "vcpkg"

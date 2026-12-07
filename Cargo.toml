@@ -1,8 +1,8 @@
 [package]
-name = "vban-bridge"
+name = "klangdeck"
 version = "0.1.0"
 edition = "2021"
-description = "KlangDeck / VBAN-Bridge Music Request & VBAN Audio Routing Server"
+description = "KlangDeck — Self-Hosted Music Request Jukebox, Live DJ Console & VBAN Audio Router"
 
 [dependencies]
 # Async runtime & web stack
