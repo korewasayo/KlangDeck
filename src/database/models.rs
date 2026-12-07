@@ -121,6 +121,7 @@ const TABLES_SQL: &[&str] = &[
         reject_reason TEXT,
         is_looping INTEGER NOT NULL DEFAULT 0,
         thumbnail_url TEXT,
+        loudness_lufs REAL,
         FOREIGN KEY (user_id) REFERENCES users(id),
         FOREIGN KEY (reviewed_by) REFERENCES users(id)
     );
@@ -178,6 +179,7 @@ const MIGRATION_ALTERS: &[&str] = &[
     "ALTER TABLE access_links ADD COLUMN can_request INTEGER NOT NULL DEFAULT 1",
     "ALTER TABLE users ADD COLUMN source_link_id INTEGER",
     "ALTER TABLE music_requests ADD COLUMN duration_seconds REAL NOT NULL DEFAULT 0",
+    "ALTER TABLE music_requests ADD COLUMN loudness_lufs REAL",
 ];
 
 #[allow(dead_code)]

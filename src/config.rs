@@ -59,6 +59,8 @@ pub struct AppConfig {
     pub dj_sample_rate: u32,
     pub music_stream_name: String,
     pub music_dest_ips: Vec<String>,
+    pub loudness_normalize: bool,
+    pub loudness_target_lufs: f64,
 }
 
 impl AppConfig {
@@ -158,6 +160,9 @@ impl AppConfig {
             .filter(|s| !s.is_empty())
             .collect();
 
+        let loudness_normalize = env_bool("LOUDNESS_NORMALIZE", true);
+        let loudness_target_lufs = env_parse::<f64>("LOUDNESS_TARGET_LUFS", -14.0).clamp(-30.0, -5.0);
+
         Self {
             udp_ip,
             udp_port,
@@ -193,6 +198,8 @@ impl AppConfig {
             dj_sample_rate,
             music_stream_name,
             music_dest_ips,
+            loudness_normalize,
+            loudness_target_lufs,
         }
     }
 
@@ -246,6 +253,17 @@ fn env_parse<T: std::str::FromStr>(key: &str, default: T) -> T {
         .ok()
         .and_then(|v| v.trim().parse::<T>().ok())
         .unwrap_or(default)
+}
+
+fn env_bool(key: &str, default: bool) -> bool {
+    match env::var(key) {
+        Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => default,
+        },
+        Err(_) => default,
+    }
 }
 
 fn resolve_ffmpeg_binaries(base_dir: &Path) -> (String, String, String) {

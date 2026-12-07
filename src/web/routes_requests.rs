@@ -27,6 +27,7 @@ use tokio_util::io::ReaderStream;
 use tracing::warn;
 
 use crate::audio::downloader::{download_audio_task, extract_media_url, validate_download_query};
+use crate::audio::loudness::measure_loudness_lufs_async;
 use crate::audio::station::{advance_queue, StationAdvanceError};
 use crate::database::models::add_audit_log;
 use crate::security::auth::{check_user_link_quota, get_ban_status, LinkQuotaCheck};
@@ -125,12 +126,20 @@ struct AdminRequestItem {
     thumbnail_url: Option<String>,
     source_url: Option<String>,
     requested_by: Option<String>,
+    loudness_lufs: Option<f64>,
 }
 
 #[derive(FromRow)]
 struct AudioSourceRow {
     mp3_path: Option<String>,
     source_url: Option<String>,
+}
+
+#[derive(FromRow)]
+struct PlayableRequestRow {
+    mp3_path: Option<String>,
+    source_url: Option<String>,
+    loudness_lufs: Option<f64>,
 }
 
 async fn request_page(
@@ -426,6 +435,26 @@ async fn upload_request(
 
     state.emit_event(AppEvent::QueueUpdated);
 
+    // Analyze EBU R128 loudness asynchronously so the HTTP upload returns immediately.
+    let db_loudness = state.db.clone();
+    let ffmpeg_loudness = state.config.ffmpeg_path.clone();
+    let events_loudness = state.events.clone();
+    tokio::spawn(async move {
+        if let Some(lufs) = measure_loudness_lufs_async(&ffmpeg_loudness, &saved_path).await {
+            if sqlx::query(
+                "UPDATE music_requests SET loudness_lufs = ? WHERE id = ? AND status != 'rejected'",
+            )
+            .bind(lufs)
+            .bind(request_id)
+            .execute(&db_loudness)
+            .await
+            .is_ok()
+            {
+                let _ = events_loudness.send(AppEvent::QueueUpdated);
+            }
+        }
+    });
+
     Ok(Json(json!({
         "status": "success",
         "request_id": request_id,
@@ -563,7 +592,7 @@ async fn admin_get_requests(
             let rows = sqlx::query_as(
                 "SELECT r.id, r.title, r.artist, r.status, r.source_type, r.created_at, r.mp3_path, \
                         r.duration_seconds, r.is_looping, r.thumbnail_url, r.source_url, \
-                        u.username as requested_by \
+                        u.username as requested_by, r.loudness_lufs \
                  FROM music_requests r LEFT JOIN users u ON r.user_id = u.id \
                  WHERE r.status = ? ORDER BY r.created_at ASC, r.id ASC LIMIT ? OFFSET ?",
             )
@@ -583,7 +612,7 @@ async fn admin_get_requests(
             let rows = sqlx::query_as(
                 "SELECT r.id, r.title, r.artist, r.status, r.source_type, r.created_at, r.mp3_path, \
                         r.duration_seconds, r.is_looping, r.thumbnail_url, r.source_url, \
-                        u.username as requested_by \
+                        u.username as requested_by, r.loudness_lufs \
                  FROM music_requests r LEFT JOIN users u ON r.user_id = u.id \
                  ORDER BY r.created_at ASC, r.id ASC LIMIT ? OFFSET ?",
             )
@@ -711,8 +740,8 @@ async fn play_request(
         .await?;
 
     let _advance_guard = state.advance_lock.lock().await;
-    let req: Option<AudioSourceRow> =
-        sqlx::query_as("SELECT mp3_path, source_url FROM music_requests WHERE id = ?")
+    let req: Option<PlayableRequestRow> =
+        sqlx::query_as("SELECT mp3_path, source_url, loudness_lufs FROM music_requests WHERE id = ?")
             .bind(request_id)
             .fetch_optional(&state.db)
             .await
@@ -722,7 +751,7 @@ async fn play_request(
     let started = if let Some(ref url) = req.source_url.filter(|s| !s.is_empty()) {
         state.player.play_live(url)
     } else if let Some(ref path) = req.mp3_path.filter(|s| !s.is_empty()) {
-        state.player.play(path, 0.0)
+        state.player.play_with_loudness(path, 0.0, req.loudness_lufs)
     } else {
         false
     };

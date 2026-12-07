@@ -27,6 +27,7 @@ struct AdvanceCandidateRow {
     id: i64,
     mp3_path: Option<String>,
     source_url: Option<String>,
+    loudness_lufs: Option<f64>,
 }
 
 #[derive(Debug)]
@@ -87,7 +88,7 @@ pub async fn advance_queue(
     let max_attempts = if skip_broken { MAX_AUTO_SKIP_BROKEN } else { 1 };
     for _ in 0..max_attempts {
         let next_req: Option<AdvanceCandidateRow> = sqlx::query_as(
-            "SELECT id, mp3_path, source_url FROM music_requests WHERE status = 'approved' ORDER BY created_at ASC LIMIT 1",
+            "SELECT id, mp3_path, source_url, loudness_lufs FROM music_requests WHERE status = 'approved' ORDER BY created_at ASC LIMIT 1",
         )
         .fetch_optional(db)
         .await
@@ -103,7 +104,7 @@ pub async fn advance_queue(
         let started = if let Some(ref url) = next.source_url.filter(|s| !s.is_empty()) {
             player.play_live(url)
         } else if let Some(ref path) = next.mp3_path.filter(|s| !s.is_empty()) {
-            player.play(path, 0.0)
+            player.play_with_loudness(path, 0.0, next.loudness_lufs)
         } else {
             false
         };

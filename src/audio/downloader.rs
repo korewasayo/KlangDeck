@@ -829,19 +829,23 @@ pub async fn download_audio_task(
             has_embedded_cover,
         } => {
             let path_str = mp3_path.to_string_lossy().into_owned();
+            let loudness_lufs =
+                crate::audio::loudness::measure_loudness_lufs_async(&cfg.ffmpeg_path, &mp3_path)
+                    .await;
             let resolved_thumb = if thumbnail_url.is_empty() && has_embedded_cover {
                 format!("/admin/api/requests/{request_id}/cover")
             } else {
                 thumbnail_url
             };
             match sqlx::query(
-                "UPDATE music_requests SET mp3_path = ?, title = ?, artist = ?, thumbnail_url = ?, duration_seconds = ? WHERE id = ? AND status != 'rejected'",
+                "UPDATE music_requests SET mp3_path = ?, title = ?, artist = ?, thumbnail_url = ?, duration_seconds = ?, loudness_lufs = ? WHERE id = ? AND status != 'rejected'",
             )
             .bind(&path_str)
             .bind(&title)
             .bind(&artist)
             .bind(&resolved_thumb)
             .bind(duration_seconds)
+            .bind(loudness_lufs)
             .bind(request_id)
             .execute(&pool)
             .await

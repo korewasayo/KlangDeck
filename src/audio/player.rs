@@ -16,6 +16,10 @@ use tokio::sync::broadcast;
 use tracing::{error, info, warn};
 
 use crate::audio::downloader::extract_media_url;
+use crate::audio::loudness::{
+    apply_linear_gain_s16le, loudness_gain_linear, DEFAULT_TARGET_LUFS, MAX_TARGET_LUFS,
+    MIN_TARGET_LUFS,
+};
 use crate::security::file_validator::extract_mp3_metadata;
 use crate::vban_engine::{build_vban_header, VbanEngine};
 
@@ -84,6 +88,9 @@ pub struct PlayerStatus {
     pub duration: f64,
     pub elapsed: f64,
     pub current_file: Option<String>,
+    pub loudness_lufs: Option<f64>,
+    pub loudness_gain: f32,
+    pub loudness_normalize: bool,
 }
 
 struct PlayerInner {
@@ -98,6 +105,9 @@ struct PlayerInner {
     pause_started: Option<Instant>,
     total_paused: Duration,
     current_file: Option<String>,
+    current_loudness_lufs: Option<f64>,
+    loudness_normalize: bool,
+    loudness_target_lufs: f64,
     child: Option<Child>,
 }
 
@@ -115,6 +125,9 @@ impl Default for PlayerInner {
             pause_started: None,
             total_paused: Duration::ZERO,
             current_file: None,
+            current_loudness_lufs: None,
+            loudness_normalize: true,
+            loudness_target_lufs: DEFAULT_TARGET_LUFS,
             child: None,
         }
     }
@@ -182,6 +195,20 @@ impl AudioPlayer {
         self
     }
 
+    /// Configure EBU R128 loudness normalization defaults on startup.
+    pub fn with_loudness_normalization(self, enabled: bool, target_lufs: f64) -> Self {
+        self.set_loudness_normalization(enabled, target_lufs);
+        self
+    }
+
+    pub fn set_loudness_normalization(&self, enabled: bool, target_lufs: f64) {
+        let mut guard = self.inner.lock().expect("player lock poisoned");
+        guard.loudness_normalize = enabled;
+        if target_lufs.is_finite() {
+            guard.loudness_target_lufs = target_lufs.clamp(MIN_TARGET_LUFS, MAX_TARGET_LUFS);
+        }
+    }
+
     pub fn subscribe_finished(&self) -> broadcast::Receiver<PlaybackFinished> {
         self.finished_tx.subscribe()
     }
@@ -203,18 +230,28 @@ impl AudioPlayer {
     }
 
     pub fn play(&self, file_path: &str, start_time: f64) -> bool {
+        self.play_with_loudness(file_path, start_time, None)
+    }
+
+    pub fn play_with_loudness(
+        &self,
+        file_path: &str,
+        start_time: f64,
+        loudness_lufs: Option<f64>,
+    ) -> bool {
         let path = Path::new(file_path);
         if !path.exists() {
             error!("Audio file not found: {file_path}");
             return false;
         }
 
+        let prev_duration = self.inner.lock().expect("player lock poisoned").duration;
         self.stop();
 
         let duration = if start_time == 0.0 {
             extract_mp3_metadata(&self.ffprobe_path, path).duration
         } else {
-            self.inner.lock().expect("player lock poisoned").duration
+            prev_duration
         };
 
         let generation = {
@@ -228,6 +265,7 @@ impl AudioPlayer {
             guard.pause_started = None;
             guard.total_paused = Duration::ZERO;
             guard.current_file = Some(file_path.to_string());
+            guard.current_loudness_lufs = loudness_lufs;
             guard.is_playing = true;
             guard.generation
         };
@@ -289,6 +327,7 @@ impl AudioPlayer {
         guard.pause_started = None;
         guard.total_paused = Duration::ZERO;
         guard.current_file = None;
+        guard.current_loudness_lufs = None;
         if let Some(mut child) = guard.child.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -296,9 +335,13 @@ impl AudioPlayer {
     }
 
     pub fn seek(&self, target_time: f64) -> bool {
-        let (current_file, duration) = {
+        let (current_file, duration, current_loudness) = {
             let guard = self.inner.lock().expect("player lock poisoned");
-            (guard.current_file.clone(), guard.duration)
+            (
+                guard.current_file.clone(),
+                guard.duration,
+                guard.current_loudness_lufs,
+            )
         };
         let Some(file_path) = current_file else {
             return false;
@@ -306,7 +349,7 @@ impl AudioPlayer {
         if target_time < 0.0 || target_time > duration {
             return false;
         }
-        self.play(&file_path, target_time)
+        self.play_with_loudness(&file_path, target_time, current_loudness)
     }
 
     pub fn toggle_pause(&self) -> bool {
@@ -346,6 +389,16 @@ impl AudioPlayer {
     pub fn get_status(&self) -> PlayerStatus {
         let elapsed = self.get_elapsed();
         let guard = self.inner.lock().expect("player lock poisoned");
+        let loudness_lufs = if guard.is_playing {
+            guard.current_loudness_lufs
+        } else {
+            None
+        };
+        let loudness_gain = if guard.is_playing && guard.loudness_normalize {
+            loudness_gain_linear(guard.current_loudness_lufs, guard.loudness_target_lufs)
+        } else {
+            1.0
+        };
         PlayerStatus {
             is_playing: guard.is_playing,
             is_paused: guard.is_paused,
@@ -358,6 +411,9 @@ impl AudioPlayer {
             } else {
                 None
             },
+            loudness_lufs,
+            loudness_gain,
+            loudness_normalize: guard.loudness_normalize,
         }
     }
 
@@ -482,13 +538,19 @@ impl AudioPlayer {
             };
 
             // Re-check playback state in case stop/pause occurred while reading from ffmpeg.
-            let active_volume = loop {
-                let (still_playing, paused_now, vol_now) = {
+            let total_linear_gain = loop {
+                let (still_playing, paused_now, vol_now, norm_gain) = {
                     let guard = self.inner.lock().expect("player lock poisoned");
+                    let norm = if guard.loudness_normalize {
+                        loudness_gain_linear(guard.current_loudness_lufs, guard.loudness_target_lufs)
+                    } else {
+                        1.0
+                    };
                     (
                         guard.generation == generation && guard.is_playing,
                         guard.is_paused,
                         guard.volume,
+                        norm,
                     )
                 };
                 if !still_playing {
@@ -496,7 +558,7 @@ impl AudioPlayer {
                     return;
                 }
                 if !paused_now {
-                    break vol_now;
+                    break vol_now.clamp(0.0, 1.0).powi(2) * norm_gain;
                 }
                 pacer.reset();
                 std::thread::sleep(Duration::from_millis(20));
@@ -506,8 +568,8 @@ impl AudioPlayer {
                 pcm_buf[bytes_read..].fill(0);
             }
 
-            if (active_volume - 1.0).abs() > f32::EPSILON {
-                scale_pcm_s16le(&mut pcm_buf, active_volume);
+            if (total_linear_gain - 1.0).abs() > f32::EPSILON {
+                apply_linear_gain_s16le(&mut pcm_buf, total_linear_gain);
             }
 
             let wait = pacer.next_wait(Instant::now());
@@ -680,6 +742,11 @@ mod tests {
         assert_eq!(player.get_status().volume, 1.0);
         player.set_volume(-0.2);
         assert_eq!(player.get_status().volume, 0.0);
+
+        player.set_loudness_normalization(false, -16.0);
+        assert!(!player.get_status().loudness_normalize);
+        player.set_loudness_normalization(true, -14.0);
+        assert!(player.get_status().loudness_normalize);
     }
 
     #[test]

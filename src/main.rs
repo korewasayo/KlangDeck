@@ -93,7 +93,8 @@ async fn main() -> anyhow::Result<()> {
         cfg.vban_dest_port,
         cfg.downloader_proxies.clone(),
     )
-    .with_music_output(cfg.music_stream_name.clone(), cfg.music_dest_ips.clone());
+    .with_music_output(cfg.music_stream_name.clone(), cfg.music_dest_ips.clone())
+    .with_loudness_normalization(cfg.loudness_normalize, cfg.loudness_target_lufs);
 
     // Optional Cloudflare Tunnel
     if args.tunnel {
