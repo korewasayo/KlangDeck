@@ -185,6 +185,7 @@
             fetchStationRules();
         }
         if (tabId === 'library') fetchLibrary();
+        if (tabId === 'soundboard') fetchSoundboard();
         if (tabId === 'channels') fetchChannels();
         if (tabId === 'links') fetchLinks();
         if (tabId === 'invite') fetchInviteCodes();
@@ -834,6 +835,130 @@
                     await fetchAPI(`/admin/api/library/${id}`, 'DELETE');
                     showToast('Deleted from Media Library');
                     fetchLibrary();
+                }
+            } catch (err) {
+                showToast(err.message, 'error');
+            }
+        });
+    }
+
+    // ---- Soundboard & Jingles ----
+    async function fetchSoundboard() {
+        const grid = document.getElementById('soundboard-pads');
+        if (!grid) return;
+        try {
+            const clips = await fetchAPI('/api/soundboard');
+            if (!Array.isArray(clips) || clips.length === 0) {
+                const empty = document.createElement('p');
+                empty.style.color = 'var(--text-secondary)';
+                empty.textContent = 'No soundboard clips uploaded yet. Upload a short MP3 jingle above.';
+                grid.replaceChildren(empty);
+                return;
+            }
+            const frag = document.createDocumentFragment();
+            clips.forEach(clip => {
+                const card = document.createElement('div');
+                card.className = 'card';
+                card.style.backgroundColor = 'var(--bg-element)';
+                card.style.padding = '12px';
+                card.style.margin = '0';
+                card.style.display = 'flex';
+                card.style.flexDirection = 'column';
+                card.style.gap = '8px';
+
+                const triggerBtn = document.createElement('button');
+                triggerBtn.type = 'button';
+                triggerBtn.className = 'btn btn-primary';
+                triggerBtn.style.width = '100%';
+                triggerBtn.dataset.sbAction = 'trigger';
+                triggerBtn.dataset.sbId = String(clip.id);
+                triggerBtn.textContent = `${clip.emoji || '🔊'} ${clip.name || 'Clip'}`;
+
+                const footer = document.createElement('div');
+                footer.style.display = 'flex';
+                footer.style.justifyContent = 'space-between';
+                footer.style.alignItems = 'center';
+                footer.style.fontSize = '0.8rem';
+                footer.style.color = 'var(--text-secondary)';
+
+                const metaSpan = document.createElement('span');
+                const dur = Number(clip.duration_seconds) > 0 ? `${Number(clip.duration_seconds).toFixed(1)}s` : '-';
+                metaSpan.textContent = `${dur} · ${Math.round((Number(clip.gain) || 1) * 100)}%`;
+
+                const delBtn = createButton('btn btn-danger btn-sm', '🗑️', {
+                    sbAction: 'delete',
+                    sbId: clip.id
+                });
+                footer.append(metaSpan, delBtn);
+
+                card.append(triggerBtn, footer);
+                frag.appendChild(card);
+            });
+            grid.replaceChildren(frag);
+        } catch (err) {
+            console.error('Failed to load soundboard', err);
+        }
+    }
+
+    const sbForm = document.getElementById('soundboard-upload-form');
+    if (sbForm) {
+        sbForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const fileInput = document.getElementById('sb-file');
+            if (!fileInput || !fileInput.files || !fileInput.files[0]) {
+                showToast('Select an MP3 file first', 'error');
+                return;
+            }
+            const fd = new FormData();
+            fd.append('name', document.getElementById('sb-name').value.trim());
+            fd.append('emoji', document.getElementById('sb-emoji').value.trim());
+            fd.append('gain', document.getElementById('sb-gain').value);
+            fd.append('file', fileInput.files[0]);
+            try {
+                const res = await fetch('/api/soundboard', { method: 'POST', body: fd });
+                if (!res.ok) {
+                    const errData = await res.json().catch(() => ({}));
+                    throw new Error(errData.detail || 'Upload failed');
+                }
+                sbForm.reset();
+                showToast('Soundboard clip uploaded');
+                fetchSoundboard();
+            } catch (err) {
+                showToast(err.message, 'error');
+            }
+        });
+    }
+
+    const sbRefreshBtn = document.getElementById('btn-refresh-soundboard');
+    if (sbRefreshBtn) sbRefreshBtn.addEventListener('click', fetchSoundboard);
+
+    const sbStopBtn = document.getElementById('btn-stop-soundboard');
+    if (sbStopBtn) {
+        sbStopBtn.addEventListener('click', async () => {
+            try {
+                await fetchAPI('/api/soundboard/stop', 'POST');
+                showToast('Stopped all soundboard SFX');
+            } catch (err) {
+                showToast(err.message, 'error');
+            }
+        });
+    }
+
+    const sbGrid = document.getElementById('soundboard-pads');
+    if (sbGrid) {
+        sbGrid.addEventListener('click', async (e) => {
+            const btn = e.target.closest('button[data-sb-action]');
+            if (!btn) return;
+            const id = btn.dataset.sbId;
+            const action = btn.dataset.sbAction;
+            try {
+                if (action === 'trigger') {
+                    await fetchAPI(`/api/soundboard/${encodeURIComponent(id)}/trigger`, 'POST', {});
+                } else if (action === 'delete') {
+                    if (!confirm('Delete this soundboard clip?')) return;
+                    await fetchAPI(`/api/soundboard/${encodeURIComponent(id)}`, 'DELETE');
+                    showToast('Soundboard clip deleted');
+                    fetchSoundboard();
                 }
             } catch (err) {
                 showToast(err.message, 'error');

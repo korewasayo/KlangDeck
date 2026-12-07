@@ -341,8 +341,70 @@
         canvasCtx.stroke();
     }
 
-    window.addEventListener('load', clearCanvas);
+    window.addEventListener('load', () => {
+        clearCanvas();
+        loadDjSoundboard();
+    });
     window.addEventListener('resize', () => {
         if (!isStreaming) clearCanvas();
     });
+
+    // ---- Live DJ Soundboard Pads ----
+    const djSoundboardEl = document.getElementById('dj-soundboard-pads');
+    const btnDjStopSfx = document.getElementById('btn-dj-stop-sfx');
+
+    async function loadDjSoundboard() {
+        if (!djSoundboardEl) return;
+        try {
+            const res = await fetch('/api/soundboard');
+            if (!res.ok) return;
+            const clips = await res.json();
+            if (!Array.isArray(clips) || clips.length === 0) {
+                const msg = document.createElement('span');
+                msg.style.color = 'var(--text-secondary)';
+                msg.style.fontSize = '0.9rem';
+                msg.textContent = 'No soundboard clips uploaded yet (upload them in Admin Dashboard → Soundboard).';
+                djSoundboardEl.replaceChildren(msg);
+                return;
+            }
+            const frag = document.createDocumentFragment();
+            clips.forEach((clip) => {
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'btn btn-secondary btn-sm';
+                btn.dataset.clipId = String(clip.id);
+                btn.textContent = `${clip.emoji || '🔊'} ${clip.name || 'Clip'}`;
+                frag.appendChild(btn);
+            });
+            djSoundboardEl.replaceChildren(frag);
+        } catch (_) {}
+    }
+
+    if (djSoundboardEl) {
+        djSoundboardEl.addEventListener('click', async (e) => {
+            const btn = e.target.closest('button[data-clip-id]');
+            if (!btn) return;
+            try {
+                const res = await fetch(`/api/soundboard/${encodeURIComponent(btn.dataset.clipId)}/trigger`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: '{}'
+                });
+                if (!res.ok) {
+                    const data = await res.json().catch(() => ({}));
+                    showError(data.detail || 'Failed to trigger soundboard clip.');
+                }
+            } catch (_) {
+                showError('Failed to trigger soundboard clip.');
+            }
+        });
+    }
+
+    if (btnDjStopSfx) {
+        btnDjStopSfx.addEventListener('click', async () => {
+            try {
+                await fetch('/api/soundboard/stop', { method: 'POST' });
+            } catch (_) {}
+        });
+    }
 })();

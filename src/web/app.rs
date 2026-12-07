@@ -31,7 +31,8 @@ use crate::security::rbac::{
 use crate::security::tokens::get_session_user;
 use crate::vban_engine::VbanEngine;
 use crate::web::{
-    routes_admin, routes_auth, routes_dj, routes_links, routes_requests, routes_vban,
+    routes_admin, routes_auth, routes_dj, routes_links, routes_requests, routes_soundboard,
+    routes_vban,
 };
 
 /// Real-time notification signals fanned out to connected SSE clients.
@@ -357,6 +358,7 @@ pub fn create_application(state: Arc<AppState>) -> Router {
         .merge(routes_links::router())
         .merge(routes_vban::router())
         .merge(routes_requests::router())
+        .merge(routes_soundboard::router())
         .merge(routes_dj::router());
 
     if favicon_path.is_file() {

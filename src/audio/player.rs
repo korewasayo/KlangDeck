@@ -1317,6 +1317,108 @@ impl AudioPlayer {
             let _ = self.events_tx.send(PlaybackEvent::Finished { generation });
         }
     }
+
+    /// Decode a local audio file (capped at 30 seconds) into stereo 48 kHz `s16le` samples
+    /// and trigger it on the Soundboard/Jingles overlay bus.
+    ///
+    /// - If music is actively playing (and not paused), mixes smoothly into the live `AudioMixer`.
+    /// - If the music player is idle, streams the jingle directly to active music VBAN targets
+    ///   using a monotonic `VbanPacer`.
+    pub fn trigger_soundboard_file(&self, file_path: &Path, gain: f32) -> Result<usize, String> {
+        if !file_path.is_file() {
+            return Err("Soundboard clip file not found".to_string());
+        }
+
+        let output = Command::new(&self.ffmpeg_path)
+            .args(["-hide_banner", "-loglevel", "error", "-i"])
+            .arg(file_path)
+            .args([
+                "-t",
+                "30",
+                "-f",
+                "s16le",
+                "-acodec",
+                "pcm_s16le",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "pipe:1",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|e| format!("Failed to decode soundboard clip: {e}"))?;
+
+        if !output.status.success() || output.stdout.len() < 4 {
+            return Err("Soundboard clip produced no decodable audio".to_string());
+        }
+
+        let samples: Vec<i16> = output
+            .stdout
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|chunk| i16::from_le_bytes(*chunk))
+            .collect();
+        let sample_count = samples.len();
+
+        let status = self.get_status();
+        if status.is_playing && !status.is_paused {
+            self.mixer.trigger_overlay_pcm(samples, gain);
+            return Ok(sample_count);
+        }
+
+        // Idle player: emit paced VBAN frames directly so jingles play even between tracks.
+        let destinations = self.collect_active_destinations();
+        if destinations.is_empty() {
+            return Ok(sample_count);
+        }
+        let udp_port = self.udp_port;
+        let safe_gain = if gain.is_finite() {
+            gain.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        let mixer_ref = self.mixer.clone();
+        std::thread::Builder::new()
+            .name("soundboard-oneshot".to_string())
+            .spawn(move || {
+                let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
+                    return;
+                };
+                mixer_ref.trigger_overlay_pcm(samples, safe_gain);
+                let mut pacer = VbanPacer::new();
+                let mut frame_counter: u32 = 0;
+                let mut buf = [0u8; PCM_FRAME_BYTES];
+                let mut packet = Vec::with_capacity(28 + PCM_FRAME_BYTES);
+                while mixer_ref.active_overlay_count() > 0 {
+                    buf.fill(0);
+                    mixer_ref.process_music_frame(&mut buf, FRAME_DURATION_MS);
+                    let wait = pacer.next_wait(Instant::now());
+                    if !wait.is_zero() {
+                        std::thread::sleep(wait);
+                    }
+                    for (dest_ip, stream_name) in &destinations {
+                        let header = build_vban_header(3, 255, 1, 1, stream_name, frame_counter);
+                        packet.clear();
+                        packet.extend_from_slice(&header);
+                        packet.extend_from_slice(&buf);
+                        let _ = sock.send_to(&packet, SocketAddr::new(*dest_ip, udp_port));
+                    }
+                    frame_counter = frame_counter.wrapping_add(1);
+                }
+            })
+            .map_err(|e| format!("Failed spawning soundboard emitter: {e}"))?;
+
+        Ok(sample_count)
+    }
+
+    /// Immediately silence all active Soundboard / Jingle overlays.
+    pub fn stop_soundboard(&self) {
+        self.mixer.stop_all_overlays();
+    }
 }
 
 fn sanitize_vban_text_value(raw: &str) -> String {

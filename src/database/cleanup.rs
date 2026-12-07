@@ -127,7 +127,9 @@ pub async fn run_cleanup_once(
     let referenced_paths: Vec<String> = sqlx::query_scalar(
         "SELECT mp3_path FROM music_requests WHERE mp3_path IS NOT NULL AND mp3_path != '' \
          UNION \
-         SELECT mp3_path FROM media_library WHERE mp3_path IS NOT NULL AND mp3_path != ''",
+         SELECT mp3_path FROM media_library WHERE mp3_path IS NOT NULL AND mp3_path != '' \
+         UNION \
+         SELECT file_path FROM soundboard_clips WHERE file_path IS NOT NULL AND file_path != ''",
     )
     .fetch_all(pool)
     .await?;

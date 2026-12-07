@@ -208,6 +208,7 @@
         <div class="tabs-nav">
             <button type="button" class="tab-btn active" data-tab="queue">Music Queue</button>
             <button type="button" class="tab-btn" data-tab="library">Media Library</button>
+            <button type="button" class="tab-btn" data-tab="soundboard">Soundboard</button>
             <button type="button" class="tab-btn" data-tab="channels">Audio Channels</button>
             <button type="button" class="tab-btn" data-tab="links">Access Links</button>
             <button type="button" class="tab-btn" data-tab="invite">Invite Codes</button>
@@ -344,6 +345,42 @@
                         <tr><td colspan="7" class="text-center">Loading...</td></tr>
                     </tbody>
                 </table>
+            </div>
+        </div>
+
+        <!-- Soundboard Tab -->
+        <div id="tab-soundboard" class="tab-pane card">
+            <div class="card-header" style="border:none;">
+                <h3>Soundboard &amp; Jingles</h3>
+                <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                    <button type="button" id="btn-stop-soundboard" class="btn btn-warning btn-sm">🔇 Stop All SFX</button>
+                    <button type="button" id="btn-refresh-soundboard" class="btn btn-secondary btn-sm">Refresh</button>
+                </div>
+            </div>
+            <div class="card" style="background-color: var(--bg-element); margin-bottom: 16px;">
+                <h4>Upload Jingle / SFX (MP3, max 30s / 10 MB)</h4>
+                <form id="soundboard-upload-form" class="flex-row" style="align-items: flex-end; flex-wrap: wrap; gap: 12px;">
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label for="sb-name">Label</label>
+                        <input type="text" id="sb-name" class="form-control" placeholder="Airhorn" maxlength="64" required style="width: 170px;">
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label for="sb-emoji">Icon</label>
+                        <input type="text" id="sb-emoji" class="form-control" value="📯" maxlength="4" style="width: 72px;">
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label for="sb-gain">Gain</label>
+                        <input type="number" id="sb-gain" class="form-control" value="1.0" min="0.1" max="2.0" step="0.1" style="width: 85px;">
+                    </div>
+                    <div class="form-group" style="margin-bottom:0; flex:1; min-width: 200px;">
+                        <label for="sb-file">MP3 File</label>
+                        <input type="file" id="sb-file" class="form-control" accept=".mp3,audio/mpeg" required>
+                    </div>
+                    <button type="submit" class="btn btn-primary btn-sm">⬆️ Upload Clip</button>
+                </form>
+            </div>
+            <div id="soundboard-pads" style="display:grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 12px;">
+                <p style="color:var(--text-secondary);">Loading soundboard...</p>
             </div>
         </div>
 

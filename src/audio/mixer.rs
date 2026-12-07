@@ -15,6 +15,8 @@ use crate::audio::loudness::soft_limit_to_i16;
 
 /// 48 kHz * 2 channels * 0.20 s = 19,200 i16 samples max latency buffer for DJ talk-over.
 const MAX_DJ_RING_SAMPLES: usize = 48_000 * 2 / 5;
+const MAX_CONCURRENT_OVERLAYS: usize = 4;
+const MAX_OVERLAY_SAMPLES: usize = 48_000 * 2 * 30;
 const ATTACK_MS: f32 = 60.0;
 const RELEASE_MS: f32 = 600.0;
 const HOLD_DURATION: Duration = Duration::from_millis(350);
@@ -70,12 +72,19 @@ pub struct MixerStatus {
     pub duck_gain: f32,
 }
 
+struct ActiveOverlay {
+    samples: Vec<i16>,
+    cursor: usize,
+    gain: f32,
+}
+
 struct MixerInner {
     config: MixerConfig,
     current_duck_gain: f32,
     last_voice_active: Option<Instant>,
     last_dj_rms_db: f32,
     dj_ring: VecDeque<i16>,
+    overlays: Vec<ActiveOverlay>,
 }
 
 #[derive(Clone)]
@@ -98,6 +107,7 @@ impl AudioMixer {
                 last_voice_active: None,
                 last_dj_rms_db: -120.0,
                 dj_ring: VecDeque::new(),
+                overlays: Vec::new(),
             })),
         }
     }
@@ -172,6 +182,47 @@ impl AudioMixer {
         guard.last_dj_rms_db = -120.0;
     }
 
+    /// Queue a decoded stereo 48 kHz `s16le` soundboard/jingle clip (`Vec<i16>`)
+    /// to be summed smoothly over the active music bus.
+    pub fn trigger_overlay_pcm(&self, mut samples: Vec<i16>, gain: f32) -> usize {
+        if samples.len() < 2 {
+            return 0;
+        }
+        // Maintain stereo L/R alignment and cap length to 30 seconds.
+        let capped_len = samples.len().min(MAX_OVERLAY_SAMPLES) & !1;
+        samples.truncate(capped_len);
+        let safe_gain = if gain.is_finite() {
+            gain.clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        let mut guard = self.inner.lock().expect("mixer lock poisoned");
+        if guard.overlays.len() >= MAX_CONCURRENT_OVERLAYS {
+            guard.overlays.remove(0);
+        }
+        guard.overlays.push(ActiveOverlay {
+            samples,
+            cursor: 0,
+            gain: safe_gain,
+        });
+        guard.overlays.len()
+    }
+
+    /// Return the number of currently playing soundboard/jingle overlays.
+    #[allow(dead_code)]
+    pub fn active_overlay_count(&self) -> usize {
+        self.inner.lock().expect("mixer lock poisoned").overlays.len()
+    }
+
+    /// Immediately silence and clear all active soundboard/jingle overlays.
+    pub fn stop_all_overlays(&self) {
+        self.inner
+            .lock()
+            .expect("mixer lock poisoned")
+            .overlays
+            .clear();
+    }
+
     /// Apply smooth auto-ducking envelope and optional DJ talk-over mix to a stereo `s16le`
     /// music frame in-place.
     pub fn process_music_frame(&self, music_pcm: &mut [u8], frame_duration_ms: f32) -> f32 {
@@ -189,7 +240,7 @@ impl AudioMixer {
             return 1.0;
         }
 
-        let (prev_gain, next_gain, dj_samples) = {
+        let (prev_gain, next_gain, dj_samples, overlay_sum) = {
             let mut guard = self.inner.lock().expect("mixer lock poisoned");
             let prev = guard.current_duck_gain;
 
@@ -224,11 +275,26 @@ impl AudioMixer {
                 Vec::new()
             };
 
-            (prev, next, dj_samples)
+            let mut overlay_sum: Vec<f32> = Vec::new();
+            if !guard.overlays.is_empty() {
+                overlay_sum.resize(sample_count, 0.0);
+                let inv_max = 1.0 / (i16::MAX as f32);
+                for ov in &mut guard.overlays {
+                    let avail = ov.samples.len().saturating_sub(ov.cursor);
+                    let take = sample_count.min(avail) & !1;
+                    for i in 0..take {
+                        overlay_sum[i] += (ov.samples[ov.cursor + i] as f32 * inv_max) * ov.gain;
+                    }
+                    ov.cursor += take;
+                }
+                guard.overlays.retain(|ov| ov.cursor + 1 < ov.samples.len());
+            }
+
+            (prev, next, dj_samples, overlay_sum)
         };
 
         let needs_duck = (prev_gain - 1.0).abs() > 1e-4 || (next_gain - 1.0).abs() > 1e-4;
-        if !needs_duck && dj_samples.is_empty() {
+        if !needs_duck && dj_samples.is_empty() && overlay_sum.is_empty() {
             return next_gain;
         }
 
@@ -250,6 +316,9 @@ impl AudioMixer {
                 let mut mixed = (music_sample as f32 * inv_max) * gain;
                 if let Some(&dj_sample) = dj_samples.get(s_idx) {
                     mixed += dj_sample as f32 * inv_max;
+                }
+                if let Some(&ov_sample) = overlay_sum.get(s_idx) {
+                    mixed += ov_sample;
                 }
                 let out = soft_limit_to_i16(mixed);
                 music_pcm[byte_idx..byte_idx + 2].copy_from_slice(&out.to_le_bytes());
@@ -468,5 +537,35 @@ mod tests {
         blend_crossfade_s16le(&outgoing, &incoming, 0.5, 0.5, &mut blended);
         let mid = i16::from_le_bytes([blended[0], blended[1]]);
         assert!((mid - 21_213).abs() <= 5, "expected ~21213 at midpoint, got {mid}");
+    }
+
+    #[test]
+    fn soundboard_overlays_mix_over_music_and_expire_cleanly() {
+        let mixer = AudioMixer::new(MixerConfig {
+            auto_duck_enabled: false,
+            auto_duck_db: -12.0,
+            auto_duck_threshold_db: -36.0,
+            dj_mix_into_music: false,
+        });
+
+        let clip = vec![8_000i16; 256 * 2]; // 1 VBAN frame (256 stereo samples)
+        assert_eq!(mixer.trigger_overlay_pcm(clip, 0.5), 1);
+        assert_eq!(mixer.active_overlay_count(), 1);
+
+        let t0 = Instant::now();
+        let mut music = make_const_pcm(6_000, 256);
+        mixer.process_music_frame_at(&mut music, 5.333, t0);
+        let mixed = i16::from_le_bytes([music[0], music[1]]);
+        // 6000 + (8000 * 0.5) = 10000
+        assert!((mixed - 10_000).abs() <= 3, "expected ~10000, got {mixed}");
+        assert_eq!(mixer.active_overlay_count(), 0, "finished overlay should drop");
+
+        // Cap concurrent overlays and support stop_all_overlays
+        for _ in 0..6 {
+            mixer.trigger_overlay_pcm(vec![1_000i16; 1024], 1.0);
+        }
+        assert_eq!(mixer.active_overlay_count(), MAX_CONCURRENT_OVERLAYS);
+        mixer.stop_all_overlays();
+        assert_eq!(mixer.active_overlay_count(), 0);
     }
 }
