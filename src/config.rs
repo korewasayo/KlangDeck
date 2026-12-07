@@ -67,6 +67,10 @@ pub struct AppConfig {
     pub crossfade_secs: f32,
     pub vban_text_enabled: bool,
     pub vban_text_stream_name: String,
+
+    // Metadata enrichment (MusicBrainz / Cover Art Archive / optional Last.fm)
+    pub metadata_enrichment_enabled: bool,
+    pub lastfm_api_key: String,
 }
 
 impl AppConfig {
@@ -184,6 +188,8 @@ impl AppConfig {
                 trimmed
             }
         };
+        let metadata_enrichment_enabled = env_bool("METADATA_ENRICHMENT_ENABLED", !cfg!(test));
+        let lastfm_api_key = env_string("LASTFM_API_KEY", "");
 
         Self {
             udp_ip,
@@ -229,6 +235,8 @@ impl AppConfig {
             crossfade_secs,
             vban_text_enabled,
             vban_text_stream_name,
+            metadata_enrichment_enabled,
+            lastfm_api_key,
         }
     }
 

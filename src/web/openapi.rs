@@ -273,6 +273,13 @@ const ENDPOINTS: &[EndpointSpec] = &[
         secured: true,
     },
     EndpointSpec {
+        path: "/admin/api/requests/{request_id}/enrich",
+        method: "post",
+        tag: "Admin",
+        summary: "Enrich track metadata and cover art via MusicBrainz, Cover Art Archive, and Last.fm",
+        secured: true,
+    },
+    EndpointSpec {
         path: "/admin/api/player/status",
         method: "get",
         tag: "Player",

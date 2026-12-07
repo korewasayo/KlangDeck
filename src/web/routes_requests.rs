@@ -30,6 +30,9 @@ use crate::audio::downloader::{
     validate_download_query, SearchPreviewItem,
 };
 use crate::audio::loudness::measure_loudness_lufs_async;
+use crate::audio::metadata_enricher::{
+    apply_enriched_metadata, enrich_track_metadata, spawn_background_enrichment, TrackMetaSnapshot,
+};
 use crate::audio::mixer::MixerConfig;
 use crate::audio::station::{advance_queue, StationAdvanceError};
 use crate::database::library::{
@@ -107,6 +110,7 @@ pub fn router() -> Router<Arc<AppState>> {
             "/admin/api/requests/:request_id/toggle_loop",
             post(toggle_loop),
         )
+        .route("/admin/api/requests/:request_id/enrich", post(enrich_request_metadata))
         .route("/admin/api/requests/:request_id", delete(delete_request))
         .route("/admin/api/library", get(admin_list_library))
         .route(
@@ -1257,6 +1261,25 @@ async fn upload_request(
             dedication: safe_dedication.clone(),
         },
     );
+
+    // Enrich missing artist / cover art asynchronously via MusicBrainz / Cover Art Archive / Last.fm.
+    if state.config.metadata_enrichment_enabled {
+        let initial_thumb = if metadata.has_cover_art {
+            format!("/admin/api/requests/{request_id}/cover")
+        } else {
+            String::new()
+        };
+        spawn_background_enrichment(
+            state.db.clone(),
+            request_id,
+            library_id,
+            safe_title.clone(),
+            safe_artist.clone(),
+            initial_thumb,
+            state.config.lastfm_api_key.clone(),
+            state.events.clone(),
+        );
+    }
 
     // Analyze EBU R128 loudness asynchronously if not already cached in Media Library.
     if cached_lufs.is_none() {
@@ -3050,6 +3073,74 @@ async fn toggle_loop(
 
     state.emit_event(AppEvent::QueueUpdated);
     Ok(Json(json!({"status": "success", "is_looping": new_loop_status})))
+}
+
+#[derive(FromRow)]
+struct EnrichRequestRow {
+    title: String,
+    artist: Option<String>,
+    thumbnail_url: Option<String>,
+    library_id: Option<i64>,
+}
+
+async fn enrich_request_metadata(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Path(request_id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "manage_requests")
+        .await?;
+
+    let row: Option<EnrichRequestRow> = sqlx::query_as(
+        "SELECT title, artist, thumbnail_url, library_id FROM music_requests WHERE id = ?",
+    )
+    .bind(request_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let Some(req_row) = row else {
+        return Err(ApiError::not_found("Request not found"));
+    };
+    let title = req_row.title;
+    let current_artist = req_row.artist.unwrap_or_default();
+    let current_thumb = req_row.thumbnail_url.unwrap_or_default();
+
+    let Some(enriched) =
+        enrich_track_metadata(&title, &current_artist, &state.config.lastfm_api_key).await
+    else {
+        return Ok(Json(json!({
+            "status": "no_match",
+            "title": title,
+            "artist": current_artist,
+            "thumbnail_url": current_thumb,
+        })));
+    };
+
+    let snapshot = TrackMetaSnapshot {
+        request_id,
+        library_id: req_row.library_id,
+        title: &title,
+        artist: &current_artist,
+        thumbnail_url: &current_thumb,
+    };
+    let updated = apply_enriched_metadata(&state.db, &snapshot, &enriched, true)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    if updated {
+        state.emit_event(AppEvent::QueueUpdated);
+    }
+
+    Ok(Json(json!({
+        "status": if updated { "enriched" } else { "unchanged" },
+        "source": enriched.source,
+        "title": enriched.title.unwrap_or(title),
+        "artist": enriched.artist.unwrap_or(current_artist),
+        "thumbnail_url": enriched.thumbnail_url.unwrap_or(current_thumb),
+    })))
 }
 
 async fn delete_request(
@@ -5697,5 +5788,80 @@ mod tests {
         assert_eq!(body["max_listeners"], 64);
         assert_eq!(body["encoder_active"], false);
         assert_eq!(body["stream_url"], "/api/stream/live.mp3");
+    }
+
+    #[tokio::test]
+    async fn enrich_request_endpoint_enforces_rbac_and_handles_missing_track() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::load();
+        cfg.static_dir = dir.path().join("static");
+        cfg.templates_dir = dir.path().join("templates");
+
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+        seed_super_admin(&pool, "admin", "hash").await.unwrap();
+        let admin_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let guest_id: i64 = sqlx::query(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('enr_guest', '', 'guest', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        let admin_tok = generate_session_token(&pool, admin_id, "unknown", 30)
+            .await
+            .unwrap();
+        let guest_tok = generate_session_token(&pool, guest_id, "unknown", 30)
+            .await
+            .unwrap();
+
+        let vban = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        let player = AudioPlayer::new(
+            Arc::clone(&vban),
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            6980,
+            vec![],
+        );
+        let state = Arc::new(AppState::new(cfg, pool, vban, player));
+        let app = create_application(state);
+
+        // Guest forbidden
+        let g = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/api/requests/9999/enrich")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::COOKIE, format!("session_token={guest_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(g.status(), StatusCode::FORBIDDEN);
+
+        // Admin receives 404 for nonexistent track
+        let a = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/api/requests/9999/enrich")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::COOKIE, format!("session_token={admin_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(a.status(), StatusCode::NOT_FOUND);
     }
 }

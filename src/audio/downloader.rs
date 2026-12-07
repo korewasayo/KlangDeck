@@ -1293,6 +1293,18 @@ pub async fn download_audio_task(
                         )
                         .await;
                     }
+                    if cfg.metadata_enrichment_enabled {
+                        crate::audio::metadata_enricher::spawn_background_enrichment(
+                            pool.clone(),
+                            request_id,
+                            library_id,
+                            title.clone(),
+                            artist.clone(),
+                            resolved_thumb.clone(),
+                            cfg.lastfm_api_key.clone(),
+                            events.clone(),
+                        );
+                    }
                     info!("Successfully prepared request {request_id} at {final_path_str}");
                     let _ = events.send(AppEvent::QueueUpdated);
                 }
