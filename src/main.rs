@@ -72,8 +72,12 @@ async fn main() -> anyhow::Result<()> {
         .await;
     info!("👑 Super admin '{}' ready.", cfg.super_admin_username);
 
-    // Start VBAN UDP engine in a dedicated OS thread
-    let engine = Arc::new(VbanEngine::new(&cfg.config_file));
+    // Start VBAN UDP engine in a dedicated OS thread (backed by SQLite audio_channels)
+    let engine = Arc::new(VbanEngine::with_db(
+        db_pool.clone(),
+        Some(cfg.config_file.clone()),
+    ));
+    engine.init_from_db().await?;
     {
         let engine_bg = Arc::clone(&engine);
         let udp_ip = cfg.udp_ip.clone();

@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
+use sqlx::{FromRow, SqlitePool};
 use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
@@ -115,6 +116,19 @@ pub enum RouteError {
     NotFound,
     #[error("Destination IP already exists for this stream")]
     DuplicateDestination,
+    #[error("Database error: {0}")]
+    Database(#[from] sqlx::Error),
+}
+
+#[derive(Debug, FromRow)]
+struct AudioChannelRow {
+    name: String,
+    source_ip: String,
+    stream_name: String,
+    dest_ip: String,
+    is_active: i64,
+    gain: f64,
+    muted: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -123,19 +137,345 @@ pub struct VbanEngine {
     telemetry: Arc<RwLock<HashMap<String, StreamTelemetry>>>,
     version: Arc<AtomicU64>,
     config_file: PathBuf,
+    db: Option<SqlitePool>,
 }
 
 impl VbanEngine {
-    /// Create a new VBAN engine backed by `config_file` and load existing routes.
+    /// Create a new VBAN engine backed by a JSON file (legacy / standalone test mode).
+    #[cfg(test)]
     pub fn new(config_file: impl Into<PathBuf>) -> Self {
         let engine = Self {
             routes: Arc::new(RwLock::new(HashMap::new())),
             telemetry: Arc::new(RwLock::new(HashMap::new())),
             version: Arc::new(AtomicU64::new(1)),
             config_file: config_file.into(),
+            db: None,
         };
         engine.load_config();
         engine
+    }
+
+    /// Create a new VBAN engine backed by SQLite `audio_channels`, with an optional
+    /// legacy `vban_config.json` path used for one-time automatic migration.
+    pub fn with_db(db: SqlitePool, legacy_json_path: Option<PathBuf>) -> Self {
+        Self {
+            routes: Arc::new(RwLock::new(HashMap::new())),
+            telemetry: Arc::new(RwLock::new(HashMap::new())),
+            version: Arc::new(AtomicU64::new(1)),
+            config_file: legacy_json_path.unwrap_or_default(),
+            db: Some(db),
+        }
+    }
+
+    /// Load VBAN routes from SQLite `audio_channels`, performing a one-time import
+    /// from legacy `vban_config.json` if present and not yet migrated.
+    pub async fn init_from_db(&self) -> Result<(), sqlx::Error> {
+        let Some(pool) = &self.db else {
+            self.load_config();
+            return Ok(());
+        };
+
+        let existing_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audio_channels")
+            .fetch_one(pool)
+            .await?;
+
+        let migrated_flag: Option<String> = sqlx::query_scalar(
+            "SELECT value FROM station_settings WHERE key = 'vban_routes_migrated_from_json'",
+        )
+        .fetch_optional(pool)
+        .await?;
+
+        if existing_count == 0
+            && migrated_flag.as_deref() != Some("1")
+            && !self.config_file.as_os_str().is_empty()
+            && self.config_file.is_file()
+        {
+            if let Ok(raw) = fs::read_to_string(&self.config_file) {
+                if let Ok(legacy_map) = serde_json::from_str::<RouteMap>(&raw) {
+                    let mut tx = pool.begin().await?;
+                    let mut imported: usize = 0;
+                    for (route_key, dests) in legacy_map {
+                        if let Some((source_ip, stream_name)) = route_key.rsplit_once("::") {
+                            for dest in dests {
+                                let clamped_gain = if dest.gain.is_finite() {
+                                    dest.gain.clamp(0.0, MAX_ROUTE_GAIN) as f64
+                                } else {
+                                    1.0
+                                };
+                                let res = sqlx::query(
+                                    "INSERT OR IGNORE INTO audio_channels \
+                                     (name, source_ip, stream_name, dest_ip, is_active, gain, muted, updated_at) \
+                                     VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))",
+                                )
+                                .bind(&dest.new_name)
+                                .bind(source_ip)
+                                .bind(stream_name)
+                                .bind(&dest.dest_ip)
+                                .bind(if dest.active { 1i64 } else { 0i64 })
+                                .bind(clamped_gain)
+                                .bind(if dest.muted { 1i64 } else { 0i64 })
+                                .execute(&mut *tx)
+                                .await?;
+                                imported += res.rows_affected() as usize;
+                            }
+                        }
+                    }
+                    sqlx::query(
+                        "INSERT INTO station_settings (key, value, updated_at) \
+                         VALUES ('vban_routes_migrated_from_json', '1', datetime('now')) \
+                         ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = datetime('now')",
+                    )
+                    .execute(&mut *tx)
+                    .await?;
+                    tx.commit().await?;
+                    if imported > 0 {
+                        info!(
+                            "Migrated {imported} VBAN route(s) from legacy {} into SQLite audio_channels.",
+                            self.config_file.display()
+                        );
+                    }
+                }
+            }
+        } else if existing_count > 0 && migrated_flag.as_deref() != Some("1") {
+            sqlx::query(
+                "INSERT INTO station_settings (key, value, updated_at) \
+                 VALUES ('vban_routes_migrated_from_json', '1', datetime('now')) \
+                 ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = datetime('now')",
+            )
+            .execute(pool)
+            .await?;
+        }
+
+        self.reload_from_db_pool(pool).await
+    }
+
+    async fn reload_from_db_pool(&self, pool: &SqlitePool) -> Result<(), sqlx::Error> {
+        let rows: Vec<AudioChannelRow> = sqlx::query_as(
+            "SELECT name, source_ip, stream_name, dest_ip, is_active, gain, muted \
+             FROM audio_channels ORDER BY id ASC",
+        )
+        .fetch_all(pool)
+        .await?;
+
+        let mut map: RouteMap = HashMap::new();
+        for row in rows {
+            let key = make_route_key(&row.source_ip, &row.stream_name);
+            let gain = if row.gain.is_finite() {
+                (row.gain as f32).clamp(0.0, MAX_ROUTE_GAIN)
+            } else {
+                1.0
+            };
+            map.entry(key).or_default().push(RouteDestination {
+                dest_ip: row.dest_ip,
+                new_name: row.name,
+                active: row.is_active != 0,
+                gain,
+                muted: row.muted != 0,
+            });
+        }
+
+        {
+            let mut guard = self.routes.write().expect("route lock poisoned");
+            *guard = map;
+        }
+        self.version.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
+    /// Persist a new VBAN route (SQLite when DB-backed, JSON otherwise).
+    pub async fn add_route_persisted(
+        &self,
+        source_ip: &str,
+        stream_name: &str,
+        dest_ip: &str,
+        new_name: &str,
+        created_by: Option<i64>,
+    ) -> Result<(), RouteError> {
+        let Some(pool) = &self.db else {
+            return self.add_route(source_ip, stream_name, dest_ip, new_name);
+        };
+
+        let insert_res = sqlx::query(
+            "INSERT INTO audio_channels \
+             (name, source_ip, stream_name, dest_ip, is_active, gain, muted, created_by, updated_at) \
+             VALUES (?, ?, ?, ?, 1, 1.0, 0, ?, datetime('now'))",
+        )
+        .bind(new_name)
+        .bind(source_ip)
+        .bind(stream_name)
+        .bind(dest_ip)
+        .bind(created_by)
+        .execute(pool)
+        .await;
+
+        match insert_res {
+            Ok(_) => {
+                self.reload_from_db_pool(pool).await?;
+                Ok(())
+            }
+            Err(sqlx::Error::Database(db_err)) if db_err.is_unique_violation() => {
+                Err(RouteError::DuplicateDestination)
+            }
+            Err(err) => Err(RouteError::Database(err)),
+        }
+    }
+
+    /// Toggle a VBAN route's active flag (SQLite when DB-backed, JSON otherwise).
+    pub async fn toggle_route_persisted(
+        &self,
+        source_ip: &str,
+        stream_name: &str,
+        dest_ip: &str,
+    ) -> Result<bool, RouteError> {
+        let Some(pool) = &self.db else {
+            return self.toggle_route(source_ip, stream_name, dest_ip);
+        };
+
+        let new_active: Option<i64> = sqlx::query_scalar(
+            "UPDATE audio_channels \
+             SET is_active = CASE WHEN is_active = 0 THEN 1 ELSE 0 END, updated_at = datetime('now') \
+             WHERE source_ip = ? AND stream_name = ? AND dest_ip = ? \
+             RETURNING is_active",
+        )
+        .bind(source_ip)
+        .bind(stream_name)
+        .bind(dest_ip)
+        .fetch_optional(pool)
+        .await?;
+
+        match new_active {
+            Some(flag) => {
+                self.reload_from_db_pool(pool).await?;
+                Ok(flag != 0)
+            }
+            None => Err(RouteError::NotFound),
+        }
+    }
+
+    /// Delete a VBAN route (SQLite when DB-backed, JSON otherwise).
+    pub async fn delete_route_persisted(
+        &self,
+        source_ip: &str,
+        stream_name: &str,
+        dest_ip: &str,
+    ) -> Result<(), RouteError> {
+        let Some(pool) = &self.db else {
+            return self.delete_route(source_ip, stream_name, dest_ip);
+        };
+
+        let res = sqlx::query(
+            "DELETE FROM audio_channels WHERE source_ip = ? AND stream_name = ? AND dest_ip = ?",
+        )
+        .bind(source_ip)
+        .bind(stream_name)
+        .bind(dest_ip)
+        .execute(pool)
+        .await?;
+
+        if res.rows_affected() == 0 {
+            return Err(RouteError::NotFound);
+        }
+
+        self.reload_from_db_pool(pool).await?;
+        Ok(())
+    }
+
+    /// Update a VBAN route's gain and/or mute state (SQLite when DB-backed, JSON otherwise).
+    pub async fn set_route_gain_persisted(
+        &self,
+        source_ip: &str,
+        stream_name: &str,
+        dest_ip: &str,
+        gain: Option<f32>,
+        muted: Option<bool>,
+    ) -> Result<(f32, bool), RouteError> {
+        let Some(pool) = &self.db else {
+            return self.set_route_gain(source_ip, stream_name, dest_ip, gain, muted);
+        };
+
+        let current: Option<(f64, i64)> = sqlx::query_as(
+            "SELECT gain, muted FROM audio_channels \
+             WHERE source_ip = ? AND stream_name = ? AND dest_ip = ?",
+        )
+        .bind(source_ip)
+        .bind(stream_name)
+        .bind(dest_ip)
+        .fetch_optional(pool)
+        .await?;
+
+        let Some((cur_gain, cur_muted)) = current else {
+            return Err(RouteError::NotFound);
+        };
+
+        let next_gain = match gain {
+            Some(g) if g.is_finite() => g.clamp(0.0, MAX_ROUTE_GAIN),
+            _ => (cur_gain as f32).clamp(0.0, MAX_ROUTE_GAIN),
+        };
+        let next_muted = muted.unwrap_or(cur_muted != 0);
+
+        sqlx::query(
+            "UPDATE audio_channels SET gain = ?, muted = ?, updated_at = datetime('now') \
+             WHERE source_ip = ? AND stream_name = ? AND dest_ip = ?",
+        )
+        .bind(next_gain as f64)
+        .bind(if next_muted { 1i64 } else { 0i64 })
+        .bind(source_ip)
+        .bind(stream_name)
+        .bind(dest_ip)
+        .execute(pool)
+        .await?;
+
+        self.reload_from_db_pool(pool).await?;
+        Ok((next_gain, next_muted))
+    }
+
+    /// Atomically replace all VBAN routes in SQLite and refresh the in-memory table.
+    #[allow(dead_code)]
+    pub async fn replace_all_routes_persisted(
+        &self,
+        routes: RouteMap,
+        created_by: Option<i64>,
+    ) -> Result<(), sqlx::Error> {
+        if let Some(pool) = &self.db {
+            let mut tx = pool.begin().await?;
+            sqlx::query("DELETE FROM audio_channels")
+                .execute(&mut *tx)
+                .await?;
+            for (route_key, dests) in routes {
+                if let Some((source_ip, stream_name)) = route_key.rsplit_once("::") {
+                    for dest in dests {
+                        let clamped_gain = if dest.gain.is_finite() {
+                            dest.gain.clamp(0.0, MAX_ROUTE_GAIN) as f64
+                        } else {
+                            1.0
+                        };
+                        sqlx::query(
+                            "INSERT OR REPLACE INTO audio_channels \
+                             (name, source_ip, stream_name, dest_ip, is_active, gain, muted, created_by, updated_at) \
+                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))",
+                        )
+                        .bind(&dest.new_name)
+                        .bind(source_ip)
+                        .bind(stream_name)
+                        .bind(&dest.dest_ip)
+                        .bind(if dest.active { 1i64 } else { 0i64 })
+                        .bind(clamped_gain)
+                        .bind(if dest.muted { 1i64 } else { 0i64 })
+                        .bind(created_by)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
+                }
+            }
+            tx.commit().await?;
+            self.reload_from_db_pool(pool).await?;
+        } else {
+            let mut guard = self.routes.write().expect("route lock poisoned");
+            *guard = routes;
+            save_config_nolock(&self.config_file, &guard);
+            self.version.fetch_add(1, Ordering::Release);
+        }
+        Ok(())
     }
 
     /// Monotonically increasing version counter bumped whenever the route table changes.
@@ -144,6 +484,9 @@ impl VbanEngine {
     }
 
     pub fn load_config(&self) {
+        if self.db.is_some() {
+            return;
+        }
         let mut guard = self.routes.write().expect("route lock poisoned");
         if self.config_file.exists() {
             match fs::read_to_string(&self.config_file)
@@ -423,7 +766,9 @@ impl VbanEngine {
 
     /// Blocking UDP forwarding loop. Intended to run on a dedicated OS/blocking thread.
     pub fn run_router_loop(&self, udp_ip: &str, listen_port: u16, dest_port: u16) {
-        self.load_config();
+        if self.db.is_none() {
+            self.load_config();
+        }
 
         let bind_ip: IpAddr = udp_ip.parse().unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         let sock = match bind_vban_udp_socket(udp_ip, listen_port) {
@@ -1051,5 +1396,83 @@ mod tests {
         assert!(recv_buf[VBAN_HEADER_LEN + 164..VBAN_HEADER_LEN + 173] == *b"KlangDeck");
         // Ping packets are never logged as audio streams
         assert!(engine.get_discovered_streams().is_empty());
+    }
+
+    #[tokio::test]
+    async fn sqlite_route_persistence_and_one_time_json_migration() {
+        use crate::database::db::connect_in_memory;
+        use crate::database::models::init_db;
+
+        let dir = tempdir().unwrap();
+        let legacy_json = dir.path().join("vban_config.json");
+        fs::write(
+            &legacy_json,
+            r#"{"127.0.0.1::CableAS3":[{"dest_ip":"192.168.1.20","new_name":"MainOut","active":true,"gain":0.75,"muted":false}]}"#,
+        )
+        .unwrap();
+
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+
+        let engine = VbanEngine::with_db(pool.clone(), Some(legacy_json.clone()));
+        engine.init_from_db().await.unwrap();
+
+        // Legacy JSON route was imported into SQLite and loaded in memory
+        let routes = engine.get_routes();
+        let dests = routes.get("127.0.0.1::CableAS3").expect("imported route");
+        assert_eq!(dests.len(), 1);
+        assert_eq!(dests[0].new_name, "MainOut");
+        assert!((dests[0].gain - 0.75).abs() < 0.001);
+
+        // Mutations persist in SQLite across fresh engine reloads
+        engine
+            .add_route_persisted("127.0.0.1", "CableBS3", "192.168.1.30", "SubOut", None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            engine
+                .add_route_persisted("127.0.0.1", "CableBS3", "192.168.1.30", "SubOut", None)
+                .await,
+            Err(RouteError::DuplicateDestination)
+        ));
+        let active = engine
+            .toggle_route_persisted("127.0.0.1", "CableBS3", "192.168.1.30")
+            .await
+            .unwrap();
+        assert!(!active);
+        let (gain, muted) = engine
+            .set_route_gain_persisted(
+                "127.0.0.1",
+                "CableBS3",
+                "192.168.1.30",
+                Some(1.5),
+                Some(true),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gain, 1.5);
+        assert!(muted);
+
+        let reloaded = VbanEngine::with_db(pool.clone(), Some(legacy_json.clone()));
+        reloaded.init_from_db().await.unwrap();
+        let reloaded_routes = reloaded.get_routes();
+        let sub = &reloaded_routes["127.0.0.1::CableBS3"][0];
+        assert!(!sub.active);
+        assert_eq!(sub.gain, 1.5);
+        assert!(sub.muted);
+
+        // Deleting all routes does NOT re-import legacy JSON on next startup
+        reloaded
+            .delete_route_persisted("127.0.0.1", "CableAS3", "192.168.1.20")
+            .await
+            .unwrap();
+        reloaded
+            .delete_route_persisted("127.0.0.1", "CableBS3", "192.168.1.30")
+            .await
+            .unwrap();
+
+        let third = VbanEngine::with_db(pool.clone(), Some(legacy_json));
+        third.init_from_db().await.unwrap();
+        assert!(third.get_routes().is_empty());
     }
 }

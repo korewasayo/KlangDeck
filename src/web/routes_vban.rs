@@ -179,7 +179,8 @@ async fn update_route_gain(
 
     match state
         .vban
-        .set_route_gain(&source_ip, &stream_name, &dest_ip, payload.gain, payload.muted)
+        .set_route_gain_persisted(&source_ip, &stream_name, &dest_ip, payload.gain, payload.muted)
+        .await
     {
         Ok((gain, muted)) => {
             let ip = get_client_ip(peer, &headers);
@@ -211,6 +212,7 @@ async fn update_route_gain(
         Err(RouteError::DuplicateDestination) => {
             Err(ApiError::conflict("Destination IP already exists for this stream"))
         }
+        Err(RouteError::Database(err)) => Err(ApiError::internal(err.to_string())),
     }
 }
 
@@ -225,7 +227,11 @@ async fn toggle_route(
         .require_permission(&headers, peer, "manage_channels")
         .await?;
 
-    match state.vban.toggle_route(&source_ip, &stream_name, &dest_ip) {
+    match state
+        .vban
+        .toggle_route_persisted(&source_ip, &stream_name, &dest_ip)
+        .await
+    {
         Ok(new_state) => {
             let ip = get_client_ip(peer, &headers);
             let ua = user_agent(&headers);
@@ -252,6 +258,7 @@ async fn toggle_route(
         Err(RouteError::DuplicateDestination) => {
             Err(ApiError::conflict("Destination IP already exists for this stream"))
         }
+        Err(RouteError::Database(err)) => Err(ApiError::internal(err.to_string())),
     }
 }
 
@@ -266,7 +273,11 @@ async fn delete_route(
         .require_permission(&headers, peer, "manage_channels")
         .await?;
 
-    match state.vban.delete_route(&source_ip, &stream_name, &dest_ip) {
+    match state
+        .vban
+        .delete_route_persisted(&source_ip, &stream_name, &dest_ip)
+        .await
+    {
         Ok(()) => {
             let ip = get_client_ip(peer, &headers);
             let ua = user_agent(&headers);
@@ -291,6 +302,7 @@ async fn delete_route(
         Err(RouteError::DuplicateDestination) => {
             Err(ApiError::conflict("Destination IP already exists for this stream"))
         }
+        Err(RouteError::Database(err)) => Err(ApiError::internal(err.to_string())),
     }
 }
 
@@ -319,7 +331,8 @@ async fn add_route(
 
     match state
         .vban
-        .add_route(&source_ip, &stream_name, &dest_ip, &new_name)
+        .add_route_persisted(&source_ip, &stream_name, &dest_ip, &new_name, Some(user.id))
+        .await
     {
         Ok(()) => {
             let ip = get_client_ip(peer, &headers);
@@ -345,6 +358,7 @@ async fn add_route(
             Err(ApiError::conflict("Destination IP already exists for this stream"))
         }
         Err(RouteError::NotFound) => Err(ApiError::not_found("Route not found")),
+        Err(RouteError::Database(err)) => Err(ApiError::internal(err.to_string())),
     }
 }
 
@@ -392,7 +406,11 @@ mod tests {
             .await
             .unwrap();
 
-        let vban = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        let vban = Arc::new(VbanEngine::with_db(
+            pool.clone(),
+            Some(dir.path().join("vban_config.json")),
+        ));
+        vban.init_from_db().await.unwrap();
         let player = AudioPlayer::new(
             Arc::clone(&vban),
             "ffmpeg".to_string(),
