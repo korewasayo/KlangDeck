@@ -9,6 +9,7 @@ use axum::{
     routing::{delete, get, patch, post},
     Json, Router,
 };
+use chrono::Utc;
 use minijinja::context;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -22,7 +23,10 @@ use crate::database::models::add_audit_log;
 use crate::security::auth::{create_manual_ban, generate_invite_code, validate_invite_code};
 use crate::security::client_ip::get_client_ip;
 use crate::security::passwords::hash_password_async;
-use crate::security::tokens::invalidate_all_user_sessions;
+use crate::security::rbac::{extract_session_cookie, role_level};
+use crate::security::tokens::{
+    hash_session_token, invalidate_all_user_sessions, parse_utc_timestamp,
+};
 use crate::web::app::{peer_ip_from_opt, ApiError, AppState};
 
 pub fn router() -> Router<Arc<AppState>> {
@@ -49,6 +53,15 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/admin/api/users/:user_id/ban", post(ban_user))
         .route("/admin/api/ip/:ip_address/ban", post(ban_ip))
         .route("/admin/api/system/health", get(get_system_health))
+        .route("/admin/api/stats", get(get_admin_stats))
+        .route("/admin/api/history.csv", get(export_history_csv))
+        .route("/admin/api/sessions", get(get_active_sessions))
+        .route("/admin/api/sessions/:session_id", delete(revoke_session))
+        .route(
+            "/admin/api/sessions/revoke-others",
+            post(revoke_other_sessions),
+        )
+        .route("/metrics", get(get_prometheus_metrics))
 }
 
 #[derive(Serialize, FromRow)]
@@ -811,6 +824,568 @@ async fn get_system_health(
     }))
 }
 
+#[derive(Serialize)]
+struct RequestStatusCounts {
+    total: i64,
+    pending: i64,
+    approved: i64,
+    playing: i64,
+    played: i64,
+    rejected: i64,
+}
+
+#[derive(Serialize)]
+struct UserCounts {
+    total: i64,
+    active: i64,
+    guests: i64,
+}
+
+#[derive(Serialize, FromRow)]
+struct TopSongRow {
+    title: String,
+    artist: String,
+    count: i64,
+}
+
+#[derive(Serialize, FromRow)]
+struct HourlyRequestRow {
+    hour: String,
+    count: i64,
+}
+
+#[derive(Serialize)]
+struct AdminStatsResponse {
+    requests: RequestStatusCounts,
+    total_votes: i64,
+    users: UserCounts,
+    active_sessions: i64,
+    top_songs: Vec<TopSongRow>,
+    hourly_requests: Vec<HourlyRequestRow>,
+}
+
+#[derive(FromRow)]
+struct HistoryCsvRow {
+    id: i64,
+    title: String,
+    artist: String,
+    source_type: String,
+    status: String,
+    duration_seconds: f64,
+    votes: i64,
+    dedication: String,
+    created_at: String,
+}
+
+#[derive(FromRow)]
+struct ActiveSessionQueryRow {
+    id: i64,
+    user_id: i64,
+    username: String,
+    role: String,
+    ip_address: Option<String>,
+    created_at: String,
+    expires_at: String,
+    token: String,
+}
+
+#[derive(Serialize)]
+struct ActiveSessionSummary {
+    id: i64,
+    user_id: i64,
+    username: String,
+    role: String,
+    ip_address: Option<String>,
+    created_at: String,
+    expires_at: String,
+    is_current: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct RevokeOtherSessionsPayload {
+    user_id: Option<i64>,
+    scope: Option<String>,
+}
+
+/// Escape an RFC 4180 CSV cell and neutralize spreadsheet formula injection (`=`, `+`, `-`, `@`, `\t`, `\r`).
+fn csv_escape_cell(raw: &str) -> String {
+    let needs_formula_guard = raw
+        .chars()
+        .next()
+        .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@' | '\t' | '\r'))
+        || raw
+            .trim_start_matches(' ')
+            .chars()
+            .next()
+            .is_some_and(|c| matches!(c, '=' | '+' | '-' | '@'));
+    let safe = if needs_formula_guard {
+        format!("'{raw}")
+    } else {
+        raw.to_string()
+    };
+    if safe.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", safe.replace('"', "\"\""))
+    } else {
+        safe
+    }
+}
+
+async fn count_active_sessions(pool: &sqlx::SqlitePool) -> Result<i64, sqlx::Error> {
+    let now = Utc::now().naive_utc();
+    let rows: Vec<String> = sqlx::query_scalar("SELECT expires_at FROM sessions")
+        .fetch_all(pool)
+        .await?;
+    Ok(rows
+        .iter()
+        .filter(|raw| parse_utc_timestamp(raw).is_some_and(|dt| dt > now))
+        .count() as i64)
+}
+
+async fn get_admin_stats(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Json<AdminStatsResponse>, ApiError> {
+    state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "view_dashboard")
+        .await?;
+
+    let status_rows: Vec<(String, i64)> =
+        sqlx::query_as("SELECT status, COUNT(*) FROM music_requests GROUP BY status")
+            .fetch_all(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let mut pending = 0;
+    let mut approved = 0;
+    let mut playing = 0;
+    let mut played = 0;
+    let mut rejected = 0;
+    for (status, count) in status_rows {
+        match status.as_str() {
+            "pending" => pending = count,
+            "approved" => approved = count,
+            "playing" => playing = count,
+            "played" => played = count,
+            "rejected" => rejected = count,
+            _ => {}
+        }
+    }
+    let total_requests = pending + approved + playing + played + rejected;
+
+    let total_votes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM request_votes")
+        .fetch_one(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let (total_users, active_users, active_guests): (i64, i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), \
+                COALESCE(SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END), 0), \
+                COALESCE(SUM(CASE WHEN is_active = 1 AND role = 'guest' THEN 1 ELSE 0 END), 0) \
+         FROM users",
+    )
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let active_sessions = count_active_sessions(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let top_songs: Vec<TopSongRow> = sqlx::query_as(
+        "SELECT title, COALESCE(artist, '') AS artist, COUNT(*) AS count \
+         FROM music_requests \
+         GROUP BY LOWER(TRIM(title)), LOWER(TRIM(COALESCE(artist, ''))) \
+         ORDER BY count DESC, MAX(id) DESC \
+         LIMIT 10",
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let hourly_requests: Vec<HourlyRequestRow> = sqlx::query_as(
+        "SELECT strftime('%Y-%m-%d %H:00', created_at) AS hour, COUNT(*) AS count \
+         FROM music_requests \
+         WHERE created_at >= datetime('now', '-24 hours') \
+         GROUP BY hour \
+         ORDER BY hour ASC",
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    Ok(Json(AdminStatsResponse {
+        requests: RequestStatusCounts {
+            total: total_requests,
+            pending,
+            approved,
+            playing,
+            played,
+            rejected,
+        },
+        total_votes,
+        users: UserCounts {
+            total: total_users,
+            active: active_users,
+            guests: active_guests,
+        },
+        active_sessions,
+        top_songs,
+        hourly_requests,
+    }))
+}
+
+async fn export_history_csv(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "view_dashboard")
+        .await?;
+
+    let rows: Vec<HistoryCsvRow> = sqlx::query_as(
+        "SELECT mr.id, mr.title, COALESCE(mr.artist, '') AS artist, mr.source_type, mr.status, \
+                mr.duration_seconds, COALESCE(v.vote_count, 0) AS votes, \
+                COALESCE(mr.dedication, '') AS dedication, mr.created_at \
+         FROM music_requests mr \
+         LEFT JOIN (SELECT request_id, COUNT(*) AS vote_count FROM request_votes GROUP BY request_id) v \
+             ON v.request_id = mr.id \
+         ORDER BY mr.id DESC \
+         LIMIT 50000",
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let mut csv = String::from(
+        "id,title,artist,source_type,status,duration_seconds,votes,dedication,created_at\r\n",
+    );
+    for row in rows {
+        let dur = format!("{:.1}", row.duration_seconds.max(0.0));
+        csv.push_str(&format!(
+            "{},{},{},{},{},{},{},{},{}\r\n",
+            row.id,
+            csv_escape_cell(&row.title),
+            csv_escape_cell(&row.artist),
+            csv_escape_cell(&row.source_type),
+            csv_escape_cell(&row.status),
+            dur,
+            row.votes,
+            csv_escape_cell(&row.dedication),
+            csv_escape_cell(&row.created_at),
+        ));
+    }
+
+    let mut resp = csv.into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/csv; charset=utf-8"),
+    );
+    resp.headers_mut().insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"klangdeck-history.csv\""),
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    Ok(resp)
+}
+
+async fn get_active_sessions(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ActiveSessionSummary>>, ApiError> {
+    state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "manage_users")
+        .await?;
+
+    let current_hash = extract_session_cookie(
+        headers.get(header::COOKIE).and_then(|v| v.to_str().ok()),
+    )
+    .map(|t| hash_session_token(&t));
+
+    let rows: Vec<ActiveSessionQueryRow> = sqlx::query_as(
+        "SELECT s.id, s.user_id, u.username, u.role, s.ip_address, \
+                s.created_at, s.expires_at, s.token \
+         FROM sessions s \
+         JOIN users u ON u.id = s.user_id \
+         ORDER BY s.created_at DESC, s.id DESC",
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let now = Utc::now().naive_utc();
+    let active: Vec<ActiveSessionSummary> = rows
+        .into_iter()
+        .filter(|row| parse_utc_timestamp(&row.expires_at).is_some_and(|dt| dt > now))
+        .map(|row| ActiveSessionSummary {
+            is_current: current_hash.as_deref() == Some(row.token.as_str()),
+            id: row.id,
+            user_id: row.user_id,
+            username: row.username,
+            role: row.role,
+            ip_address: row.ip_address,
+            created_at: row.created_at,
+            expires_at: row.expires_at,
+        })
+        .collect();
+
+    Ok(Json(active))
+}
+
+async fn revoke_session(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Path(session_id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let caller = state
+        .require_permission(&headers, peer, "manage_users")
+        .await?;
+
+    let target: Option<(i64, String, String)> = sqlx::query_as(
+        "SELECT s.user_id, u.username, u.role \
+         FROM sessions s \
+         JOIN users u ON u.id = s.user_id \
+         WHERE s.id = ?",
+    )
+    .bind(session_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let Some((target_user_id, target_username, target_role)) = target else {
+        return Err(ApiError::not_found("Session not found"));
+    };
+
+    if role_level(&caller.role) < role_level(&target_role) {
+        return Err(ApiError::forbidden(
+            "Cannot revoke a session owned by a higher-privileged user",
+        ));
+    }
+
+    sqlx::query("DELETE FROM sessions WHERE id = ?")
+        .bind(session_id)
+        .execute(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let ip = get_client_ip(peer, &headers);
+    let _ = add_audit_log(
+        &state.db,
+        Some(caller.id),
+        "revoke_session",
+        Some(&format!(
+            "Revoked session {session_id} for user '{target_username}' (id={target_user_id})"
+        )),
+        Some(&ip),
+        Some("security"),
+        Some("DELETE"),
+        Some(&format!("/admin/api/sessions/{session_id}")),
+        None,
+    )
+    .await;
+
+    Ok(Json(json!({ "status": "ok", "revoked_id": session_id })))
+}
+
+async fn revoke_other_sessions(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    payload: Option<Json<RevokeOtherSessionsPayload>>,
+) -> Result<Json<Value>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let caller = state
+        .require_permission(&headers, peer, "manage_users")
+        .await?;
+
+    let body = payload.map(|Json(p)| p).unwrap_or_default();
+    let current_hash = extract_session_cookie(
+        headers.get(header::COOKIE).and_then(|v| v.to_str().ok()),
+    )
+    .map(|t| hash_session_token(&t))
+    .unwrap_or_default();
+
+    let (revoked, audit_detail) = if let Some(target_user_id) = body.user_id {
+        let target: Option<(String, String)> =
+            sqlx::query_as("SELECT username, role FROM users WHERE id = ?")
+                .bind(target_user_id)
+                .fetch_optional(&state.db)
+                .await
+                .map_err(|e| ApiError::internal(e.to_string()))?;
+        let Some((target_username, target_role)) = target else {
+            return Err(ApiError::not_found("User not found"));
+        };
+        if role_level(&caller.role) < role_level(&target_role) {
+            return Err(ApiError::forbidden(
+                "Cannot revoke sessions of a higher-privileged user",
+            ));
+        }
+        let res = sqlx::query("DELETE FROM sessions WHERE user_id = ? AND token != ?")
+            .bind(target_user_id)
+            .bind(&current_hash)
+            .execute(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        (
+            res.rows_affected(),
+            format!(
+                "Revoked {} sessions for user '{target_username}' (id={target_user_id})",
+                res.rows_affected()
+            ),
+        )
+    } else if body.scope.as_deref() == Some("self") {
+        let res = sqlx::query("DELETE FROM sessions WHERE user_id = ? AND token != ?")
+            .bind(caller.id)
+            .bind(&current_hash)
+            .execute(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        (
+            res.rows_affected(),
+            format!("Revoked {} other sessions for self", res.rows_affected()),
+        )
+    } else {
+        let res = if role_level(&caller.role) >= role_level("super_admin") {
+            sqlx::query("DELETE FROM sessions WHERE token != ?")
+                .bind(&current_hash)
+                .execute(&state.db)
+                .await
+                .map_err(|e| ApiError::internal(e.to_string()))?
+        } else {
+            sqlx::query(
+                "DELETE FROM sessions WHERE token != ? \
+                 AND user_id IN (SELECT id FROM users WHERE role != 'super_admin')",
+            )
+            .bind(&current_hash)
+            .execute(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+        };
+        (
+            res.rows_affected(),
+            format!("Revoked {} other active sessions", res.rows_affected()),
+        )
+    };
+
+    let ip = get_client_ip(peer, &headers);
+    let _ = add_audit_log(
+        &state.db,
+        Some(caller.id),
+        "revoke_other_sessions",
+        Some(&audit_detail),
+        Some(&ip),
+        Some("security"),
+        Some("POST"),
+        Some("/admin/api/sessions/revoke-others"),
+        None,
+    )
+    .await;
+
+    Ok(Json(json!({ "status": "ok", "revoked": revoked })))
+}
+
+async fn get_prometheus_metrics(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "view_dashboard")
+        .await?;
+
+    let db_ok: u8 = if sqlx::query_scalar::<_, i64>("SELECT 1")
+        .fetch_one(&state.db)
+        .await
+        .is_ok()
+    {
+        1
+    } else {
+        0
+    };
+
+    let vban_routes_total: usize = state
+        .vban
+        .get_routes()
+        .values()
+        .map(Vec::len)
+        .sum();
+    let vban_packets_total: u64 = state
+        .vban
+        .get_route_stats()
+        .values()
+        .map(|s| s.packets_total)
+        .sum();
+
+    let player_status = state.player.get_status();
+    let player_playing: u8 = if player_status.is_playing && !player_status.is_paused {
+        1
+    } else {
+        0
+    };
+    let dj_live: u8 = if state.active_dj.lock().expect("dj lock poisoned").is_some() {
+        1
+    } else {
+        0
+    };
+
+    let queue_approved: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM music_requests WHERE status = 'approved'")
+            .fetch_one(&state.db)
+            .await
+            .unwrap_or(0);
+    let queue_pending: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM music_requests WHERE status = 'pending'")
+            .fetch_one(&state.db)
+            .await
+            .unwrap_or(0);
+    let active_sessions: i64 = count_active_sessions(&state.db).await.unwrap_or(0);
+
+    let body = format!(
+        "# HELP klangdeck_db_ok Whether the SQLite database responded to a health probe (1=ok, 0=degraded).\n\
+         # TYPE klangdeck_db_ok gauge\n\
+         klangdeck_db_ok {db_ok}\n\
+         # HELP klangdeck_vban_routes_total Total configured VBAN destination routes.\n\
+         # TYPE klangdeck_vban_routes_total gauge\n\
+         klangdeck_vban_routes_total {vban_routes_total}\n\
+         # HELP klangdeck_vban_packets_total Total VBAN audio packets received by the routing engine.\n\
+         # TYPE klangdeck_vban_packets_total counter\n\
+         klangdeck_vban_packets_total {vban_packets_total}\n\
+         # HELP klangdeck_player_playing Whether the music player is actively outputting audio (1=playing, 0=idle/paused).\n\
+         # TYPE klangdeck_player_playing gauge\n\
+         klangdeck_player_playing {player_playing}\n\
+         # HELP klangdeck_dj_live Whether a live DJ microphone session is currently active (1=live, 0=idle).\n\
+         # TYPE klangdeck_dj_live gauge\n\
+         klangdeck_dj_live {dj_live}\n\
+         # HELP klangdeck_queue_approved Number of approved music requests waiting in the queue.\n\
+         # TYPE klangdeck_queue_approved gauge\n\
+         klangdeck_queue_approved {queue_approved}\n\
+         # HELP klangdeck_queue_pending Number of pending music requests awaiting moderation.\n\
+         # TYPE klangdeck_queue_pending gauge\n\
+         klangdeck_queue_pending {queue_pending}\n\
+         # HELP klangdeck_active_sessions Number of non-expired user sessions.\n\
+         # TYPE klangdeck_active_sessions gauge\n\
+         klangdeck_active_sessions {active_sessions}\n"
+    );
+
+    let mut resp = body.into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    Ok(resp)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1028,5 +1603,384 @@ mod tests {
         assert_eq!(json["binaries"]["yt_dlp"]["available"], false);
         assert_eq!(json["binaries"]["spotdl"]["available"], false);
         assert!(json["binaries"]["cloudflared"]["available"].is_boolean());
+    }
+
+    #[test]
+    fn csv_escape_cell_neutralizes_formulas_and_quotes_special_chars() {
+        assert_eq!(csv_escape_cell("Normal Song"), "Normal Song");
+        assert_eq!(csv_escape_cell("Hello, \"World\""), "\"Hello, \"\"World\"\"\"");
+        assert_eq!(csv_escape_cell("=CMD|' /C calc'!A0"), "'=CMD|' /C calc'!A0");
+        assert_eq!(csv_escape_cell("+1+1"), "'+1+1");
+        assert_eq!(csv_escape_cell("-2+3"), "'-2+3");
+        assert_eq!(csv_escape_cell("@SUM(A1:A2)"), "'@SUM(A1:A2)");
+        assert_eq!(csv_escape_cell("  =HYPERLINK(\"x\")"), "\"'  =HYPERLINK(\"\"x\"\")\"");
+        assert_eq!(csv_escape_cell("\t=1+1"), "'\t=1+1");
+        assert_eq!(csv_escape_cell("Line1\nLine2"), "\"Line1\nLine2\"");
+    }
+
+    #[tokio::test]
+    async fn admin_stats_csv_export_and_prometheus_metrics_enforce_rbac_and_accuracy() {
+        let (app, pool, admin_token, _dir) = build_admin_test_app().await;
+
+        let guest_id: i64 = sqlx::query_scalar(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('stats_guest', '', 'guest', 1) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let guest_token = generate_session_token(&pool, guest_id, "127.0.0.1", 30)
+            .await
+            .unwrap();
+
+        let req1_id: i64 = sqlx::query_scalar(
+            "INSERT INTO music_requests (user_id, title, artist, status, duration_seconds, source_type, dedication) \
+             VALUES (?, 'Sandstorm', 'Darude', 'approved', 225.0, 'text_request', 'For everyone!') RETURNING id",
+        )
+        .bind(guest_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO music_requests (user_id, title, artist, status, duration_seconds, source_type, dedication) \
+             VALUES (?, 'Sandstorm', 'Darude', 'played', 225.0, 'text_request', '')",
+        )
+        .bind(guest_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO music_requests (user_id, title, artist, status, duration_seconds, source_type, dedication) \
+             VALUES (?, '=CMD|calc', 'Bad, \"Actor\"', 'pending', 180.0, 'upload', '+SUM(A1:A9)')",
+        )
+        .bind(guest_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO request_votes (request_id, user_id) VALUES (?, ?)")
+            .bind(req1_id)
+            .bind(guest_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // Guest cannot access stats, CSV export, or metrics
+        for uri in ["/admin/api/stats", "/admin/api/history.csv", "/metrics"] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(header::COOKIE, format!("session_token={guest_token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "expected 403 for {uri}");
+        }
+
+        // Admin stats
+        let stats_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/api/stats")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stats_res.status(), StatusCode::OK);
+        let stats: Value = serde_json::from_slice(
+            &axum::body::to_bytes(stats_res.into_body(), 32 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stats["requests"]["total"], 3);
+        assert_eq!(stats["requests"]["approved"], 1);
+        assert_eq!(stats["requests"]["played"], 1);
+        assert_eq!(stats["requests"]["pending"], 1);
+        assert_eq!(stats["total_votes"], 1);
+        assert_eq!(stats["users"]["total"], 2);
+        assert_eq!(stats["users"]["guests"], 1);
+        assert_eq!(stats["active_sessions"], 2);
+        assert_eq!(stats["top_songs"][0]["title"], "Sandstorm");
+        assert_eq!(stats["top_songs"][0]["count"], 2);
+        assert!(!stats["hourly_requests"].as_array().unwrap().is_empty());
+
+        // CSV export with formula neutralization and quoting
+        let csv_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/api/history.csv")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(csv_res.status(), StatusCode::OK);
+        assert_eq!(
+            csv_res.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/csv; charset=utf-8"
+        );
+        assert!(csv_res
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("klangdeck-history.csv"));
+        let csv_text = String::from_utf8(
+            axum::body::to_bytes(csv_res.into_body(), 64 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(csv_text.starts_with(
+            "id,title,artist,source_type,status,duration_seconds,votes,dedication,created_at\r\n"
+        ));
+        assert!(csv_text.contains("'=CMD|calc,\"Bad, \"\"Actor\"\"\",upload,pending,180.0,0,'+SUM(A1:A9),"));
+        assert!(csv_text.contains("Sandstorm,Darude,text_request,approved,225.0,1,For everyone!,"));
+
+        // Prometheus /metrics
+        let metrics_res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(metrics_res.status(), StatusCode::OK);
+        assert_eq!(
+            metrics_res.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/plain; version=0.0.4; charset=utf-8"
+        );
+        let metrics_text = String::from_utf8(
+            axum::body::to_bytes(metrics_res.into_body(), 32 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(metrics_text.contains("klangdeck_db_ok 1\n"));
+        assert!(metrics_text.contains("klangdeck_queue_approved 1\n"));
+        assert!(metrics_text.contains("klangdeck_queue_pending 1\n"));
+        assert!(metrics_text.contains("klangdeck_active_sessions 2\n"));
+        assert!(metrics_text.contains("klangdeck_player_playing 0\n"));
+        assert!(metrics_text.contains("klangdeck_dj_live 0\n"));
+    }
+
+    #[tokio::test]
+    async fn session_management_lists_revokes_and_enforces_hierarchy() {
+        let (app, pool, super_token, _dir) = build_admin_test_app().await;
+
+        let admin_id: i64 = sqlx::query_scalar(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('sub_admin', 'hash', 'admin', 1) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let guest_id: i64 = sqlx::query_scalar(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('sess_guest', '', 'guest', 1) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let admin_tok_1 = generate_session_token(&pool, admin_id, "10.0.0.1", 30)
+            .await
+            .unwrap();
+        let admin_tok_2 = generate_session_token(&pool, admin_id, "10.0.0.2", 30)
+            .await
+            .unwrap();
+        let guest_tok = generate_session_token(&pool, guest_id, "10.0.0.3", 30)
+            .await
+            .unwrap();
+        // Insert an expired session that should be filtered out of GET /admin/api/sessions
+        sqlx::query(
+            "INSERT INTO sessions (user_id, token, ip_address, expires_at) VALUES (?, 'expired_hash_val', '10.0.0.9', '2020-01-01T00:00:00.000000')",
+        )
+        .bind(guest_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let list_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/api/sessions")
+                    .header(header::COOKIE, format!("session_token={admin_tok_1}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_res.status(), StatusCode::OK);
+        let sessions: Vec<Value> = serde_json::from_slice(
+            &axum::body::to_bytes(list_res.into_body(), 32 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sessions.len(), 4);
+        assert!(sessions.iter().all(|s| s.get("token").is_none()));
+        assert_eq!(
+            sessions
+                .iter()
+                .filter(|s| s["is_current"] == true)
+                .count(),
+            1
+        );
+
+        let super_sid = sessions
+            .iter()
+            .find(|s| s["role"] == "super_admin")
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let guest_sid = sessions
+            .iter()
+            .find(|s| s["role"] == "guest")
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+
+        // Admin cannot revoke super_admin's session
+        let forbid = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/admin/api/sessions/{super_sid}"))
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::COOKIE, format!("session_token={admin_tok_1}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forbid.status(), StatusCode::FORBIDDEN);
+
+        // Admin CAN revoke guest's session
+        let del_guest = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/admin/api/sessions/{guest_sid}"))
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::COOKIE, format!("session_token={admin_tok_1}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_guest.status(), StatusCode::OK);
+
+        // Revoked guest token is now rejected
+        let guest_after = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/requests/mine")
+                    .header(header::COOKIE, format!("session_token={guest_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(guest_after.status(), StatusCode::UNAUTHORIZED);
+
+        // Admin revokes other sessions (clears admin_tok_2 + expired guest row, preserves admin_tok_1 AND super_token)
+        let revoke_others = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/api/sessions/revoke-others")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::COOKIE, format!("session_token={admin_tok_1}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoke_others.status(), StatusCode::OK);
+        let rev_body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(revoke_others.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rev_body["revoked"], 2);
+
+        // admin_tok_2 is now invalid while admin_tok_1 remains valid
+        let tok2_check = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/api/sessions")
+                    .header(header::COOKIE, format!("session_token={admin_tok_2}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tok2_check.status(), StatusCode::UNAUTHORIZED);
+
+        let tok1_still_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/api/sessions")
+                    .header(header::COOKIE, format!("session_token={admin_tok_1}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tok1_still_ok.status(), StatusCode::OK);
+
+        // Super admin revokes all sessions of sub_admin via user_id
+        let revoke_target = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/api/sessions/revoke-others")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={super_token}"))
+                    .body(Body::from(json!({ "user_id": admin_id }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoke_target.status(), StatusCode::OK);
+
+        let tok1_check = app
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/api/sessions")
+                    .header(header::COOKIE, format!("session_token={admin_tok_1}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tok1_check.status(), StatusCode::UNAUTHORIZED);
     }
 }
