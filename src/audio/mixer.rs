@@ -158,7 +158,16 @@ impl AudioMixer {
         }
 
         if queue_for_mix && guard.config.dj_mix_into_music {
-            let incoming_samples = pcm_s16le.len() / 2;
+            // Strictly enforce 4-byte stereo frame alignment so L/R channels can never swap.
+            let aligned_bytes = pcm_s16le.len() - (pcm_s16le.len() % 4);
+            let max_bytes = MAX_DJ_RING_SAMPLES * 2;
+            let slice = if aligned_bytes > max_bytes {
+                // Keep only the newest stereo-aligned frames within the latency cap.
+                &pcm_s16le[aligned_bytes - max_bytes..aligned_bytes]
+            } else {
+                &pcm_s16le[..aligned_bytes]
+            };
+            let incoming_samples = slice.len() / 2;
             let total_after = guard.dj_ring.len() + incoming_samples;
             if total_after > MAX_DJ_RING_SAMPLES {
                 let to_drop = (total_after - MAX_DJ_RING_SAMPLES).min(guard.dj_ring.len());
@@ -166,7 +175,7 @@ impl AudioMixer {
                 let aligned_drop = to_drop - (to_drop % 2);
                 guard.dj_ring.drain(..aligned_drop);
             }
-            for chunk in pcm_s16le.as_chunks::<2>().0 {
+            for chunk in slice.as_chunks::<2>().0 {
                 guard.dj_ring.push_back(i16::from_le_bytes(*chunk));
             }
             return true;
@@ -235,10 +244,11 @@ impl AudioMixer {
         frame_duration_ms: f32,
         now: Instant,
     ) -> f32 {
-        let sample_count = music_pcm.len() / 2;
-        if sample_count == 0 {
+        let stereo_frames = music_pcm.len() / 4;
+        if stereo_frames == 0 {
             return 1.0;
         }
+        let sample_count = stereo_frames * 2;
 
         let (prev_gain, next_gain, dj_samples, overlay_sum) = {
             let mut guard = self.inner.lock().expect("mixer lock poisoned");
@@ -298,7 +308,6 @@ impl AudioMixer {
             return next_gain;
         }
 
-        let stereo_frames = (sample_count / 2).max(1);
         let inv_max = 1.0 / (i16::MAX as f32);
 
         for frame_idx in 0..stereo_frames {
@@ -567,5 +576,44 @@ mod tests {
         assert_eq!(mixer.active_overlay_count(), MAX_CONCURRENT_OVERLAYS);
         mixer.stop_all_overlays();
         assert_eq!(mixer.active_overlay_count(), 0);
+    }
+
+    #[test]
+    fn mixer_handles_short_buffers_and_preserves_stereo_alignment_and_ring_cap() {
+        let mixer = AudioMixer::new(MixerConfig {
+            auto_duck_enabled: true,
+            auto_duck_db: -12.0,
+            auto_duck_threshold_db: -36.0,
+            dj_mix_into_music: true,
+        });
+        let t0 = Instant::now();
+
+        // 2-byte and 3-byte PCM slices must never panic out of bounds even when overlays/ducking are active
+        mixer.trigger_overlay_pcm(vec![4_000i16; 64], 1.0);
+        let mut two_bytes = [0u8; 2];
+        let mut three_bytes = [0u8; 3];
+        mixer.process_music_frame_at(&mut two_bytes, 5.333, t0);
+        mixer.process_music_frame_at(&mut three_bytes, 5.333, t0);
+
+        // Odd-sample (6-byte) and oversized (>MAX_DJ_RING_SAMPLES*2) DJ chunks stay stereo-aligned and capped
+        let mut six_bytes = Vec::new();
+        six_bytes.extend_from_slice(&1_000i16.to_le_bytes());
+        six_bytes.extend_from_slice(&2_000i16.to_le_bytes());
+        six_bytes.extend_from_slice(&9_999i16.to_le_bytes()); // trailing unpaired sample must be dropped
+        assert!(mixer.feed_dj_pcm_at(&six_bytes, true, t0));
+        {
+            let guard = mixer.inner.lock().unwrap();
+            assert_eq!(guard.dj_ring.len(), 2);
+            assert_eq!(guard.dj_ring[0], 1_000);
+            assert_eq!(guard.dj_ring[1], 2_000);
+        }
+
+        let oversized = vec![0u8; (MAX_DJ_RING_SAMPLES + 5_000) * 2];
+        assert!(mixer.feed_dj_pcm_at(&oversized, true, t0));
+        {
+            let guard = mixer.inner.lock().unwrap();
+            assert!(guard.dj_ring.len() <= MAX_DJ_RING_SAMPLES);
+            assert_eq!(guard.dj_ring.len() % 2, 0);
+        }
     }
 }

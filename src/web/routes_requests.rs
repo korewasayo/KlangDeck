@@ -569,6 +569,23 @@ async fn get_live_stream_status(
     Ok(Json(json!(state.live_stream.status())))
 }
 
+/// Wraps an `AsyncRead` stream with an arbitrary drop guard so downstream resources
+/// (such as listener slots or child processes) are notified immediately when Hyper drops the body.
+struct DropGuardReader<R, G> {
+    inner: R,
+    _guard: G,
+}
+
+impl<R: tokio::io::AsyncRead + Unpin, G: Unpin> tokio::io::AsyncRead for DropGuardReader<R, G> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
 async fn stream_live_mp3(
     State(state): State<Arc<AppState>>,
     connect_info: Option<ConnectInfo<SocketAddr>>,
@@ -584,23 +601,32 @@ async fn stream_live_mp3(
         .map_err(ApiError::too_many_requests)?;
 
     let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+    let (close_tx, mut close_rx) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(async move {
         loop {
-            match sub.rx.recv().await {
-                Ok(chunk) => {
-                    if writer.write_all(&chunk).await.is_err() {
-                        break;
+            tokio::select! {
+                _ = &mut close_rx => break,
+                recv = sub.rx.recv() => {
+                    match recv {
+                        Ok(chunk) => {
+                            if writer.write_all(&chunk).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(RecvError::Lagged(_)) => continue,
+                        Err(RecvError::Closed) => break,
                     }
                 }
-                Err(RecvError::Lagged(_)) => continue,
-                Err(RecvError::Closed) => break,
             }
         }
         // Dropping `sub` decrements the active listener count automatically.
         drop(sub);
     });
 
-    let stream = ReaderStream::new(reader);
+    let stream = ReaderStream::new(DropGuardReader {
+        inner: reader,
+        _guard: close_tx,
+    });
     let mut resp = Response::new(Body::from_stream(stream));
     let resp_headers = resp.headers_mut();
     resp_headers.insert(
@@ -5788,6 +5814,41 @@ mod tests {
         assert_eq!(body["max_listeners"], 64);
         assert_eq!(body["encoder_active"], false);
         assert_eq!(body["stream_url"], "/api/stream/live.mp3");
+
+        // Connecting and immediately dropping the stream response body must release the listener slot
+        // cleanly even when ffmpeg is unavailable and zero MP3 chunks are broadcast.
+        let live_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/stream/live.mp3")
+                    .header(header::COOKIE, format!("session_token={guest_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(live_res.status(), StatusCode::OK);
+        drop(live_res);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let after_drop = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/stream/status")
+                    .header(header::COOKIE, format!("session_token={guest_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let after_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(after_drop.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(after_json["listeners"], 0);
     }
 
     #[tokio::test]

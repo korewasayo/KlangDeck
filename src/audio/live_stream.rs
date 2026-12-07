@@ -17,9 +17,12 @@ use tracing::{info, warn};
 use crate::audio::player::AudioPlayer;
 
 pub const MAX_LISTEN_ALONG_LISTENERS: usize = 64;
-const SILENCE_FRAME: [u8; 1024] = [0u8; 1024];
-const FRAME_INTERVAL: Duration = Duration::from_micros(5333);
+/// 20 ms of stereo 48 kHz s16le silence (960 frames * 4 bytes/frame = 3840 bytes).
+const SILENCE_TICK_BYTES: [u8; 3840] = [0u8; 3840];
+const SILENCE_TICK_INTERVAL: Duration = Duration::from_millis(20);
+const SILENCE_GAP_THRESHOLD: Duration = Duration::from_millis(60);
 const IDLE_GRACE_PERIOD: Duration = Duration::from_secs(5);
+const HEALTHY_RUN_RESET: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LiveStreamStatus {
@@ -112,9 +115,27 @@ impl LiveStreamHub {
 
         let hub = Arc::clone(self);
         tokio::spawn(async move {
-            hub.run_encoder_loop().await;
+            let mut backoff_secs: u64 = 1;
+            loop {
+                let started = tokio::time::Instant::now();
+                hub.run_encoder_loop().await;
+                if hub.listeners.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                if started.elapsed() >= HEALTHY_RUN_RESET {
+                    backoff_secs = 1;
+                } else {
+                    // Exponential backoff prevents CPU fork storms when ffmpeg/libmp3lame is unavailable.
+                    let delay = Duration::from_secs(backoff_secs);
+                    backoff_secs = (backoff_secs * 2).min(15);
+                    tokio::time::sleep(delay).await;
+                    if hub.listeners.load(Ordering::Acquire) == 0 {
+                        break;
+                    }
+                }
+            }
             hub.encoder_running.store(false, Ordering::Release);
-            // Re-check in case a listener arrived during teardown
+            // Re-check in case a listener arrived right during final teardown
             if hub.listeners.load(Ordering::Acquire) > 0 {
                 hub.ensure_encoder_started();
             }
@@ -154,6 +175,9 @@ impl LiveStreamHub {
 
         let mut pcm_rx = self.player.subscribe_pcm_tap();
         let mut idle_since: Option<tokio::time::Instant> = None;
+        let mut last_pcm_at = tokio::time::Instant::now() - SILENCE_GAP_THRESHOLD;
+        let mut silence_tick = tokio::time::interval(SILENCE_TICK_INTERVAL);
+        silence_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             if self.listeners.load(Ordering::Acquire) == 0 {
@@ -165,15 +189,29 @@ impl LiveStreamHub {
                 idle_since = None;
             }
 
-            let frame_res = tokio::time::timeout(FRAME_INTERVAL, pcm_rx.recv()).await;
-            let write_res = match frame_res {
-                Ok(Ok(pcm)) if !pcm.is_empty() => stdin.write_all(&pcm).await,
-                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
-                Ok(Err(broadcast::error::RecvError::Closed)) => break,
-                Ok(Ok(_)) | Err(_) => stdin.write_all(&SILENCE_FRAME).await,
-            };
-            if write_res.is_err() {
-                break;
+            tokio::select! {
+                biased;
+                recv = pcm_rx.recv() => {
+                    match recv {
+                        Ok(pcm) if !pcm.is_empty() => {
+                            last_pcm_at = tokio::time::Instant::now();
+                            if stdin.write_all(&pcm).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                _ = silence_tick.tick() => {
+                    // Only emit monotonic 20 ms silence blocks during genuine audio gaps (>60 ms),
+                    // avoiding mid-song jitter dropouts and solo-DJ chopping.
+                    if last_pcm_at.elapsed() >= SILENCE_GAP_THRESHOLD
+                        && stdin.write_all(&SILENCE_TICK_BYTES).await.is_err()
+                    {
+                        break;
+                    }
+                }
             }
         }
 

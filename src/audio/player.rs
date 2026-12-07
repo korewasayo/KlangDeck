@@ -13,7 +13,7 @@ use std::io::Read;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
@@ -250,6 +250,7 @@ pub struct AudioPlayer {
     mixer: AudioMixer,
     events_tx: broadcast::Sender<PlaybackEvent>,
     pcm_tap_tx: broadcast::Sender<Vec<u8>>,
+    soundboard_emitter_active: Arc<AtomicBool>,
 }
 
 impl AudioPlayer {
@@ -280,7 +281,13 @@ impl AudioPlayer {
             mixer: AudioMixer::default(),
             events_tx,
             pcm_tap_tx,
+            soundboard_emitter_active: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn is_music_actively_streaming(&self) -> bool {
+        let guard = self.inner.lock().expect("player lock poisoned");
+        guard.is_playing && !guard.is_paused
     }
 
     /// Subscribe to real-time post-mixer stereo 48 kHz `s16le` PCM frames (for Listen-Along streaming).
@@ -490,14 +497,20 @@ impl AudioPlayer {
             return false;
         };
 
-        let mut guard = self.inner.lock().expect("player lock poisoned");
-        guard.preloaded = Some(deck);
+        let replaced = {
+            let mut guard = self.inner.lock().expect("player lock poisoned");
+            guard.preloaded.replace(deck)
+        };
+        drop(replaced);
         true
     }
 
     pub fn clear_preload(&self) {
-        let mut guard = self.inner.lock().expect("player lock poisoned");
-        guard.preloaded = None;
+        let old = {
+            let mut guard = self.inner.lock().expect("player lock poisoned");
+            guard.preloaded.take()
+        };
+        drop(old);
     }
 
     #[cfg(test)]
@@ -511,6 +524,16 @@ impl AudioPlayer {
         start_time: f64,
         loudness_lufs: Option<f64>,
     ) -> bool {
+        self.play_internal(file_path, start_time, loudness_lufs, true)
+    }
+
+    fn play_internal(
+        &self,
+        file_path: &str,
+        start_time: f64,
+        loudness_lufs: Option<f64>,
+        allow_crossfade: bool,
+    ) -> bool {
         let path = Path::new(file_path);
         if !path.exists() {
             error!("Audio file not found: {file_path}");
@@ -519,13 +542,15 @@ impl AudioPlayer {
 
         let (prev_duration, can_hot_crossfade, crossfade_secs, matching_preload) = {
             let mut guard = self.inner.lock().expect("player lock poisoned");
-            let can_xfade = start_time == 0.0
+            let can_xfade = allow_crossfade
+                && start_time == 0.0
                 && guard.active_emitter_id.is_some()
                 && guard.is_playing
                 && !guard.is_paused
                 && !guard.is_live
                 && guard.crossfade_secs > 0.0;
-            let preloaded = if start_time == 0.0
+            let preloaded = if allow_crossfade
+                && start_time == 0.0
                 && guard
                     .preloaded
                     .as_ref()
@@ -558,32 +583,51 @@ impl AudioPlayer {
         };
 
         if can_hot_crossfade {
-            let mut guard = self.inner.lock().expect("player lock poisoned");
-            if guard.active_emitter_id.is_some()
-                && guard.is_playing
-                && !guard.is_paused
-                && !guard.is_live
-            {
-                guard.generation += 1;
-                let new_gen = guard.generation;
-                guard.duration = deck.duration;
-                guard.start_instant = Some(Instant::now());
-                guard.seek_offset_secs = 0.0;
-                guard.pause_started = None;
-                guard.total_paused = Duration::ZERO;
-                guard.current_file = Some(file_path.to_string());
-                guard.current_loudness_lufs = deck.loudness_lufs;
-                guard.active_children.push(deck.child.clone());
-                guard.pending_transition = Some(PendingTransition {
-                    generation: new_gen,
-                    deck,
-                    crossfade_secs,
-                });
+            let (handed_off, replaced_pending) = {
+                let mut guard = self.inner.lock().expect("player lock poisoned");
+                if guard.active_emitter_id.is_some()
+                    && guard.is_playing
+                    && !guard.is_paused
+                    && !guard.is_live
+                {
+                    guard.generation += 1;
+                    let new_gen = guard.generation;
+                    guard.duration = deck.duration;
+                    guard.start_instant = Some(Instant::now());
+                    guard.seek_offset_secs = 0.0;
+                    guard.pause_started = None;
+                    guard.total_paused = Duration::ZERO;
+                    guard.current_file = Some(file_path.to_string());
+                    guard.current_loudness_lufs = deck.loudness_lufs;
+                    guard.active_children.push(deck.child.clone());
+                    let old_pending = guard.pending_transition.replace(PendingTransition {
+                        generation: new_gen,
+                        deck,
+                        crossfade_secs,
+                    });
+                    (true, old_pending)
+                } else {
+                    (false, None)
+                }
+            };
+            drop(replaced_pending);
+            if handed_off {
                 info!("Crossfading ({crossfade_secs:.1}s) into (VBAN): {file_path}");
                 return true;
             }
+            // Fall through to cold start if emitter exited right before handoff.
+            let Some(cold_deck) =
+                self.spawn_file_deck(file_path, start_time, None, loudness_lufs, known_duration)
+            else {
+                return false;
+            };
+            return self.start_cold_file_emitter(file_path, start_time, cold_deck);
         }
 
+        self.start_cold_file_emitter(file_path, start_time, deck)
+    }
+
+    fn start_cold_file_emitter(&self, file_path: &str, start_time: f64, deck: AudioDeck) -> bool {
         // Standard cold start or seek: stop any previous playback cleanly first.
         self.stop_active_only();
 
@@ -659,7 +703,7 @@ impl AudioPlayer {
 
     /// Stop active playback AND clear any preloaded next track.
     pub fn stop(&self) {
-        let children = {
+        let (pending, preloaded, children) = {
             let mut guard = self.inner.lock().expect("player lock poisoned");
             guard.generation += 1;
             guard.active_emitter_id = None;
@@ -672,10 +716,14 @@ impl AudioPlayer {
             guard.total_paused = Duration::ZERO;
             guard.current_file = None;
             guard.current_loudness_lufs = None;
-            guard.pending_transition = None;
-            guard.preloaded = None;
-            std::mem::take(&mut guard.active_children)
+            (
+                guard.pending_transition.take(),
+                guard.preloaded.take(),
+                std::mem::take(&mut guard.active_children),
+            )
         };
+        drop(pending);
+        drop(preloaded);
         for child in children {
             child.kill_and_wait();
         }
@@ -683,7 +731,7 @@ impl AudioPlayer {
 
     /// Stop active playback while keeping `preloaded` intact (used during cold start / seek).
     fn stop_active_only(&self) {
-        let children = {
+        let (pending, children) = {
             let mut guard = self.inner.lock().expect("player lock poisoned");
             guard.generation += 1;
             guard.active_emitter_id = None;
@@ -696,9 +744,12 @@ impl AudioPlayer {
             guard.total_paused = Duration::ZERO;
             guard.current_file = None;
             guard.current_loudness_lufs = None;
-            guard.pending_transition = None;
-            std::mem::take(&mut guard.active_children)
+            (
+                guard.pending_transition.take(),
+                std::mem::take(&mut guard.active_children),
+            )
         };
+        drop(pending);
         for child in children {
             child.kill_and_wait();
         }
@@ -719,7 +770,8 @@ impl AudioPlayer {
         if target_time < 0.0 || target_time > duration {
             return false;
         }
-        self.play_with_loudness(&file_path, target_time, current_loudness)
+        // Seeking must never hot-crossfade a track over itself or consume a preloaded next track.
+        self.play_internal(&file_path, target_time, current_loudness, false)
     }
 
     pub fn toggle_pause(&self) -> bool {
@@ -862,8 +914,10 @@ impl AudioPlayer {
         let mut cached_route_version: (u64, u64) = (0, 0);
         let mut cached_destinations: Vec<(IpAddr, String)> = Vec::new();
 
-        loop {
+        'emitter: loop {
             let mut auto_transition_event: Option<PlaybackEvent> = None;
+            let mut deferred_drop_outgoing: Option<OutgoingFade> = None;
+            let mut deferred_drop_deck: Option<AudioDeck> = None;
 
             let (should_continue, is_paused) = {
                 let mut guard = self.inner.lock().expect("player lock poisoned");
@@ -875,20 +929,22 @@ impl AudioPlayer {
                         active_generation = pending.generation;
                         if fade_frames > 0 {
                             let prev = std::mem::replace(&mut active_deck, pending.deck);
-                            outgoing = Some(OutgoingFade {
+                            deferred_drop_outgoing = outgoing.replace(OutgoingFade {
                                 deck: prev,
                                 frames_done: 0,
                                 frames_total: fade_frames,
                             });
                         } else {
-                            active_deck = pending.deck;
-                            outgoing = None;
+                            deferred_drop_deck = Some(std::mem::replace(&mut active_deck, pending.deck));
+                            deferred_drop_outgoing = outgoing.take();
                         }
                         guard.active_children.clear();
                         guard.active_children.push(active_deck.child.clone());
                         if let Some(ref out) = outgoing {
                             guard.active_children.push(out.deck.child.clone());
                         }
+                    } else {
+                        deferred_drop_deck = Some(pending.deck);
                     }
                 }
 
@@ -925,7 +981,7 @@ impl AudioPlayer {
 
                                 let fade_frames = secs_to_frames(trigger_secs as f32).max(1);
                                 let prev = std::mem::replace(&mut active_deck, next_deck);
-                                outgoing = Some(OutgoingFade {
+                                deferred_drop_outgoing = outgoing.replace(OutgoingFade {
                                     deck: prev,
                                     frames_done: 0,
                                     frames_total: fade_frames,
@@ -949,6 +1005,8 @@ impl AudioPlayer {
                     (true, false)
                 }
             };
+            drop(deferred_drop_outgoing);
+            drop(deferred_drop_deck);
 
             if let Some(ev) = auto_transition_event {
                 let _ = self.events_tx.send(ev);
@@ -965,43 +1023,64 @@ impl AudioPlayer {
 
             let mut bytes_read = read_up_to(&mut active_deck.stdout, &mut in_pcm).unwrap_or_default();
 
-            // 3. Gapless EOF promotion when a preloaded next track is ready (e.g. crossfade == 0)
+            // 3. Handle EOF: pick up any hot crossfade pending_transition or promote preloaded track
             if bytes_read == 0 {
-                let promoted_event = {
+                let mut eof_drop_outgoing: Option<OutgoingFade> = None;
+                let mut eof_drop_deck: Option<AudioDeck> = None;
+                let (has_pending_handoff, promoted_event) = {
                     let mut guard = self.inner.lock().expect("player lock poisoned");
-                    let still_current = guard.active_emitter_id == Some(emitter_id)
-                        && guard.generation == active_generation
+                    let pending_ready = guard.active_emitter_id == Some(emitter_id)
                         && guard.is_playing
-                        && !guard.is_paused;
-                    if still_current {
-                        if let Some(next_deck) = guard.preloaded.take() {
-                            let from_gen = active_generation;
-                            guard.generation += 1;
-                            let new_gen = guard.generation;
-                            let to_req_id = next_deck.request_id;
-                            guard.duration = next_deck.duration;
-                            guard.start_instant = Some(Instant::now());
-                            guard.seek_offset_secs = 0.0;
-                            guard.pause_started = None;
-                            guard.total_paused = Duration::ZERO;
-                            guard.current_file = Some(next_deck.file_path.clone());
-                            guard.current_loudness_lufs = next_deck.loudness_lufs;
-                            outgoing = None;
-                            active_deck = next_deck;
-                            active_generation = new_gen;
-                            guard.active_children = vec![active_deck.child.clone()];
-                            to_req_id.map(|req_id| PlaybackEvent::AutoTransitioned {
-                                from_generation: from_gen,
-                                to_request_id: req_id,
-                                new_generation: new_gen,
-                            })
-                        } else {
-                            None
-                        }
+                        && guard
+                            .pending_transition
+                            .as_ref()
+                            .is_some_and(|p| p.generation == guard.generation);
+                    if pending_ready {
+                        (true, None)
                     } else {
-                        None
+                        let still_current = guard.active_emitter_id == Some(emitter_id)
+                            && guard.generation == active_generation
+                            && guard.is_playing
+                            && !guard.is_paused;
+                        if still_current {
+                            if let Some(next_deck) = guard.preloaded.take() {
+                                let from_gen = active_generation;
+                                guard.generation += 1;
+                                let new_gen = guard.generation;
+                                let to_req_id = next_deck.request_id;
+                                guard.duration = next_deck.duration;
+                                guard.start_instant = Some(Instant::now());
+                                guard.seek_offset_secs = 0.0;
+                                guard.pause_started = None;
+                                guard.total_paused = Duration::ZERO;
+                                guard.current_file = Some(next_deck.file_path.clone());
+                                guard.current_loudness_lufs = next_deck.loudness_lufs;
+                                eof_drop_outgoing = outgoing.take();
+                                eof_drop_deck = Some(std::mem::replace(&mut active_deck, next_deck));
+                                active_generation = new_gen;
+                                guard.active_children = vec![active_deck.child.clone()];
+                                (
+                                    false,
+                                    to_req_id.map(|req_id| PlaybackEvent::AutoTransitioned {
+                                        from_generation: from_gen,
+                                        to_request_id: req_id,
+                                        new_generation: new_gen,
+                                    }),
+                                )
+                            } else {
+                                (false, None)
+                            }
+                        } else {
+                            (false, None)
+                        }
                     }
                 };
+                drop(eof_drop_outgoing);
+                drop(eof_drop_deck);
+
+                if has_pending_handoff {
+                    continue 'emitter;
+                }
 
                 if let Some(ev) = promoted_event {
                     let _ = self.events_tx.send(ev);
@@ -1013,20 +1092,30 @@ impl AudioPlayer {
                 }
             }
 
-            // Re-check playback state in case stop/pause occurred while reading from ffmpeg.
+            // Re-check playback state in case stop/pause or a manual hot crossfade occurred during read.
             let (vol_now, norm_enabled, target_lufs) = loop {
-                let (still_playing, paused_now, vol, norm, lufs) = {
+                let (still_playing, has_pending_handoff, paused_now, vol, norm, lufs) = {
                     let guard = self.inner.lock().expect("player lock poisoned");
+                    let pending_ready = guard.active_emitter_id == Some(emitter_id)
+                        && guard.is_playing
+                        && guard
+                            .pending_transition
+                            .as_ref()
+                            .is_some_and(|p| p.generation == guard.generation);
                     (
                         guard.active_emitter_id == Some(emitter_id)
                             && guard.generation == active_generation
                             && guard.is_playing,
+                        pending_ready,
                         guard.is_paused,
                         guard.volume,
                         guard.loudness_normalize,
                         guard.loudness_target_lufs,
                     )
                 };
+                if has_pending_handoff {
+                    continue 'emitter;
+                }
                 if !still_playing {
                     drop(outgoing);
                     drop(active_deck);
@@ -1317,7 +1406,7 @@ impl AudioPlayer {
                 continue;
             };
             for dest in dest_list {
-                if !dest.active {
+                if !dest.active || dest.muted {
                     continue;
                 }
                 let matches_music_bus =
@@ -1412,57 +1501,86 @@ impl AudioPlayer {
             .collect();
         let sample_count = samples.len();
 
-        let status = self.get_status();
-        if status.is_playing && !status.is_paused {
-            self.mixer.trigger_overlay_pcm(samples, gain);
-            return Ok(sample_count);
-        }
-
-        // Idle player: emit paced VBAN frames directly so jingles play even between tracks.
-        let destinations = self.collect_active_destinations();
-        if destinations.is_empty() {
-            return Ok(sample_count);
-        }
-        let udp_port = self.udp_port;
         let safe_gain = if gain.is_finite() {
             gain.clamp(0.0, 2.0)
         } else {
             1.0
         };
-        let mixer_ref = self.mixer.clone();
-        let pcm_tap_tx = self.pcm_tap_tx.clone();
-        std::thread::Builder::new()
+        self.mixer.trigger_overlay_pcm(samples, safe_gain);
+
+        // If music is actively streaming, its emitter already drains `self.mixer` overlays.
+        if self.is_music_actively_streaming() {
+            return Ok(sample_count);
+        }
+
+        // Coordinate at most ONE idle soundboard emitter thread so concurrent triggers mix cleanly
+        // without racing on `self.mixer` or emitting colliding VBAN sequence numbers.
+        if self
+            .soundboard_emitter_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(sample_count);
+        }
+
+        struct SoundboardEmitterGuard(Arc<AtomicBool>);
+        impl Drop for SoundboardEmitterGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+
+        let player_ref = self.clone();
+        let active_flag = Arc::clone(&self.soundboard_emitter_active);
+        if let Err(err) = std::thread::Builder::new()
             .name("soundboard-oneshot".to_string())
             .spawn(move || {
+                let _guard = SoundboardEmitterGuard(active_flag);
                 let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
                     return;
                 };
-                mixer_ref.trigger_overlay_pcm(samples, safe_gain);
                 let mut pacer = VbanPacer::new();
                 let mut frame_counter: u32 = 0;
                 let mut buf = [0u8; PCM_FRAME_BYTES];
                 let mut packet = Vec::with_capacity(28 + PCM_FRAME_BYTES);
-                while mixer_ref.active_overlay_count() > 0 {
-                    buf.fill(0);
-                    mixer_ref.process_music_frame(&mut buf, FRAME_DURATION_MS);
-                    if pcm_tap_tx.receiver_count() > 0 {
-                        let _ = pcm_tap_tx.send(buf.to_vec());
+                let mut cached_version: (u64, u64) = (0, 0);
+                let mut destinations: Vec<(IpAddr, String)> = Vec::new();
+                while player_ref.mixer.active_overlay_count() > 0 {
+                    // Yield immediately if music playback starts or resumes.
+                    if player_ref.is_music_actively_streaming() {
+                        break;
                     }
+                    buf.fill(0);
+                    player_ref
+                        .mixer
+                        .process_music_frame(&mut buf, FRAME_DURATION_MS);
+                    player_ref.publish_pcm_tap(&buf);
                     let wait = pacer.next_wait(Instant::now());
                     if !wait.is_zero() {
                         std::thread::sleep(wait);
+                    }
+                    let cur_ver = (
+                        player_ref.vban_engine.routes_version(),
+                        player_ref.output_version.load(Ordering::Acquire),
+                    );
+                    if cur_ver != cached_version {
+                        destinations = player_ref.collect_active_destinations();
+                        cached_version = cur_ver;
                     }
                     for (dest_ip, stream_name) in &destinations {
                         let header = build_vban_header(3, 255, 1, 1, stream_name, frame_counter);
                         packet.clear();
                         packet.extend_from_slice(&header);
                         packet.extend_from_slice(&buf);
-                        let _ = sock.send_to(&packet, SocketAddr::new(*dest_ip, udp_port));
+                        let _ = sock.send_to(&packet, SocketAddr::new(*dest_ip, player_ref.udp_port));
                     }
                     frame_counter = frame_counter.wrapping_add(1);
                 }
             })
-            .map_err(|e| format!("Failed spawning soundboard emitter: {e}"))?;
+        {
+            self.soundboard_emitter_active.store(false, Ordering::Release);
+            return Err(format!("Failed spawning soundboard emitter: {err}"));
+        }
 
         Ok(sample_count)
     }
@@ -1692,5 +1810,39 @@ mod tests {
         assert_eq!(buf[4], crate::vban_engine::VBAN_PROTOCOL_TXT);
         let text = std::str::from_utf8(&buf[28..n]).unwrap();
         assert_eq!(text, "NowPlaying=\"DJ Klang - Song LiveTest\"");
+    }
+
+    #[test]
+    fn collect_active_destinations_excludes_muted_routes() {
+        let dir = tempdir().unwrap();
+        let engine = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        engine
+            .add_route("127.0.0.1", "CableAS1", "192.168.1.10", "CableAS1")
+            .unwrap();
+        engine
+            .add_route("127.0.0.1", "CableAS1", "192.168.1.11", "CableAS1")
+            .unwrap();
+        engine
+            .set_route_gain("127.0.0.1", "CableAS1", "192.168.1.10", None, Some(true))
+            .unwrap();
+
+        let player = AudioPlayer::new(
+            engine,
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            6980,
+            vec![],
+        )
+        .with_music_output("CableAS1".to_string(), vec![]);
+
+        let dests = player.collect_active_destinations();
+        assert_eq!(
+            dests,
+            vec![(
+                "192.168.1.11".parse::<IpAddr>().unwrap(),
+                "CableAS1".to_string()
+            )]
+        );
     }
 }
