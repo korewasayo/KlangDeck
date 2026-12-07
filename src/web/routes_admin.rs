@@ -1973,9 +1973,13 @@ struct BackupRestorePayload {
 }
 
 fn apply_runtime_settings_live(state: &AppState, settings: &RuntimeSettings) {
+    state.set_runtime_settings(settings.clone());
     state
         .rate_limiter
         .set_max_requests(settings.max_requests_per_minute);
+    state
+        .player
+        .set_music_stream_name(&settings.music_stream_name);
     state
         .player
         .set_loudness_normalization(settings.loudness_normalize, settings.loudness_target_lufs);
@@ -3544,6 +3548,27 @@ mod tests {
         .unwrap();
         assert_eq!(backup["schema_version"], 1);
         assert_eq!(backup["station_settings"]["rt_dj_stream_name"], "StudioMic");
+
+        // 2b. Verify runtime dj_stream_name took effect live without restart
+        let dj_status_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/dj/status")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dj_status_res.status(), StatusCode::OK);
+        let dj_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(dj_status_res.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(dj_json["stream_name"], "StudioMic");
 
         // 3. Reject invalid backup restore (bad IP)
         let bad_restore = app

@@ -13,8 +13,8 @@ use std::io::Read;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use tracing::{error, info, warn};
@@ -241,7 +241,8 @@ pub struct AudioPlayer {
     ytdlp_path: String,
     udp_port: u16,
     downloader_proxies: Vec<String>,
-    music_stream_name: String,
+    music_stream_name: Arc<RwLock<String>>,
+    output_version: Arc<AtomicU64>,
     music_dest_ips: Vec<IpAddr>,
     vban_text_enabled: bool,
     vban_text_stream_name: String,
@@ -270,7 +271,8 @@ impl AudioPlayer {
             ytdlp_path,
             udp_port,
             downloader_proxies,
-            music_stream_name: "CableAS1".to_string(),
+            music_stream_name: Arc::new(RwLock::new("CableAS1".to_string())),
+            output_version: Arc::new(AtomicU64::new(1)),
             music_dest_ips: Vec::new(),
             vban_text_enabled: true,
             vban_text_stream_name: "NowPlaying".to_string(),
@@ -296,10 +298,7 @@ impl AudioPlayer {
 
     /// Configure the dedicated music VBAN output stream name and optional explicit destination IPs.
     pub fn with_music_output(mut self, stream_name: String, dest_ips: Vec<String>) -> Self {
-        let trimmed: String = stream_name.trim().chars().take(16).collect();
-        if !trimmed.is_empty() {
-            self.music_stream_name = trimmed;
-        }
+        self.set_music_stream_name(&stream_name);
         let mut parsed = Vec::new();
         let mut seen = HashSet::new();
         for raw in dest_ips {
@@ -316,6 +315,30 @@ impl AudioPlayer {
         }
         self.music_dest_ips = parsed;
         self
+    }
+
+    /// Hot-update the outbound music VBAN stream name and invalidate active emitter route caches.
+    pub fn set_music_stream_name(&self, stream_name: &str) {
+        let trimmed: String = stream_name.trim().chars().take(16).collect();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .music_stream_name
+            .write()
+            .expect("music_stream_name lock poisoned");
+        if *guard != trimmed {
+            *guard = trimmed;
+            self.output_version.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Return the current outbound music VBAN stream name.
+    pub fn music_stream_name(&self) -> String {
+        self.music_stream_name
+            .read()
+            .expect("music_stream_name lock poisoned")
+            .clone()
     }
 
     /// Configure EBU R128 loudness normalization defaults on startup.
@@ -836,7 +859,7 @@ impl AudioPlayer {
         let mut mix_pcm = vec![0u8; PCM_FRAME_BYTES];
         let mut packet = vec![0u8; 28 + PCM_FRAME_BYTES];
         let mut pacer = VbanPacer::new();
-        let mut cached_route_version: u64 = 0;
+        let mut cached_route_version: (u64, u64) = (0, 0);
         let mut cached_destinations: Vec<(IpAddr, String)> = Vec::new();
 
         loop {
@@ -1078,7 +1101,10 @@ impl AudioPlayer {
                 std::thread::sleep(wait);
             }
 
-            let current_version = self.vban_engine.routes_version();
+            let current_version = (
+                self.vban_engine.routes_version(),
+                self.output_version.load(Ordering::Acquire),
+            );
             if current_version != cached_route_version {
                 cached_destinations = self.collect_active_destinations();
                 cached_route_version = current_version;
@@ -1183,7 +1209,7 @@ impl AudioPlayer {
         let mut pcm_buf = vec![0u8; PCM_FRAME_BYTES];
         let mut packet = vec![0u8; 28 + PCM_FRAME_BYTES];
         let mut pacer = VbanPacer::new();
-        let mut cached_route_version: u64 = 0;
+        let mut cached_route_version: (u64, u64) = (0, 0);
         let mut cached_destinations: Vec<(IpAddr, String)> = Vec::new();
 
         loop {
@@ -1251,7 +1277,10 @@ impl AudioPlayer {
                 std::thread::sleep(wait);
             }
 
-            let current_version = self.vban_engine.routes_version();
+            let current_version = (
+                self.vban_engine.routes_version(),
+                self.output_version.load(Ordering::Acquire),
+            );
             if current_version != cached_route_version {
                 cached_destinations = self.collect_active_destinations();
                 cached_route_version = current_version;
@@ -1272,11 +1301,12 @@ impl AudioPlayer {
     }
 
     fn collect_active_destinations(&self) -> Vec<(IpAddr, String)> {
+        let music_stream = self.music_stream_name();
         if !self.music_dest_ips.is_empty() {
             return self
                 .music_dest_ips
                 .iter()
-                .map(|ip| (*ip, self.music_stream_name.clone()))
+                .map(|ip| (*ip, music_stream.clone()))
                 .collect();
         }
 
@@ -1290,14 +1320,14 @@ impl AudioPlayer {
                 if !dest.active {
                     continue;
                 }
-                let matches_music_bus = source_stream == self.music_stream_name
-                    || dest.new_name == self.music_stream_name;
+                let matches_music_bus =
+                    source_stream == music_stream || dest.new_name == music_stream;
                 if !matches_music_bus {
                     continue;
                 }
                 if let Ok(ip) = dest.dest_ip.parse::<IpAddr>() {
                     let target_stream = if dest.new_name.trim().is_empty() {
-                        self.music_stream_name.clone()
+                        music_stream.clone()
                     } else {
                         dest.new_name
                     };
@@ -1308,7 +1338,7 @@ impl AudioPlayer {
         if active.is_empty() {
             active.insert((
                 IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-                self.music_stream_name.clone(),
+                music_stream,
             ));
         }
         active.into_iter().collect()

@@ -269,11 +269,12 @@ async fn try_guest_login(
         .map_err(|e| ApiError::internal(e.to_string()))?;
 
         let user_id = res.last_insert_rowid();
+        let session_timeout = state.runtime_settings_snapshot().session_timeout_minutes;
         let session_token = generate_session_token(
             &state.db,
             user_id,
             ip,
-            state.config.session_timeout_minutes,
+            session_timeout,
         )
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -317,11 +318,12 @@ async fn try_guest_login(
             .map_err(|e| ApiError::internal(e.to_string()))?;
 
         let user_id = res.last_insert_rowid();
+        let session_timeout = state.runtime_settings_snapshot().session_timeout_minutes;
         let session_token = generate_session_token(
             &state.db,
             user_id,
             ip,
-            state.config.session_timeout_minutes,
+            session_timeout,
         )
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -472,11 +474,12 @@ async fn admin_login(
             }
         }
 
+        let session_timeout = state.runtime_settings_snapshot().session_timeout_minutes;
         let session_token = generate_session_token(
             &state.db,
             user_id,
             &ip,
-            state.config.session_timeout_minutes,
+            session_timeout,
         )
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;

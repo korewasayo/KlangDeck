@@ -122,7 +122,7 @@ impl DjVbanEmitter {
         };
         Ok(Self {
             udp_sock,
-            stream_name: state.config.dj_stream_name.clone(),
+            stream_name: state.runtime_settings_snapshot().dj_stream_name,
             udp_port: state.config.vban_dest_port,
             sr_byte,
             frame_counter: 0,
@@ -485,7 +485,7 @@ async fn dj_page(
         "dj_live.html",
         context!(
             user => user,
-            stream_name => state.config.dj_stream_name,
+            stream_name => state.runtime_settings_snapshot().dj_stream_name,
             sample_rate => state.config.dj_sample_rate,
         ),
     )
@@ -510,7 +510,7 @@ async fn dj_status(
         "is_live": snap.is_live,
         "dj_username": snap.live_username,
         "dj_user_id": snap.live_user_id,
-        "stream_name": state.config.dj_stream_name,
+        "stream_name": state.runtime_settings_snapshot().dj_stream_name,
         "queue": snap.queue,
         "queue_len": snap.queue.len(),
     })))

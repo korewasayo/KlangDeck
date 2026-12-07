@@ -47,7 +47,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = CliArgs::parse();
-    let cfg = AppConfig::load();
+    let mut cfg = AppConfig::load();
 
     if let Err(msg) = cfg.validate_startup() {
         error!("{msg}");
@@ -55,6 +55,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let web_port = args.port.unwrap_or(cfg.web_port);
+    cfg.web_port = web_port;
 
     // Ensure required directories exist
     fs::create_dir_all(&cfg.data_dir)?;
@@ -124,6 +125,7 @@ async fn main() -> anyhow::Result<()> {
     let cleanup_upload_dir = cfg.upload_dir.clone();
     let cleanup_audit_days = cfg.audit_log_retention_days;
     let app_state = Arc::new(AppState::new(cfg, db_pool.clone(), engine, player.clone()));
+    app_state.set_runtime_settings(rt_settings.clone());
     app_state
         .rate_limiter
         .set_max_requests(rt_settings.max_requests_per_minute);

@@ -137,11 +137,13 @@ impl AppConfig {
         let max_concurrent_downloads = env_parse::<usize>("MAX_CONCURRENT_DOWNLOADS", 2).clamp(1, 16);
         let download_timeout_secs = env_parse::<u64>("DOWNLOAD_TIMEOUT_SECS", 120).clamp(10, 600);
 
-        let session_timeout_minutes = env_parse("SESSION_TIMEOUT_MINUTES", 30);
+        let session_timeout_minutes =
+            env_parse::<i64>("SESSION_TIMEOUT_MINUTES", 30).clamp(5, 10_080);
         let session_ip_binding =
             SessionIpBinding::parse_env(&env_string("SESSION_IP_BINDING", "none"));
-        let max_requests_per_minute = env_parse("MAX_REQUESTS_PER_MINUTE", 60);
-        let link_expiry_minutes = env_parse("LINK_EXPIRY_MINUTES", 10);
+        let max_requests_per_minute =
+            env_parse::<usize>("MAX_REQUESTS_PER_MINUTE", 60).clamp(10, 10_000);
+        let link_expiry_minutes = env_parse::<i64>("LINK_EXPIRY_MINUTES", 10).clamp(1, 43_200);
         let audit_log_retention_days =
             env_parse::<i64>("AUDIT_LOG_RETENTION_DAYS", 30).clamp(1, 3650);
 
@@ -152,7 +154,14 @@ impl AppConfig {
         let domain = env_string("DOMAIN", "localhost");
 
         let raw_dj_name = env_string("DJ_STREAM_NAME", "DJLive");
-        let dj_stream_name: String = raw_dj_name.chars().take(16).collect();
+        let dj_stream_name: String = {
+            let trimmed: String = raw_dj_name.trim().chars().take(16).collect();
+            if trimmed.is_empty() {
+                "DJLive".to_string()
+            } else {
+                trimmed
+            }
+        };
         let dj_sample_rate = env_parse("DJ_SAMPLE_RATE", 48000);
 
         let raw_music_name = env_string("MUSIC_STREAM_NAME", "CableAS1");
@@ -330,9 +339,11 @@ fn resolve_ffmpeg_binaries(base_dir: &Path) -> (String, String, String) {
             let p = PathBuf::from(trimmed);
             if p.is_dir() {
                 let cand = p.join(exe_name("ffmpeg"));
-                ffmpeg_dir = Some(p.clone());
-                ffmpeg_bin = Some(if cand.exists() { cand } else { p });
-            } else if p.exists() {
+                if cand.is_file() {
+                    ffmpeg_dir = Some(p);
+                    ffmpeg_bin = Some(cand);
+                }
+            } else if p.is_file() {
                 ffmpeg_dir = p.parent().map(Path::to_path_buf);
                 ffmpeg_bin = Some(p);
             }

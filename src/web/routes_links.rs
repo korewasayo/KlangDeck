@@ -139,18 +139,13 @@ async fn generate_links(
     let upload_window_minutes = data.upload_window_minutes.unwrap_or(60).max(1);
     let is_public = data.is_public.unwrap_or(true);
 
-    let base_url = if state.config.domain != "localhost" {
-        format!("https://{}/", state.config.domain)
-    } else {
-        format!("http://localhost:{}/", state.config.web_port)
-    };
-
+    let default_expiry = state.runtime_settings_snapshot().link_expiry_minutes;
     let mut urls = Vec::with_capacity(count as usize);
     for _ in 0..count {
         let token = generate_access_link(
             &state.db,
             user.id,
-            state.config.link_expiry_minutes,
+            default_expiry,
             AccessLinkOptions {
                 expiry_minutes,
                 purpose: purpose.clone(),
@@ -171,7 +166,7 @@ async fn generate_links(
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
 
-        urls.push(format!("{base_url}login?token={token}"));
+        urls.push(build_join_url(&state, &headers, &token));
     }
 
     let ip = get_client_ip(peer, &headers);

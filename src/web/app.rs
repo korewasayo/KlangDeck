@@ -22,7 +22,7 @@ use tracing::{error, warn};
 use crate::audio::live_stream::LiveStreamHub;
 use crate::audio::player::AudioPlayer;
 use crate::config::AppConfig;
-use crate::database::models::add_audit_log;
+use crate::database::models::{add_audit_log, RuntimeSettings};
 use crate::security::api_keys::{authenticate_api_key, extract_api_key};
 use crate::security::auth::safe_log_field;
 use crate::security::client_ip::get_client_ip;
@@ -75,6 +75,7 @@ impl Drop for DownloadQueueGuard {
 #[derive(Clone)]
 pub struct AppState {
     pub config: AppConfig,
+    pub runtime_settings: Arc<std::sync::RwLock<RuntimeSettings>>,
     pub db: SqlitePool,
     pub vban: Arc<VbanEngine>,
     pub player: AudioPlayer,
@@ -110,9 +111,13 @@ impl AppState {
             config.ffmpeg_path.clone(),
             player.clone(),
         ));
+        let runtime_settings = Arc::new(std::sync::RwLock::new(
+            RuntimeSettings::from_app_config(&config),
+        ));
 
         Self {
             config,
+            runtime_settings,
             db,
             vban,
             player,
@@ -126,6 +131,22 @@ impl AppState {
             advance_lock: Arc::new(AsyncMutex::new(())),
             events,
         }
+    }
+
+    /// Read a snapshot of the live runtime settings (updated immediately by `/admin/api/settings`).
+    pub fn runtime_settings_snapshot(&self) -> RuntimeSettings {
+        self.runtime_settings
+            .read()
+            .expect("runtime_settings lock poisoned")
+            .clone()
+    }
+
+    /// Update the live in-memory runtime settings snapshot.
+    pub fn set_runtime_settings(&self, settings: RuntimeSettings) {
+        *self
+            .runtime_settings
+            .write()
+            .expect("runtime_settings lock poisoned") = settings.normalized();
     }
 
     /// Broadcast a live notification to all connected SSE clients (non-blocking).
@@ -201,11 +222,12 @@ impl AppState {
             return Ok(None);
         };
         let ip = get_client_ip(peer_ip, headers);
+        let session_timeout = self.runtime_settings_snapshot().session_timeout_minutes;
         get_session_user(
             &self.db,
             &token,
             Some(&ip),
-            self.config.session_timeout_minutes,
+            session_timeout,
             self.config.session_ip_binding,
         )
         .await
