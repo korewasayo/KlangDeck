@@ -191,6 +191,7 @@
         <h2>VBAN Bridge Admin 🎛️</h2>
         <div class="user-info">
             <button type="button" id="btn-theme-toggle" class="btn btn-secondary btn-sm">☀️ Light</button>
+            <button type="button" id="btn-desktop-alerts" class="btn btn-secondary btn-sm">🔕 Alerts Off</button>
             <a href="/now-playing" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-sm">📺 TV Display</a>
             <a href="/overlay/obs" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-sm">🎬 OBS Overlay</a>
             <a href="/admin/poster" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-sm">🖨️ QR Poster</a>
@@ -722,6 +723,36 @@
                         </tbody>
                     </table>
                 </div>
+            </div>
+
+            <div class="card" style="background-color: var(--bg-element); margin-bottom: 18px;">
+                <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:10px;">
+                    <h4 style="margin:0;">Webhooks (Discord &amp; Telegram)</h4>
+                    <button type="button" id="btn-test-webhooks" class="btn btn-secondary btn-sm">📨 Send Test</button>
+                </div>
+                <form id="webhooks-form" class="form-box">
+                    <div class="row">
+                        <div class="col-md-6 mb-3">
+                            <label><input type="checkbox" id="wh-discord-enabled"> Enable Discord Webhook</label>
+                            <input type="url" id="wh-discord-url" class="form-control" placeholder="https://discord.com/api/webhooks/..." autocomplete="off">
+                            <small id="wh-discord-status" style="color:var(--text-secondary);"></small>
+                        </div>
+                        <div class="col-md-6 mb-3">
+                            <label><input type="checkbox" id="wh-telegram-enabled"> Enable Telegram Bot</label>
+                            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                                <input type="password" id="wh-telegram-token" class="form-control" placeholder="Bot token (123456:ABC...)" autocomplete="off" style="flex:1; min-width:160px;">
+                                <input type="text" id="wh-telegram-chat-id" class="form-control" placeholder="Chat ID (-100... or @channel)" style="flex:1; min-width:140px;">
+                            </div>
+                            <small id="wh-telegram-status" style="color:var(--text-secondary);"></small>
+                        </div>
+                    </div>
+                    <div class="flex-row" style="gap: 14px; flex-wrap: wrap; align-items: center;">
+                        <label><input type="checkbox" id="wh-evt-request" checked> New Requests</label>
+                        <label><input type="checkbox" id="wh-evt-dj" checked> DJ Live</label>
+                        <label><input type="checkbox" id="wh-evt-skip" checked> Track Skips</label>
+                        <button type="submit" class="btn btn-primary btn-sm">💾 Save Webhooks</button>
+                    </div>
+                </form>
             </div>
 
             <div class="card" style="background-color: var(--bg-element);">

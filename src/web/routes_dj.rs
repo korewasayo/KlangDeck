@@ -22,6 +22,7 @@ use tracing::{error, info, warn};
 use crate::security::rbac::{has_permission, AuthenticatedUser};
 use crate::vban_engine::{build_vban_header, sample_rate_to_vban_sr, VBAN_HEADER_LEN};
 use crate::web::app::{origin_matches_host, peer_ip_from_opt, ApiError, AppState};
+use crate::webhooks::{spawn_webhook_dispatch, WebhookNotification};
 
 const STEREO_S16LE_FRAME_BYTES: usize = 4;
 const MAX_VBAN_SAMPLES_PER_PACKET: usize = 256;
@@ -156,6 +157,12 @@ async fn handle_dj_socket(
     }
 
     info!("🎤 DJ '{}' started live mic stream.", user.username);
+    spawn_webhook_dispatch(
+        state.db.clone(),
+        WebhookNotification::DjLive {
+            username: user.username.clone(),
+        },
+    );
 
     let udp_sock = match UdpSocket::bind("0.0.0.0:0") {
         Ok(s) => s,

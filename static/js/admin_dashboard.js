@@ -4,6 +4,76 @@
     let currentQueue = [];
     const selectedRequestIds = new Set();
     let draggedApprovedId = null;
+    let initialPendingSeeded = false;
+    const seenPendingIds = new Set();
+    let desktopAlertsEnabled = false;
+    try {
+        desktopAlertsEnabled = localStorage.getItem('klangdeck_admin_alerts') === '1';
+    } catch (_) {
+        desktopAlertsEnabled = false;
+    }
+
+    function updateDesktopAlertsBtn() {
+        const btn = document.getElementById('btn-desktop-alerts');
+        if (!btn) return;
+        const granted = typeof Notification !== 'undefined' && Notification.permission === 'granted';
+        const active = desktopAlertsEnabled && granted;
+        btn.textContent = active ? '🔔 Alerts On' : '🔕 Alerts Off';
+    }
+
+    const alertsBtn = document.getElementById('btn-desktop-alerts');
+    if (alertsBtn) {
+        updateDesktopAlertsBtn();
+        alertsBtn.addEventListener('click', async () => {
+            if (typeof Notification === 'undefined') {
+                showToast('Browser notifications are not supported here.', 'error');
+                return;
+            }
+            if (!desktopAlertsEnabled) {
+                const perm = Notification.permission === 'granted'
+                    ? 'granted'
+                    : await Notification.requestPermission();
+                if (perm !== 'granted') {
+                    showToast('Notification permission denied.', 'error');
+                    return;
+                }
+                desktopAlertsEnabled = true;
+            } else {
+                desktopAlertsEnabled = false;
+            }
+            try {
+                localStorage.setItem('klangdeck_admin_alerts', desktopAlertsEnabled ? '1' : '0');
+            } catch (_) {}
+            updateDesktopAlertsBtn();
+            showToast(desktopAlertsEnabled ? 'Desktop alerts enabled' : 'Desktop alerts disabled');
+        });
+    }
+
+    function notifyNewPendingRequests(items) {
+        const pending = (items || []).filter(i => String(i.status || '').toLowerCase() === 'pending');
+        if (!initialPendingSeeded) {
+            pending.forEach(i => seenPendingIds.add(i.id));
+            initialPendingSeeded = true;
+            return;
+        }
+        const newlyAdded = pending.filter(i => !seenPendingIds.has(i.id));
+        pending.forEach(i => seenPendingIds.add(i.id));
+        if (
+            newlyAdded.length > 0 &&
+            desktopAlertsEnabled &&
+            typeof Notification !== 'undefined' &&
+            Notification.permission === 'granted'
+        ) {
+            const first = newlyAdded[0];
+            const title = newlyAdded.length === 1
+                ? 'New KlangDeck Request'
+                : `${newlyAdded.length} New KlangDeck Requests`;
+            const body = `${first.title || 'Untitled'} — ${first.artist || 'Unknown'} (${first.requested_by || 'Guest'})`;
+            try {
+                new Notification(title, { body });
+            } catch (_) {}
+        }
+    }
 
     // ---- Helpers ----
     function isSafeHttpUrl(raw) {
@@ -172,6 +242,7 @@
 
             let playingItem = null;
             currentQueue = data;
+            notifyNewPendingRequests(data);
             const selectableIdSet = new Set(
                 data
                     .filter(i => isBulkSelectableStatus(String(i.status || '').toLowerCase()))
@@ -1704,10 +1775,88 @@
         }
     }
 
+    async function fetchWebhooksConfig() {
+        try {
+            const cfg = await fetchAPI('/admin/api/webhooks');
+            const dEn = document.getElementById('wh-discord-enabled');
+            const dUrl = document.getElementById('wh-discord-url');
+            const dStat = document.getElementById('wh-discord-status');
+            const tEn = document.getElementById('wh-telegram-enabled');
+            const tTok = document.getElementById('wh-telegram-token');
+            const tChat = document.getElementById('wh-telegram-chat-id');
+            const tStat = document.getElementById('wh-telegram-status');
+            const evtReq = document.getElementById('wh-evt-request');
+            const evtDj = document.getElementById('wh-evt-dj');
+            const evtSkip = document.getElementById('wh-evt-skip');
+
+            if (dEn) dEn.checked = Boolean(cfg.discord_enabled);
+            if (dUrl) dUrl.value = '';
+            if (dStat) {
+                dStat.textContent = cfg.discord_configured
+                    ? `Configured (${cfg.discord_webhook_masked}) — leave blank to keep`
+                    : 'Not configured';
+            }
+            if (tEn) tEn.checked = Boolean(cfg.telegram_enabled);
+            if (tTok) tTok.value = '';
+            if (tChat) tChat.value = cfg.telegram_chat_id || '';
+            if (tStat) {
+                tStat.textContent = cfg.telegram_configured
+                    ? `Token saved (${cfg.telegram_bot_token_masked}) — leave blank to keep`
+                    : 'Not configured';
+            }
+            if (evtReq) evtReq.checked = Boolean(cfg.notify_on_new_request);
+            if (evtDj) evtDj.checked = Boolean(cfg.notify_on_dj_live);
+            if (evtSkip) evtSkip.checked = Boolean(cfg.notify_on_skip);
+        } catch (err) {
+            console.error('Failed to load webhook settings', err);
+        }
+    }
+
+    const webhooksForm = document.getElementById('webhooks-form');
+    if (webhooksForm) {
+        webhooksForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            try {
+                const payload = {
+                    discord_enabled: document.getElementById('wh-discord-enabled').checked,
+                    discord_webhook_url: document.getElementById('wh-discord-url').value.trim(),
+                    telegram_enabled: document.getElementById('wh-telegram-enabled').checked,
+                    telegram_bot_token: document.getElementById('wh-telegram-token').value.trim(),
+                    telegram_chat_id: document.getElementById('wh-telegram-chat-id').value.trim(),
+                    notify_on_new_request: document.getElementById('wh-evt-request').checked,
+                    notify_on_dj_live: document.getElementById('wh-evt-dj').checked,
+                    notify_on_skip: document.getElementById('wh-evt-skip').checked
+                };
+                await fetchAPI('/admin/api/webhooks', 'PATCH', payload);
+                showToast('Webhook settings saved');
+                fetchWebhooksConfig();
+            } catch (err) {
+                showToast(err.message, 'error');
+            }
+        });
+    }
+
+    const testWebhooksBtn = document.getElementById('btn-test-webhooks');
+    if (testWebhooksBtn) {
+        testWebhooksBtn.addEventListener('click', async () => {
+            try {
+                const res = await fetchAPI('/admin/api/webhooks/test', 'POST');
+                const parts = [];
+                if (res.discord) parts.push(`Discord: ${res.discord.ok ? 'OK' : res.discord.detail}`);
+                if (res.telegram) parts.push(`Telegram: ${res.telegram.ok ? 'OK' : res.telegram.detail}`);
+                const allOk = (!res.discord || res.discord.ok) && (!res.telegram || res.telegram.ok);
+                showToast(parts.join(' · ') || 'No channels enabled', allOk ? 'success' : 'error');
+            } catch (err) {
+                showToast(err.message, 'error');
+            }
+        });
+    }
+
     async function fetchSystemInsights() {
         await Promise.all([
             fetchAdminStats(),
             fetchSystemHealth(),
+            fetchWebhooksConfig(),
             fetchActiveSessions()
         ]);
     }

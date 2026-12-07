@@ -27,6 +27,11 @@ use crate::security::tokens::{
     hash_session_token, invalidate_all_user_sessions, parse_utc_timestamp,
 };
 use crate::web::app::{peer_ip_from_opt, ApiError, AppState};
+use crate::webhooks::{
+    deliver_webhook_notification, load_webhook_config, save_webhook_config,
+    validate_discord_webhook_url, validate_telegram_bot_token, validate_telegram_chat_id,
+    WebhookNotification,
+};
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -60,6 +65,11 @@ pub fn router() -> Router<Arc<AppState>> {
             "/admin/api/sessions/revoke-others",
             post(revoke_other_sessions),
         )
+        .route(
+            "/admin/api/webhooks",
+            get(get_webhooks_config).patch(update_webhooks_config),
+        )
+        .route("/admin/api/webhooks/test", post(test_webhooks))
         .route("/metrics", get(get_prometheus_metrics))
 }
 
@@ -1385,6 +1395,151 @@ async fn get_prometheus_metrics(
     Ok(resp)
 }
 
+#[derive(Deserialize)]
+struct WebhookConfigPatch {
+    discord_enabled: Option<bool>,
+    discord_webhook_url: Option<String>,
+    clear_discord_webhook: Option<bool>,
+    telegram_enabled: Option<bool>,
+    telegram_bot_token: Option<String>,
+    clear_telegram_bot_token: Option<bool>,
+    telegram_chat_id: Option<String>,
+    notify_on_new_request: Option<bool>,
+    notify_on_dj_live: Option<bool>,
+    notify_on_skip: Option<bool>,
+}
+
+async fn get_webhooks_config(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "view_dashboard")
+        .await?;
+    let cfg = load_webhook_config(&state.db).await;
+    Ok(Json(json!(cfg.to_public())))
+}
+
+async fn update_webhooks_config(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Json(patch): Json<WebhookConfigPatch>,
+) -> Result<Json<Value>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let user = state
+        .require_permission(&headers, peer, "manage_users")
+        .await?;
+
+    let mut cfg = load_webhook_config(&state.db).await;
+
+    if let Some(enabled) = patch.discord_enabled {
+        cfg.discord_enabled = enabled;
+    }
+    if patch.clear_discord_webhook.unwrap_or(false) {
+        cfg.discord_webhook_url.clear();
+    } else if let Some(ref raw_url) = patch.discord_webhook_url {
+        let trimmed = raw_url.trim();
+        if !trimmed.is_empty() {
+            cfg.discord_webhook_url =
+                validate_discord_webhook_url(trimmed).map_err(ApiError::bad_request)?;
+        }
+    }
+
+    if let Some(enabled) = patch.telegram_enabled {
+        cfg.telegram_enabled = enabled;
+    }
+    if patch.clear_telegram_bot_token.unwrap_or(false) {
+        cfg.telegram_bot_token.clear();
+    } else if let Some(ref raw_tok) = patch.telegram_bot_token {
+        let trimmed = raw_tok.trim();
+        if !trimmed.is_empty() {
+            cfg.telegram_bot_token =
+                validate_telegram_bot_token(trimmed).map_err(ApiError::bad_request)?;
+        }
+    }
+    if let Some(ref raw_chat) = patch.telegram_chat_id {
+        cfg.telegram_chat_id =
+            validate_telegram_chat_id(raw_chat).map_err(ApiError::bad_request)?;
+    }
+
+    if let Some(v) = patch.notify_on_new_request {
+        cfg.notify_on_new_request = v;
+    }
+    if let Some(v) = patch.notify_on_dj_live {
+        cfg.notify_on_dj_live = v;
+    }
+    if let Some(v) = patch.notify_on_skip {
+        cfg.notify_on_skip = v;
+    }
+
+    save_webhook_config(&state.db, &cfg)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let ip = get_client_ip(peer, &headers);
+    let detail = format!(
+        "Updated webhook config (discord={}, telegram={})",
+        cfg.discord_enabled, cfg.telegram_enabled
+    );
+    let _ = add_audit_log(
+        &state.db,
+        Some(user.id),
+        "update_webhooks",
+        Some(&detail),
+        Some(&ip),
+        Some("administration"),
+        Some("PATCH"),
+        Some("/admin/api/webhooks"),
+        None,
+    )
+    .await;
+
+    Ok(Json(json!(cfg.to_public())))
+}
+
+async fn test_webhooks(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let user = state
+        .require_permission(&headers, peer, "manage_users")
+        .await?;
+
+    let cfg = load_webhook_config(&state.db).await;
+    if !cfg.discord_enabled && !cfg.telegram_enabled {
+        return Err(ApiError::bad_request(
+            "Enable Discord or Telegram webhooks before sending a test.",
+        ));
+    }
+
+    let report = deliver_webhook_notification(
+        &cfg,
+        &WebhookNotification::Test {
+            triggered_by: user.username.clone(),
+        },
+    )
+    .await;
+
+    let ok_discord = report.discord.as_ref().map(|r| match r {
+        Ok(status) => json!({"ok": true, "detail": status}),
+        Err(err) => json!({"ok": false, "detail": err}),
+    });
+    let ok_telegram = report.telegram.as_ref().map(|r| match r {
+        Ok(status) => json!({"ok": true, "detail": status}),
+        Err(err) => json!({"ok": false, "detail": err}),
+    });
+
+    Ok(Json(json!({
+        "status": "completed",
+        "discord": ok_discord,
+        "telegram": ok_telegram,
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1981,5 +2136,93 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(tok1_check.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn webhooks_admin_api_validates_urls_masks_secrets_and_enforces_rbac() {
+        let (app, pool, admin_token, _dir) = build_admin_test_app().await;
+
+        let guest_id: i64 = sqlx::query(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('guest_wh', '', 'guest', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        let guest_tok = generate_session_token(&pool, guest_id, "unknown", 30)
+            .await
+            .unwrap();
+
+        // Guest forbidden
+        let g_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/api/webhooks")
+                    .header(header::COOKIE, format!("session_token={guest_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(g_res.status(), StatusCode::FORBIDDEN);
+
+        // SSRF URL rejected with 400
+        let ssrf_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/admin/api/webhooks")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::from(
+                        r#"{"discord_enabled":true,"discord_webhook_url":"http://169.254.169.254/latest/meta-data"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ssrf_res.status(), StatusCode::BAD_REQUEST);
+
+        // Valid Discord + Telegram saved and masked on response
+        let ok_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/admin/api/webhooks")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::from(
+                        r#"{"discord_enabled":true,"discord_webhook_url":"https://discord.com/api/webhooks/111111/superSecretTokenXYZ","telegram_enabled":true,"telegram_bot_token":"999999:AAH_superSecretBotToken","telegram_chat_id":"-100123456"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_res.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(ok_res.into_body(), 8192).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["discord_configured"], true);
+        assert_eq!(body["telegram_configured"], true);
+        assert!(body["discord_webhook_masked"]
+            .as_str()
+            .unwrap()
+            .starts_with("••••"));
+        assert!(!body["discord_webhook_masked"]
+            .as_str()
+            .unwrap()
+            .contains("https://"));
+        assert!(!body["telegram_bot_token_masked"]
+            .as_str()
+            .unwrap()
+            .contains("999999:"));
     }
 }

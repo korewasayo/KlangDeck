@@ -47,6 +47,7 @@ use crate::security::file_validator::{
 };
 use crate::security::rbac::has_permission;
 use crate::web::app::{peer_ip_from_opt, ApiError, AppEvent, AppState};
+use crate::webhooks::{spawn_webhook_dispatch, WebhookNotification};
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
@@ -739,6 +740,17 @@ async fn submit_request(
         )
         .await;
         state.emit_event(AppEvent::QueueUpdated);
+        spawn_webhook_dispatch(
+            state.db.clone(),
+            WebhookNotification::NewRequest {
+                title: cached.title.clone(),
+                artist: cached.artist.clone(),
+                requester: user.username.clone(),
+                source_type: "library".to_string(),
+                status: initial_status.to_string(),
+                dedication: safe_dedication.clone(),
+            },
+        );
 
         return Ok(Json(json!({
             "status": "success",
@@ -832,6 +844,17 @@ async fn submit_request(
     });
 
     state.emit_event(AppEvent::QueueUpdated);
+    spawn_webhook_dispatch(
+        state.db.clone(),
+        WebhookNotification::NewRequest {
+            title: safe_title.clone(),
+            artist: safe_artist.clone(),
+            requester: user.username.clone(),
+            source_type: "text_request".to_string(),
+            status: initial_status.to_string(),
+            dedication: safe_dedication.clone(),
+        },
+    );
 
     Ok(Json(json!({
         "status": "success",
@@ -1141,6 +1164,17 @@ async fn upload_request(
     .await;
 
     state.emit_event(AppEvent::QueueUpdated);
+    spawn_webhook_dispatch(
+        state.db.clone(),
+        WebhookNotification::NewRequest {
+            title: safe_title.clone(),
+            artist: safe_artist.clone(),
+            requester: user.username.clone(),
+            source_type: "upload".to_string(),
+            status: initial_status.to_string(),
+            dedication: safe_dedication.clone(),
+        },
+    );
 
     // Analyze EBU R128 loudness asynchronously if not already cached in Media Library.
     if cached_lufs.is_none() {
