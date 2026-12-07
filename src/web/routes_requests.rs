@@ -37,7 +37,8 @@ use crate::audio::mixer::MixerConfig;
 use crate::audio::station::{advance_queue, StationAdvanceError};
 use crate::database::library::{
     enforce_library_disk_quota, find_library_by_source_url, get_library_usage,
-    register_or_dedup_media, remove_mp3_if_unreferenced, MediaLibraryRow,
+    record_library_play_by_path, register_or_dedup_media, remove_mp3_if_unreferenced,
+    MediaLibraryRow,
 };
 use crate::database::models::{
     add_audit_log, load_station_rules, save_station_rules, StationRules,
@@ -1756,6 +1757,7 @@ async fn toggle_skip_vote(
         ));
     }
 
+    let expected_gen = state.player.current_generation();
     let playing: Option<(i64, String, Option<String>)> = sqlx::query_as(
         "SELECT id, title, artist FROM music_requests WHERE status = 'playing' ORDER BY id DESC LIMIT 1",
     )
@@ -1802,49 +1804,54 @@ async fn toggle_skip_vote(
             .map_err(|e| ApiError::internal(e.to_string()))?;
 
     if skip_votes >= rules.skip_vote_threshold {
-        let _ = sqlx::query("DELETE FROM skip_votes WHERE request_id = ?")
+        // Atomically claim the skip transition so concurrent threshold-crossing votes never double-skip.
+        let claimed = sqlx::query("DELETE FROM skip_votes WHERE request_id = ?")
             .bind(req_id)
             .execute(&state.db)
+            .await
+            .map(|r| r.rows_affected() > 0)
+            .unwrap_or(false);
+
+        if claimed {
+            let _ = advance_queue(
+                &state.db,
+                &state.player,
+                &state.advance_lock,
+                &state.events,
+                Some(expected_gen),
+                true,
+            )
             .await;
 
-        let _ = advance_queue(
-            &state.db,
-            &state.player,
-            &state.advance_lock,
-            &state.events,
-            None,
-            true,
-        )
-        .await;
+            let detail = format!(
+                "Vote-to-Skip triggered on track {req_id} ('{title}') with {skip_votes}/{} votes",
+                rules.skip_vote_threshold
+            );
+            let _ = add_audit_log(
+                &state.db,
+                Some(user.id),
+                "vote_skip_triggered",
+                Some(&detail),
+                Some(&ip),
+                Some("media"),
+                Some("POST"),
+                Some("/api/requests/now-playing/skip-vote"),
+                None,
+            )
+            .await;
 
-        let detail = format!(
-            "Vote-to-Skip triggered on track {req_id} ('{title}') with {skip_votes}/{} votes",
-            rules.skip_vote_threshold
-        );
-        let _ = add_audit_log(
-            &state.db,
-            Some(user.id),
-            "vote_skip_triggered",
-            Some(&detail),
-            Some(&ip),
-            Some("media"),
-            Some("POST"),
-            Some("/api/requests/now-playing/skip-vote"),
-            None,
-        )
-        .await;
-
-        spawn_webhook_dispatch(
-            state.db.clone(),
-            WebhookNotification::TrackSkipped {
-                title,
-                artist: artist.unwrap_or_else(|| "Unknown Artist".to_string()),
-                reason: format!(
-                    "Reached {skip_votes}/{} guest skip votes",
-                    rules.skip_vote_threshold
-                ),
-            },
-        );
+            spawn_webhook_dispatch(
+                state.db.clone(),
+                WebhookNotification::TrackSkipped {
+                    title,
+                    artist: artist.unwrap_or_else(|| "Unknown Artist".to_string()),
+                    reason: format!(
+                        "Reached {skip_votes}/{} guest skip votes",
+                        rules.skip_vote_threshold
+                    ),
+                },
+            );
+        }
 
         return Ok(Json(json!({
             "status": "skipped",
@@ -2095,7 +2102,7 @@ async fn approve_request(
         .await?;
 
     sqlx::query(
-        "UPDATE music_requests SET status = 'approved', reviewed_by = ?, reviewed_at = datetime('now') WHERE id = ?",
+        "UPDATE music_requests SET status = 'approved', reviewed_by = ?, reviewed_at = datetime('now') WHERE id = ? AND status != 'playing'",
     )
     .bind(user.id)
     .bind(request_id)
@@ -2469,6 +2476,7 @@ async fn update_station_rules(
     )
     .await;
 
+    state.emit_event(AppEvent::PlayerUpdated);
     Ok(Json(saved))
 }
 
@@ -2484,13 +2492,25 @@ async fn reject_request(
         .require_permission(&headers, peer, "manage_requests")
         .await?;
 
-    let mp3_path: Option<String> =
-        sqlx::query_scalar("SELECT mp3_path FROM music_requests WHERE id = ?")
+    let _advance_guard = state.advance_lock.lock().await;
+    let existing: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT status, mp3_path FROM music_requests WHERE id = ?")
             .bind(request_id)
             .fetch_optional(&state.db)
             .await
-            .map_err(|e| ApiError::internal(e.to_string()))?
-            .flatten();
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let was_playing = existing.as_ref().is_some_and(|(st, _)| st == "playing");
+    let mp3_path = existing.and_then(|(_, p)| p);
+
+    if was_playing {
+        state.player.stop();
+        state.player.send_now_playing_text("", "");
+        let _ = sqlx::query("DELETE FROM skip_votes WHERE request_id = ?")
+            .bind(request_id)
+            .execute(&state.db)
+            .await;
+    }
 
     let reason = data.reason.unwrap_or_default();
     sqlx::query(
@@ -2523,6 +2543,9 @@ async fn reject_request(
     .await;
 
     state.emit_event(AppEvent::QueueUpdated);
+    if was_playing {
+        state.emit_event(AppEvent::PlayerUpdated);
+    }
     Ok(Json(json!({"status": "success"})))
 }
 
@@ -2547,9 +2570,9 @@ async fn play_request(
     .map_err(|e| ApiError::internal(e.to_string()))?;
 
     let req = req.ok_or_else(|| ApiError::not_found("Request not found"))?;
-    let started = if let Some(ref url) = req.source_url.filter(|s| !s.is_empty()) {
+    let started = if let Some(url) = req.source_url.as_deref().filter(|s| !s.is_empty()) {
         state.player.play_live(url)
-    } else if let Some(ref path) = req.mp3_path.filter(|s| !s.is_empty()) {
+    } else if let Some(path) = req.mp3_path.as_deref().filter(|s| !s.is_empty()) {
         state.player.play_with_loudness(path, 0.0, req.loudness_lufs)
     } else {
         false
@@ -2564,6 +2587,13 @@ async fn play_request(
         .player
         .send_now_playing_text(&req.title, req.artist.as_deref().unwrap_or(""));
 
+    let _ = sqlx::query(
+        "DELETE FROM skip_votes WHERE request_id = ? OR request_id IN (SELECT id FROM music_requests WHERE status = 'playing')",
+    )
+    .bind(request_id)
+    .execute(&state.db)
+    .await;
+
     sqlx::query("UPDATE music_requests SET status = 'played' WHERE status = 'playing' AND id != ?")
         .bind(request_id)
         .execute(&state.db)
@@ -2575,6 +2605,10 @@ async fn play_request(
         .execute(&state.db)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    if let Some(ref path) = req.mp3_path {
+        record_library_play_by_path(&state.db, path).await;
+    }
 
     let ip = get_client_ip(peer, &headers);
     let detail = format!("Playing request {request_id}");
@@ -2608,7 +2642,13 @@ async fn stop_request(
         .await?;
 
     let _advance_guard = state.advance_lock.lock().await;
-    sqlx::query("UPDATE music_requests SET status = 'played' WHERE id = ?")
+    let _ = sqlx::query(
+        "DELETE FROM skip_votes WHERE request_id = ? OR request_id IN (SELECT id FROM music_requests WHERE status = 'playing')",
+    )
+    .bind(request_id)
+    .execute(&state.db)
+    .await;
+    sqlx::query("UPDATE music_requests SET status = 'played' WHERE id = ? OR status = 'playing'")
         .bind(request_id)
         .execute(&state.db)
         .await
@@ -3180,13 +3220,21 @@ async fn delete_request(
         .require_permission(&headers, peer, "manage_requests")
         .await?;
 
-    let mp3_path: Option<String> =
-        sqlx::query_scalar("SELECT mp3_path FROM music_requests WHERE id = ?")
+    let _advance_guard = state.advance_lock.lock().await;
+    let existing: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT status, mp3_path FROM music_requests WHERE id = ?")
             .bind(request_id)
             .fetch_optional(&state.db)
             .await
-            .map_err(|e| ApiError::internal(e.to_string()))?
-            .flatten();
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let was_playing = existing.as_ref().is_some_and(|(st, _)| st == "playing");
+    let mp3_path = existing.and_then(|(_, p)| p);
+
+    if was_playing {
+        state.player.stop();
+        state.player.send_now_playing_text("", "");
+    }
 
     sqlx::query("DELETE FROM music_requests WHERE id = ?")
         .bind(request_id)
@@ -3214,6 +3262,9 @@ async fn delete_request(
     .await;
 
     state.emit_event(AppEvent::QueueUpdated);
+    if was_playing {
+        state.emit_event(AppEvent::PlayerUpdated);
+    }
     Ok(Json(json!({"status": "success"})))
 }
 

@@ -111,6 +111,10 @@ pub async fn advance_queue(
                           ) - 1) AS user_slot
                    FROM music_requests r
                    WHERE r.status = 'approved'
+                     AND (
+                         (r.mp3_path IS NOT NULL AND r.mp3_path != '')
+                         OR (r.source_url IS NOT NULL AND r.source_url != '')
+                     )
                )
                SELECT id, title, artist, mp3_path, source_url, loudness_lufs
                FROM ranked
@@ -152,6 +156,10 @@ pub async fn advance_queue(
         };
 
         if started {
+            let _ = sqlx::query("DELETE FROM skip_votes WHERE request_id = ?")
+                .bind(next.id)
+                .execute(db)
+                .await;
             sqlx::query(
                 "UPDATE music_requests SET status = 'playing', queue_position = NULL WHERE id = ?",
             )
@@ -314,6 +322,10 @@ async fn try_start_auto_dj(
             continue;
         }
         if player.play_with_loudness(path, 0.0, cand.loudness_lufs) {
+            let _ = sqlx::query("DELETE FROM skip_votes WHERE request_id = ?")
+                .bind(cand.id)
+                .execute(db)
+                .await;
             sqlx::query("UPDATE music_requests SET status = 'playing', priority = 0 WHERE id = ?")
                 .bind(cand.id)
                 .execute(db)
@@ -342,8 +354,28 @@ pub async fn record_auto_transition(
     new_generation: u64,
 ) -> Result<bool, sqlx::Error> {
     let _guard = advance_lock.lock().await;
-    if player.current_generation() != new_generation {
+    let cur_gen = player.current_generation();
+    let status = player.get_status();
+    // Accept the exact generation, or a bumped generation (e.g. an immediate seek on the
+    // newly promoted track) as long as playback is still active and `to_request_id` is still approved.
+    if cur_gen < new_generation {
         return Ok(false);
+    }
+    if cur_gen > new_generation {
+        if !status.is_playing {
+            return Ok(false);
+        }
+        let target_row: Option<(String, Option<String>)> =
+            sqlx::query_as("SELECT status, mp3_path FROM music_requests WHERE id = ?")
+                .bind(to_request_id)
+                .fetch_optional(db)
+                .await?;
+        let matches_active = target_row.is_some_and(|(st, path)| {
+            st == "approved" && path.is_some() && path == status.current_file
+        });
+        if !matches_active {
+            return Ok(false);
+        }
     }
 
     let previous_playing: Vec<CurrentPlayingRow> =
@@ -353,6 +385,10 @@ pub async fn record_auto_transition(
             .await?;
 
     for cur in previous_playing {
+        let _ = sqlx::query("DELETE FROM skip_votes WHERE request_id = ?")
+            .bind(cur.id)
+            .execute(db)
+            .await;
         if cur.is_looping != 0 {
             sqlx::query(
                 "UPDATE music_requests SET status = 'approved', created_at = datetime('now') WHERE id = ?",
@@ -368,6 +404,10 @@ pub async fn record_auto_transition(
         }
     }
 
+    let _ = sqlx::query("DELETE FROM skip_votes WHERE request_id = ?")
+        .bind(to_request_id)
+        .execute(db)
+        .await;
     sqlx::query("UPDATE music_requests SET status = 'playing', queue_position = NULL WHERE id = ?")
         .bind(to_request_id)
         .execute(db)
@@ -393,17 +433,26 @@ pub async fn record_auto_transition(
     Ok(true)
 }
 
-/// Pre-decode the next approved local track in the background so track transitions
-/// and crossfades start with zero latency.
+#[derive(FromRow)]
+struct PreloadCandidateRow {
+    id: i64,
+    mp3_path: Option<String>,
+    source_url: Option<String>,
+    loudness_lufs: Option<f64>,
+}
+
+/// Pre-decode the #1 next approved track when it is a ready local MP3.
+/// Ranks ALL ready approved tracks (including live streams) identically to `advance_queue()`
+/// so queued live streams are never bypassed or starved by behind-the-scenes preloading.
 pub async fn refresh_preload(db: &SqlitePool, player: &AudioPlayer) {
     if !player.get_status().is_playing {
         player.clear_preload();
         return;
     }
 
-    let next_local: Option<(i64, String, Option<f64>)> = sqlx::query_as(
+    let next_ready: Option<PreloadCandidateRow> = sqlx::query_as(
         r#"WITH ranked AS (
-               SELECT r.id, r.mp3_path, r.loudness_lufs, r.priority, r.queue_position, r.created_at,
+               SELECT r.id, r.mp3_path, r.source_url, r.loudness_lufs, r.priority, r.queue_position, r.created_at,
                       (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id) AS vote_count,
                       (ROW_NUMBER() OVER (
                           PARTITION BY COALESCE(r.user_id, -r.id)
@@ -416,10 +465,12 @@ pub async fn refresh_preload(db: &SqlitePool, player: &AudioPlayer) {
                       ) - 1) AS user_slot
                FROM music_requests r
                WHERE r.status = 'approved'
-                 AND r.mp3_path IS NOT NULL AND r.mp3_path != ''
-                 AND (r.source_url IS NULL OR r.source_url = '')
+                 AND (
+                     (r.mp3_path IS NOT NULL AND r.mp3_path != '')
+                     OR (r.source_url IS NOT NULL AND r.source_url != '')
+                 )
            )
-           SELECT id, mp3_path, loudness_lufs
+           SELECT id, mp3_path, source_url, loudness_lufs
            FROM ranked
            ORDER BY
                CASE WHEN queue_position IS NOT NULL THEN 0 ELSE 1 END ASC,
@@ -435,15 +486,20 @@ pub async fn refresh_preload(db: &SqlitePool, player: &AudioPlayer) {
     .ok()
     .flatten();
 
-    match next_local {
-        Some((id, path, lufs)) => {
+    match next_ready {
+        Some(PreloadCandidateRow {
+            id,
+            mp3_path: Some(path),
+            source_url,
+            loudness_lufs: lufs,
+        }) if !path.is_empty() && source_url.as_deref().unwrap_or("").is_empty() => {
             let player_bg = player.clone();
             let _ = tokio::task::spawn_blocking(move || {
                 player_bg.preload_next(id, &path, lufs);
             })
             .await;
         }
-        None => {
+        _ => {
             player.clear_preload();
         }
     }
@@ -520,10 +576,10 @@ pub fn spawn_station_task(
                     Err(RecvError::Closed) => break,
                 },
                 app_ev = app_events_rx.recv() => match app_ev {
-                    Ok(AppEvent::QueueUpdated) => {
+                    Ok(AppEvent::QueueUpdated) | Err(RecvError::Lagged(_)) => {
                         refresh_preload(&db, &player).await;
                     }
-                    Ok(_) | Err(RecvError::Lagged(_)) => {}
+                    Ok(_) => {}
                     Err(RecvError::Closed) => break,
                 }
             }
@@ -729,5 +785,88 @@ mod tests {
         assert_eq!(status_b, "playing");
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn advance_preserves_in_flight_downloads_and_auto_transition_clears_skip_votes() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+        let player = make_player(&dir);
+        let lock = Arc::new(Mutex::new(()));
+        let (events_tx, _) = broadcast::channel(16);
+
+        let voter_id: i64 = sqlx::query(
+            "INSERT INTO users (username, password_hash, role) VALUES ('v1', '', 'guest')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        let playing_id = sqlx::query(
+            "INSERT INTO music_requests (title, artist, status, source_type) VALUES ('Now', 'A', 'playing', 'upload')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        // In-flight download: status='approved', mp3_path=NULL, source_url=NULL
+        let downloading_id = sqlx::query(
+            "INSERT INTO music_requests (title, artist, status, source_type) VALUES ('Downloading...', 'B', 'approved', 'text_request')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        let res = advance_queue(&pool, &player, &lock, &events_tx, None, true)
+            .await
+            .unwrap();
+        assert_eq!(res, None);
+
+        let dl_status: String =
+            sqlx::query_scalar("SELECT status FROM music_requests WHERE id = ?")
+                .bind(downloading_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            dl_status, "approved",
+            "in-flight downloading track must not be rejected during advance_queue"
+        );
+
+        // record_auto_transition must clear stale skip_votes on both outgoing and incoming tracks
+        sqlx::query("UPDATE music_requests SET status = 'playing' WHERE id = ?")
+            .bind(playing_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO skip_votes (request_id, user_id) VALUES (?, ?), (?, ?)")
+            .bind(playing_id)
+            .bind(voter_id)
+            .bind(downloading_id)
+            .bind(voter_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let (_, new_gen) = player.trigger_auto_transition_for_test(downloading_id);
+        assert!(record_auto_transition(
+            &pool,
+            &player,
+            &lock,
+            &events_tx,
+            downloading_id,
+            new_gen
+        )
+        .await
+        .unwrap());
+        let remaining_votes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM skip_votes")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(remaining_votes, 0);
     }
 }
