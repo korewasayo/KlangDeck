@@ -151,6 +151,12 @@ async fn get_status(
             }
         }
     }
+    result.sort_by(|a, b| {
+        a.source_ip
+            .cmp(&b.source_ip)
+            .then_with(|| a.stream_name.cmp(&b.stream_name))
+            .then_with(|| a.dest_ip.cmp(&b.dest_ip))
+    });
     Ok(Json(result))
 }
 

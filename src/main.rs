@@ -112,6 +112,7 @@ async fn main() -> anyhow::Result<()> {
         cfg.downloader_proxies.clone(),
     )
     .with_music_output(rt_settings.music_stream_name.clone(), cfg.music_dest_ips.clone())
+    .with_dj_stream_name(rt_settings.dj_stream_name.clone())
     .with_loudness_normalization(rt_settings.loudness_normalize, rt_settings.loudness_target_lufs)
     .with_mixer_config(MixerConfig {
         auto_duck_enabled: rt_settings.auto_duck_enabled,

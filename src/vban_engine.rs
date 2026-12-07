@@ -730,7 +730,9 @@ impl VbanEngine {
         list
     }
 
-    fn record_audio_telemetry(&self, source_ip: IpAddr, stream_name: &str, raw_packet: &[u8]) {
+    /// Record live telemetry for an observed or locally emitted VBAN audio stream
+    /// (keyed by `source_ip::stream_name`).
+    pub fn record_audio_telemetry(&self, source_ip: IpAddr, stream_name: &str, raw_packet: &[u8]) {
         if raw_packet.len() < VBAN_HEADER_LEN {
             return;
         }

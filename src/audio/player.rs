@@ -8,7 +8,7 @@
 //!   zero-gap transitions without resetting VBAN sequence counters.
 
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::Path;
@@ -232,6 +232,14 @@ impl PlayerInner {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct MusicDestination {
+    dest_ip: IpAddr,
+    stream_name: String,
+    gain: f32,
+    telemetry_route: Option<(IpAddr, String)>,
+}
+
 #[derive(Clone)]
 pub struct AudioPlayer {
     inner: Arc<Mutex<PlayerInner>>,
@@ -242,6 +250,7 @@ pub struct AudioPlayer {
     udp_port: u16,
     downloader_proxies: Vec<String>,
     music_stream_name: Arc<RwLock<String>>,
+    dj_stream_name: Arc<RwLock<String>>,
     output_version: Arc<AtomicU64>,
     music_dest_ips: Vec<IpAddr>,
     vban_text_enabled: bool,
@@ -273,6 +282,7 @@ impl AudioPlayer {
             udp_port,
             downloader_proxies,
             music_stream_name: Arc::new(RwLock::new("CableAS1".to_string())),
+            dj_stream_name: Arc::new(RwLock::new("DJLive".to_string())),
             output_version: Arc::new(AtomicU64::new(1)),
             music_dest_ips: Vec::new(),
             vban_text_enabled: true,
@@ -348,6 +358,36 @@ impl AudioPlayer {
             .clone()
     }
 
+    /// Configure the DJ live mic VBAN stream name so local music fallback routes never collide with it.
+    pub fn with_dj_stream_name(self, stream_name: String) -> Self {
+        self.set_dj_stream_name(&stream_name);
+        self
+    }
+
+    /// Hot-update the DJ live mic VBAN stream name and invalidate active emitter route caches.
+    pub fn set_dj_stream_name(&self, stream_name: &str) {
+        let trimmed: String = stream_name.trim().chars().take(16).collect();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .dj_stream_name
+            .write()
+            .expect("dj_stream_name lock poisoned");
+        if *guard != trimmed {
+            *guard = trimmed;
+            self.output_version.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// Return the configured DJ live mic VBAN stream name.
+    pub fn dj_stream_name(&self) -> String {
+        self.dj_stream_name
+            .read()
+            .expect("dj_stream_name lock poisoned")
+            .clone()
+    }
+
     /// Configure EBU R128 loudness normalization defaults on startup.
     pub fn with_loudness_normalization(self, enabled: bool, target_lufs: f64) -> Self {
         self.set_loudness_normalization(enabled, target_lufs);
@@ -398,9 +438,9 @@ impl AudioPlayer {
         };
 
         let mut sent_ips = HashSet::new();
-        for (ip, _) in self.collect_active_destinations() {
-            if sent_ips.insert(ip) {
-                let _ = sock.send_to(&packet, SocketAddr::new(ip, self.udp_port));
+        for dest in self.collect_active_destinations() {
+            if sent_ips.insert(dest.dest_ip) {
+                let _ = sock.send_to(&packet, SocketAddr::new(dest.dest_ip, self.udp_port));
             }
         }
     }
@@ -912,7 +952,7 @@ impl AudioPlayer {
         let mut packet = vec![0u8; 28 + PCM_FRAME_BYTES];
         let mut pacer = VbanPacer::new();
         let mut cached_route_version: (u64, u64) = (0, 0);
-        let mut cached_destinations: Vec<(IpAddr, String)> = Vec::new();
+        let mut cached_destinations: Vec<MusicDestination> = Vec::new();
 
         'emitter: loop {
             let mut auto_transition_event: Option<PlaybackEvent> = None;
@@ -1197,14 +1237,16 @@ impl AudioPlayer {
             if current_version != cached_route_version {
                 cached_destinations = self.collect_active_destinations();
                 cached_route_version = current_version;
+                self.log_active_destinations(&cached_destinations);
             }
 
-            for (ip, stream_name) in &cached_destinations {
-                let header = build_vban_header(3, 255, 1, 1, stream_name, frame_counter);
-                packet[..28].copy_from_slice(&header);
-                packet[28..].copy_from_slice(&mix_pcm);
-                let _ = sock.send_to(&packet, SocketAddr::new(*ip, self.udp_port));
-            }
+            self.emit_vban_pcm_frame(
+                &sock,
+                &cached_destinations,
+                &mix_pcm,
+                frame_counter,
+                &mut packet,
+            );
 
             frame_counter = frame_counter.wrapping_add(1);
         }
@@ -1299,7 +1341,7 @@ impl AudioPlayer {
         let mut packet = vec![0u8; 28 + PCM_FRAME_BYTES];
         let mut pacer = VbanPacer::new();
         let mut cached_route_version: (u64, u64) = (0, 0);
-        let mut cached_destinations: Vec<(IpAddr, String)> = Vec::new();
+        let mut cached_destinations: Vec<MusicDestination> = Vec::new();
 
         loop {
             let (should_continue, is_paused) = {
@@ -1373,14 +1415,16 @@ impl AudioPlayer {
             if current_version != cached_route_version {
                 cached_destinations = self.collect_active_destinations();
                 cached_route_version = current_version;
+                self.log_active_destinations(&cached_destinations);
             }
 
-            for (ip, stream_name) in &cached_destinations {
-                let header = build_vban_header(3, 255, 1, 1, stream_name, frame_counter);
-                packet[..28].copy_from_slice(&header);
-                packet[28..].copy_from_slice(&pcm_buf);
-                let _ = sock.send_to(&packet, SocketAddr::new(*ip, self.udp_port));
-            }
+            self.emit_vban_pcm_frame(
+                &sock,
+                &cached_destinations,
+                &pcm_buf,
+                frame_counter,
+                &mut packet,
+            );
 
             frame_counter = frame_counter.wrapping_add(1);
         }
@@ -1389,48 +1433,170 @@ impl AudioPlayer {
         self.finish_emitter(emitter_id, generation);
     }
 
-    fn collect_active_destinations(&self) -> Vec<(IpAddr, String)> {
+    fn log_active_destinations(&self, destinations: &[MusicDestination]) {
+        if destinations.is_empty() {
+            info!(
+                "📡 Music VBAN output targets (UDP :{}): none (all matching routes disabled or muted)",
+                self.udp_port
+            );
+            return;
+        }
+        let summary = destinations
+            .iter()
+            .map(|d| format!("{}/{} ({:.0}%)", d.dest_ip, d.stream_name, d.gain * 100.0))
+            .collect::<Vec<_>>()
+            .join(", ");
+        info!(
+            "📡 Music VBAN output targets (UDP :{}): {summary}",
+            self.udp_port
+        );
+    }
+
+    fn emit_vban_pcm_frame(
+        &self,
+        sock: &UdpSocket,
+        destinations: &[MusicDestination],
+        pcm: &[u8],
+        frame_counter: u32,
+        packet_buf: &mut Vec<u8>,
+    ) {
+        if destinations.is_empty() {
+            return;
+        }
+        let total_len = 28 + pcm.len();
+        if packet_buf.len() != total_len {
+            packet_buf.resize(total_len, 0);
+        }
+        let mut last_telemetry_route: Option<(IpAddr, &str)> = None;
+        for dest in destinations {
+            let header = build_vban_header(3, 255, 1, 1, &dest.stream_name, frame_counter);
+            packet_buf[..28].copy_from_slice(&header);
+            packet_buf[28..].copy_from_slice(pcm);
+            if (dest.gain - 1.0).abs() > f32::EPSILON {
+                apply_linear_gain_s16le(&mut packet_buf[28..], dest.gain);
+            }
+            let _ = sock.send_to(packet_buf, SocketAddr::new(dest.dest_ip, self.udp_port));
+            if let Some((src_ip, ref src_stream)) = dest.telemetry_route {
+                let route_ref = (src_ip, src_stream.as_str());
+                if last_telemetry_route != Some(route_ref) {
+                    self.vban_engine
+                        .record_audio_telemetry(src_ip, src_stream, packet_buf);
+                    last_telemetry_route = Some(route_ref);
+                }
+            }
+        }
+    }
+
+    fn collect_active_destinations(&self) -> Vec<MusicDestination> {
         let music_stream = self.music_stream_name();
         if !self.music_dest_ips.is_empty() {
             return self
                 .music_dest_ips
                 .iter()
-                .map(|ip| (*ip, music_stream.clone()))
+                .map(|ip| MusicDestination {
+                    dest_ip: *ip,
+                    stream_name: music_stream.clone(),
+                    gain: 1.0,
+                    telemetry_route: None,
+                })
                 .collect();
         }
 
-        let routes = self.vban_engine.get_routes();
-        let mut active = HashSet::new();
+        let dj_stream = self.dj_stream_name();
+        let mut routes: Vec<(String, Vec<crate::vban_engine::RouteDestination>)> =
+            self.vban_engine.get_routes().into_iter().collect();
+        routes.sort_by(|(a, _), (b, _)| a.cmp(b));
+
+        let mut matched_any = false;
+        let mut matched_active: BTreeMap<(IpAddr, String), MusicDestination> = BTreeMap::new();
+        let mut loopback_any = false;
+        let mut loopback_active: BTreeMap<(IpAddr, String), MusicDestination> = BTreeMap::new();
+
         for (route_key, dest_list) in routes {
-            let Some((_, source_stream)) = route_key.rsplit_once("::") else {
+            let Some((source_ip_str, source_stream)) = route_key.rsplit_once("::") else {
                 continue;
             };
+            let source_ip = source_ip_str.parse::<IpAddr>().ok();
+            let is_loopback_source = source_ip.is_some_and(|ip| ip.is_loopback());
+
             for dest in dest_list {
-                if !dest.active || dest.muted {
+                let Ok(ip) = dest.dest_ip.parse::<IpAddr>() else {
                     continue;
-                }
+                };
+                let target_stream = if dest.new_name.trim().is_empty() {
+                    source_stream.to_string()
+                } else {
+                    dest.new_name.trim().to_string()
+                };
+                let gain = if dest.gain.is_finite() {
+                    dest.gain.clamp(0.0, 2.0)
+                } else {
+                    1.0
+                };
                 let matches_music_bus =
-                    source_stream == music_stream || dest.new_name == music_stream;
-                if !matches_music_bus {
+                    source_stream == music_stream || target_stream == music_stream;
+
+                if matches_music_bus {
+                    matched_any = true;
+                    if dest.active && !dest.muted {
+                        matched_active
+                            .entry((ip, target_stream.clone()))
+                            .or_insert_with(|| MusicDestination {
+                                dest_ip: ip,
+                                stream_name: target_stream.clone(),
+                                gain,
+                                telemetry_route: source_ip
+                                    .map(|sip| (sip, source_stream.to_string())),
+                            });
+                    }
                     continue;
                 }
-                if let Ok(ip) = dest.dest_ip.parse::<IpAddr>() {
-                    let target_stream = if dest.new_name.trim().is_empty() {
-                        music_stream.clone()
-                    } else {
-                        dest.new_name
-                    };
-                    active.insert((ip, target_stream));
+
+                // Loopback-sourced routes (e.g. `127.0.0.1::CableAS3 -> 127.0.0.1`) represent
+                // local KlangDeck audio outputs configured in the Audio Channels UI. Exclude
+                // dedicated DJ mic and VBAN-Text streams so music never bleeds into them.
+                let is_non_music_local_stream = source_stream == dj_stream
+                    || target_stream == dj_stream
+                    || source_stream == self.vban_text_stream_name
+                    || target_stream == self.vban_text_stream_name;
+
+                if is_loopback_source && !is_non_music_local_stream {
+                    loopback_any = true;
+                    if dest.active && !dest.muted {
+                        loopback_active
+                            .entry((ip, target_stream.clone()))
+                            .or_insert_with(|| MusicDestination {
+                                dest_ip: ip,
+                                stream_name: target_stream.clone(),
+                                gain,
+                                telemetry_route: source_ip
+                                    .map(|sip| (sip, source_stream.to_string())),
+                            });
+                    }
                 }
             }
         }
-        if active.is_empty() {
-            active.insert((
-                IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-                music_stream,
-            ));
-        }
-        active.into_iter().collect()
+
+        let mut selected: Vec<MusicDestination> = if matched_any {
+            matched_active.into_values().collect()
+        } else if loopback_any {
+            loopback_active.into_values().collect()
+        } else {
+            vec![MusicDestination {
+                dest_ip: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                stream_name: music_stream,
+                gain: 1.0,
+                telemetry_route: None,
+            }]
+        };
+
+        selected.sort_by(|a, b| {
+            a.telemetry_route
+                .cmp(&b.telemetry_route)
+                .then_with(|| a.dest_ip.cmp(&b.dest_ip))
+                .then_with(|| a.stream_name.cmp(&b.stream_name))
+        });
+        selected
     }
 
     fn finish_emitter(&self, emitter_id: u64, generation: u64) {
@@ -1544,7 +1710,7 @@ impl AudioPlayer {
                 let mut buf = [0u8; PCM_FRAME_BYTES];
                 let mut packet = Vec::with_capacity(28 + PCM_FRAME_BYTES);
                 let mut cached_version: (u64, u64) = (0, 0);
-                let mut destinations: Vec<(IpAddr, String)> = Vec::new();
+                let mut destinations: Vec<MusicDestination> = Vec::new();
                 while player_ref.mixer.active_overlay_count() > 0 {
                     // Yield immediately if music playback starts or resumes.
                     if player_ref.is_music_actively_streaming() {
@@ -1567,13 +1733,13 @@ impl AudioPlayer {
                         destinations = player_ref.collect_active_destinations();
                         cached_version = cur_ver;
                     }
-                    for (dest_ip, stream_name) in &destinations {
-                        let header = build_vban_header(3, 255, 1, 1, stream_name, frame_counter);
-                        packet.clear();
-                        packet.extend_from_slice(&header);
-                        packet.extend_from_slice(&buf);
-                        let _ = sock.send_to(&packet, SocketAddr::new(*dest_ip, player_ref.udp_port));
-                    }
+                    player_ref.emit_vban_pcm_frame(
+                        &sock,
+                        &destinations,
+                        &buf,
+                        frame_counter,
+                        &mut packet,
+                    );
                     frame_counter = frame_counter.wrapping_add(1);
                 }
             })
@@ -1715,7 +1881,7 @@ mod tests {
     fn music_output_targets_explicit_ips_or_matching_routes_only() {
         let dir = tempdir().unwrap();
         let engine = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
-        // Add an unrelated mic route and a matching music route
+        // Add an unrelated external mic route and a matching music route
         engine
             .add_route("192.168.1.20", "StudioMic", "192.168.1.30", "MicOut")
             .unwrap();
@@ -1736,10 +1902,15 @@ mod tests {
         let dests = player.collect_active_destinations();
         assert_eq!(
             dests,
-            vec![(
-                "192.168.1.50".parse::<IpAddr>().unwrap(),
-                "VRMusic".to_string()
-            )]
+            vec![MusicDestination {
+                dest_ip: "192.168.1.50".parse::<IpAddr>().unwrap(),
+                stream_name: "VRMusic".to_string(),
+                gain: 1.0,
+                telemetry_route: Some((
+                    "127.0.0.1".parse::<IpAddr>().unwrap(),
+                    "MusicBus".to_string()
+                )),
+            }]
         );
 
         // 2. Explicit MUSIC_DEST_IPS overrides route matching completely
@@ -1757,15 +1928,22 @@ mod tests {
         );
         assert_eq!(
             explicit_player.collect_active_destinations(),
-            vec![(
-                "192.168.1.60".parse::<IpAddr>().unwrap(),
-                "MusicBus".to_string()
-            )]
+            vec![MusicDestination {
+                dest_ip: "192.168.1.60".parse::<IpAddr>().unwrap(),
+                stream_name: "MusicBus".to_string(),
+                gain: 1.0,
+                telemetry_route: None,
+            }]
         );
 
-        // 3. No matching route falls back to localhost with configured stream name
+        // 3. External-only routes never receive music; falls back to localhost + configured stream
+        let ext_only_dir = tempdir().unwrap();
+        let ext_only_engine = Arc::new(VbanEngine::new(ext_only_dir.path().join("vban_config.json")));
+        ext_only_engine
+            .add_route("192.168.1.20", "StudioMic", "192.168.1.30", "MicOut")
+            .unwrap();
         let fallback_player = AudioPlayer::new(
-            engine,
+            ext_only_engine,
             "ffmpeg".to_string(),
             "ffprobe".to_string(),
             "yt-dlp".to_string(),
@@ -1775,11 +1953,72 @@ mod tests {
         .with_music_output("OtherBus".to_string(), vec![]);
         assert_eq!(
             fallback_player.collect_active_destinations(),
-            vec![(
-                "127.0.0.1".parse::<IpAddr>().unwrap(),
-                "OtherBus".to_string()
-            )]
+            vec![MusicDestination {
+                dest_ip: "127.0.0.1".parse::<IpAddr>().unwrap(),
+                stream_name: "OtherBus".to_string(),
+                gain: 1.0,
+                telemetry_route: None,
+            }]
         );
+    }
+
+    #[test]
+    fn music_output_falls_back_to_loopback_routes_excluding_dj_and_external() {
+        let dir = tempdir().unwrap();
+        let engine = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        engine
+            .add_route("127.0.0.1", "CableAS3", "127.0.0.1", "CableAS3")
+            .unwrap();
+        engine
+            .add_route("127.0.0.1", "CableBS3", "127.0.0.1", "CableBS3")
+            .unwrap();
+        engine
+            .add_route("127.0.0.1", "DJLive", "127.0.0.1", "DJLive")
+            .unwrap();
+        engine
+            .add_route("192.168.1.20", "StudioMic", "192.168.1.30", "MicOut")
+            .unwrap();
+
+        // Default music stream name ("CableAS1") matches no route -> uses active loopback non-DJ routes
+        let player = AudioPlayer::new(
+            Arc::clone(&engine),
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            6980,
+            vec![],
+        )
+        .with_music_output("CableAS1".to_string(), vec![])
+        .with_dj_stream_name("DJLive".to_string());
+
+        let dests = player.collect_active_destinations();
+        let pairs: Vec<(String, String)> = dests
+            .iter()
+            .map(|d| (d.dest_ip.to_string(), d.stream_name.clone()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("127.0.0.1".to_string(), "CableAS3".to_string()),
+                ("127.0.0.1".to_string(), "CableBS3".to_string()),
+            ]
+        );
+
+        // Hot-updating music_stream_name to an exact route narrows delivery to that bus
+        player.set_music_stream_name("CableAS3");
+        let narrowed = player.collect_active_destinations();
+        assert_eq!(narrowed.len(), 1);
+        assert_eq!(narrowed[0].stream_name, "CableAS3");
+
+        // Switching back to unmatched stream and disabling/muting all loopback routes yields empty (no leak)
+        player.set_music_stream_name("CableAS1");
+        engine
+            .toggle_route("127.0.0.1", "CableAS3", "127.0.0.1")
+            .unwrap();
+        engine
+            .set_route_gain("127.0.0.1", "CableBS3", "127.0.0.1", None, Some(true))
+            .unwrap();
+        assert!(player.collect_active_destinations().is_empty());
     }
 
     #[test]
@@ -1827,7 +2066,7 @@ mod tests {
             .unwrap();
 
         let player = AudioPlayer::new(
-            engine,
+            Arc::clone(&engine),
             "ffmpeg".to_string(),
             "ffprobe".to_string(),
             "yt-dlp".to_string(),
@@ -1839,10 +2078,86 @@ mod tests {
         let dests = player.collect_active_destinations();
         assert_eq!(
             dests,
-            vec![(
-                "192.168.1.11".parse::<IpAddr>().unwrap(),
-                "CableAS1".to_string()
-            )]
+            vec![MusicDestination {
+                dest_ip: "192.168.1.11".parse::<IpAddr>().unwrap(),
+                stream_name: "CableAS1".to_string(),
+                gain: 1.0,
+                telemetry_route: Some((
+                    "127.0.0.1".parse::<IpAddr>().unwrap(),
+                    "CableAS1".to_string()
+                )),
+            }]
         );
+
+        // Muting the remaining matching route suppresses output instead of falling back to localhost
+        engine
+            .set_route_gain("127.0.0.1", "CableAS1", "192.168.1.11", None, Some(true))
+            .unwrap();
+        assert!(player.collect_active_destinations().is_empty());
+    }
+
+    #[test]
+    fn emit_vban_pcm_frame_applies_per_route_gain_and_records_telemetry() {
+        let dir = tempdir().unwrap();
+        let engine = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        engine
+            .add_route("127.0.0.1", "CableAS3", "127.0.0.1", "CableAS3")
+            .unwrap();
+        engine
+            .add_route("127.0.0.1", "CableBS3", "127.0.0.1", "CableBS3")
+            .unwrap();
+        engine
+            .set_route_gain("127.0.0.1", "CableBS3", "127.0.0.1", Some(0.5), None)
+            .unwrap();
+
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let port = receiver.local_addr().unwrap().port();
+
+        let player = AudioPlayer::new(
+            Arc::clone(&engine),
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            port,
+            vec![],
+        )
+        .with_music_output("CableAS1".to_string(), vec![]);
+
+        let dests = player.collect_active_destinations();
+        assert_eq!(dests.len(), 2);
+
+        let sender = UdpSocket::bind("0.0.0.0:0").unwrap();
+        let mut pcm = vec![0u8; PCM_FRAME_BYTES];
+        for chunk in pcm.as_chunks_mut::<2>().0 {
+            *chunk = 10_000i16.to_le_bytes();
+        }
+        let mut packet_buf = Vec::new();
+        player.emit_vban_pcm_frame(&sender, &dests, &pcm, 7, &mut packet_buf);
+
+        let mut received = std::collections::HashMap::new();
+        let mut recv_buf = [0u8; 2048];
+        for _ in 0..2 {
+            let (n, _) = receiver.recv_from(&mut recv_buf).unwrap();
+            assert_eq!(n, 28 + PCM_FRAME_BYTES);
+            assert_eq!(&recv_buf[0..4], b"VBAN");
+            let stream = crate::vban_engine::extract_stream_name(&recv_buf[8..24]);
+            let sample0 = i16::from_le_bytes([recv_buf[28], recv_buf[29]]);
+            received.insert(stream, sample0);
+        }
+        assert_eq!(received.get("CableAS3"), Some(&10_000));
+        assert_eq!(received.get("CableBS3"), Some(&5_000));
+
+        // Live telemetry should report both routes ONLINE at 48 kHz stereo
+        let stats = engine.get_route_stats();
+        for key in ["127.0.0.1::CableAS3", "127.0.0.1::CableBS3"] {
+            let s = stats.get(key).expect("expected telemetry for local route");
+            assert!(s.online, "{key} should be online");
+            assert_eq!(s.sample_rate, 48_000);
+            assert_eq!(s.channels, 2);
+            assert!(s.rms_db > -30.0, "{key} should report non-silent RMS dB");
+        }
     }
 }

@@ -408,6 +408,9 @@
         <!-- Audio Channels Tab -->
         <div id="tab-channels" class="tab-pane card">
             <h3>Audio Channels (VBAN)</h3>
+            <p style="font-size:0.86rem; color:var(--text-secondary); margin-top:4px; margin-bottom:0;">
+                Music playback targets routes matching <strong>Music Stream Name</strong> first; if none match, active <code>127.0.0.1</code> routes below receive music directly with per-route gain, mute, and live telemetry.
+            </p>
             <div class="card" style="background-color: var(--bg-element); margin-top:15px;">
                 <h4>Add Route</h4>
                 <form action="/api/vban/add" method="POST" class="form-box">

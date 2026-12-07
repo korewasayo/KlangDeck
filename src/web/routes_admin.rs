@@ -1980,6 +1980,7 @@ fn apply_runtime_settings_live(state: &AppState, settings: &RuntimeSettings) {
     state
         .player
         .set_music_stream_name(&settings.music_stream_name);
+    state.player.set_dj_stream_name(&settings.dj_stream_name);
     state
         .player
         .set_loudness_normalization(settings.loudness_normalize, settings.loudness_target_lufs);
