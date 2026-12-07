@@ -19,8 +19,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::audio::mixer::MixerConfig;
+use crate::database::library::enforce_library_disk_quota;
 use crate::database::models::{
-    add_audit_log, load_runtime_settings, save_runtime_settings, RuntimeSettings,
+    add_audit_log, load_runtime_settings, load_station_rules, save_runtime_settings,
+    RuntimeSettings,
 };
 use crate::security::api_keys::{
     create_api_key, list_api_keys, revoke_api_key, validate_api_key_role,
@@ -2232,48 +2234,194 @@ async fn restore_backup_json(
         }
     }
 
-    // Restore station_settings safely in a single transaction
-    let mut restored_settings = 0usize;
+    // Validate & normalize allowed backup station_settings keys before mutating anything
+    const ALLOWED_RESTORE_KEYS: &[&str] = &[
+        "auto_approve",
+        "auto_dj_enabled",
+        "max_duration_secs",
+        "duplicate_window_minutes",
+        "blocked_keywords",
+        "library_max_mb",
+        "skip_vote_threshold",
+        "rt_session_timeout_minutes",
+        "rt_link_expiry_minutes",
+        "rt_max_requests_per_minute",
+        "rt_dj_stream_name",
+        "rt_music_stream_name",
+        "rt_loudness_normalize",
+        "rt_loudness_target_lufs",
+        "rt_crossfade_secs",
+        "rt_auto_duck_enabled",
+        "rt_auto_duck_db",
+        "rt_auto_duck_threshold_db",
+        "rt_dj_mix_into_music",
+    ];
+    let mut validated_settings: Vec<(String, String)> = Vec::new();
+    for (key, value) in payload.station_settings {
+        if !ALLOWED_RESTORE_KEYS.contains(&key.as_str()) || value.len() > 8192 {
+            continue;
+        }
+        let clean_value = match key.as_str() {
+            "auto_approve"
+            | "auto_dj_enabled"
+            | "rt_loudness_normalize"
+            | "rt_auto_duck_enabled"
+            | "rt_dj_mix_into_music" => {
+                if value == "1" || value.eq_ignore_ascii_case("true") {
+                    "1".to_string()
+                } else {
+                    "0".to_string()
+                }
+            }
+            "max_duration_secs" => value
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| ApiError::bad_request("Invalid max_duration_secs in backup"))?
+                .clamp(0, 7200)
+                .to_string(),
+            "duplicate_window_minutes" => value
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| ApiError::bad_request("Invalid duplicate_window_minutes in backup"))?
+                .clamp(0, 1440)
+                .to_string(),
+            "library_max_mb" => value
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| ApiError::bad_request("Invalid library_max_mb in backup"))?
+                .clamp(0, 102_400)
+                .to_string(),
+            "skip_vote_threshold" => value
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| ApiError::bad_request("Invalid skip_vote_threshold in backup"))?
+                .clamp(0, 50)
+                .to_string(),
+            "blocked_keywords" => {
+                let parsed: Vec<String> = serde_json::from_str(&value)
+                    .map_err(|_| ApiError::bad_request("Invalid blocked_keywords JSON in backup"))?;
+                let clean: Vec<String> = parsed
+                    .into_iter()
+                    .map(|k| k.trim().to_string())
+                    .filter(|k| !k.is_empty())
+                    .take(100)
+                    .collect();
+                serde_json::to_string(&clean).unwrap_or_else(|_| "[]".to_string())
+            }
+            "rt_session_timeout_minutes" => value
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| ApiError::bad_request("Invalid rt_session_timeout_minutes in backup"))?
+                .clamp(5, 10_080)
+                .to_string(),
+            "rt_link_expiry_minutes" => value
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| ApiError::bad_request("Invalid rt_link_expiry_minutes in backup"))?
+                .clamp(1, 43_200)
+                .to_string(),
+            "rt_max_requests_per_minute" => value
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| ApiError::bad_request("Invalid rt_max_requests_per_minute in backup"))?
+                .clamp(10, 10_000)
+                .to_string(),
+            "rt_dj_stream_name" | "rt_music_stream_name" => {
+                validate_backup_stream(&value).map_err(ApiError::bad_request)?
+            }
+            "rt_loudness_target_lufs" => {
+                let f = value
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| ApiError::bad_request("Invalid rt_loudness_target_lufs in backup"))?;
+                format!("{:.2}", f.clamp(-30.0, -5.0))
+            }
+            "rt_crossfade_secs" => {
+                let f = value
+                    .trim()
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| ApiError::bad_request("Invalid rt_crossfade_secs in backup"))?;
+                format!("{:.2}", f.clamp(0.0, 10.0))
+            }
+            "rt_auto_duck_db" => {
+                let f = value
+                    .trim()
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| ApiError::bad_request("Invalid rt_auto_duck_db in backup"))?;
+                format!("{:.2}", f.clamp(-30.0, 0.0))
+            }
+            "rt_auto_duck_threshold_db" => {
+                let f = value
+                    .trim()
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| ApiError::bad_request("Invalid rt_auto_duck_threshold_db in backup"))?;
+                format!("{:.2}", f.clamp(-60.0, -6.0))
+            }
+            _ => continue,
+        };
+        validated_settings.push((key, clean_value));
+    }
+
+    // Restore station_settings AND VBAN audio_channels atomically in one transaction
+    let restored_settings = validated_settings.len();
     let mut tx = state
         .db
         .begin()
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    for (key, value) in payload.station_settings {
-        if key.is_empty()
-            || key.len() > 64
-            || value.len() > 8192
-            || key == "webhooks_config"
-            || key == "vban_routes_migrated_from_json"
-            || !key
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
-            continue;
-        }
+
+    // Prune stale non-protected settings absent from the restored snapshot
+    sqlx::query(
+        "DELETE FROM station_settings WHERE key NOT IN ('webhooks_config', 'vban_routes_migrated_from_json')",
+    )
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    for (key, value) in &validated_settings {
         sqlx::query(
             "INSERT INTO station_settings (key, value, updated_at) VALUES (?, ?, datetime('now')) \
              ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')",
         )
-        .bind(&key)
-        .bind(&value)
+        .bind(key)
+        .bind(value)
         .execute(&mut *tx)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
-        restored_settings += 1;
     }
+
+    crate::vban_engine::VbanEngine::replace_all_routes_in_tx(
+        &mut tx,
+        &validated_routes,
+        Some(user.id),
+    )
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+
     tx.commit()
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
 
     state
         .vban
-        .replace_all_routes_persisted(validated_routes, Some(user.id))
+        .sync_after_external_tx(validated_routes)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
 
     let refreshed = load_runtime_settings(&state.db, &state.config).await;
     apply_runtime_settings_live(&state, &refreshed);
+    let restored_rules = load_station_rules(&state.db).await;
+    if restored_rules.library_max_mb > 0 {
+        let _ = enforce_library_disk_quota(&state.db, restored_rules.library_max_mb).await;
+    }
     state.emit_event(AppEvent::RoutesUpdated);
 
     let ip = get_client_ip(peer, &headers);

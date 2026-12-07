@@ -113,6 +113,7 @@ pub async fn run_cleanup_once(
              AND NOT EXISTS (SELECT 1 FROM access_links l WHERE l.created_by = users.id OR l.used_by = users.id)
              AND NOT EXISTS (SELECT 1 FROM invite_codes i WHERE i.created_by = users.id)
              AND NOT EXISTS (SELECT 1 FROM audio_channels c WHERE c.created_by = users.id)
+             AND NOT EXISTS (SELECT 1 FROM api_keys k WHERE k.user_id = users.id)
              AND NOT EXISTS (SELECT 1 FROM user_bans b WHERE b.user_id = users.id AND b.is_active = 1)"#,
     )
     .execute(pool)
@@ -479,5 +480,34 @@ mod tests {
                 "regular_user",
             ]
         );
+
+        // Old guest owning an API key must NOT be deleted by orphan guest cleanup
+        let api_guest_id: i64 = sqlx::query(
+            "INSERT INTO users (username, password_hash, role, created_at) VALUES ('guest_api_owner', '', 'guest', datetime('now', '-5 days'))",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        let (_, _) = crate::security::api_keys::create_api_key(
+            &pool,
+            "GuestBot",
+            "guest",
+            api_guest_id,
+            None,
+        )
+        .await
+        .unwrap();
+        let stats3 = run_cleanup_once(&pool, tmp.path(), 30, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(stats3.orphaned_guests, 0);
+        let key_still_exists: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM api_keys WHERE user_id = ?")
+                .bind(api_guest_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(key_still_exists, 1);
     }
 }

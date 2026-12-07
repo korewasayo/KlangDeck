@@ -138,6 +138,7 @@ pub struct VbanEngine {
     version: Arc<AtomicU64>,
     config_file: PathBuf,
     db: Option<SqlitePool>,
+    db_write_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl VbanEngine {
@@ -150,6 +151,7 @@ impl VbanEngine {
             version: Arc::new(AtomicU64::new(1)),
             config_file: config_file.into(),
             db: None,
+            db_write_lock: Arc::new(tokio::sync::Mutex::new(())),
         };
         engine.load_config();
         engine
@@ -164,6 +166,7 @@ impl VbanEngine {
             version: Arc::new(AtomicU64::new(1)),
             config_file: legacy_json_path.unwrap_or_default(),
             db: Some(db),
+            db_write_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -174,6 +177,7 @@ impl VbanEngine {
             self.load_config();
             return Ok(());
         };
+        let _write_guard = self.db_write_lock.lock().await;
 
         let existing_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audio_channels")
             .fetch_one(pool)
@@ -294,6 +298,7 @@ impl VbanEngine {
         let Some(pool) = &self.db else {
             return self.add_route(source_ip, stream_name, dest_ip, new_name);
         };
+        let _write_guard = self.db_write_lock.lock().await;
 
         let insert_res = sqlx::query(
             "INSERT INTO audio_channels \
@@ -330,6 +335,7 @@ impl VbanEngine {
         let Some(pool) = &self.db else {
             return self.toggle_route(source_ip, stream_name, dest_ip);
         };
+        let _write_guard = self.db_write_lock.lock().await;
 
         let new_active: Option<i64> = sqlx::query_scalar(
             "UPDATE audio_channels \
@@ -362,6 +368,7 @@ impl VbanEngine {
         let Some(pool) = &self.db else {
             return self.delete_route(source_ip, stream_name, dest_ip);
         };
+        let _write_guard = self.db_write_lock.lock().await;
 
         let res = sqlx::query(
             "DELETE FROM audio_channels WHERE source_ip = ? AND stream_name = ? AND dest_ip = ?",
@@ -380,7 +387,7 @@ impl VbanEngine {
         Ok(())
     }
 
-    /// Update a VBAN route's gain and/or mute state (SQLite when DB-backed, JSON otherwise).
+    /// Atomically update a VBAN route's gain and/or mute state (SQLite when DB-backed, JSON otherwise).
     pub async fn set_route_gain_persisted(
         &self,
         source_ip: &str,
@@ -392,41 +399,88 @@ impl VbanEngine {
         let Some(pool) = &self.db else {
             return self.set_route_gain(source_ip, stream_name, dest_ip, gain, muted);
         };
+        let _write_guard = self.db_write_lock.lock().await;
 
-        let current: Option<(f64, i64)> = sqlx::query_as(
-            "SELECT gain, muted FROM audio_channels \
-             WHERE source_ip = ? AND stream_name = ? AND dest_ip = ?",
+        let gain_param: Option<f64> = gain
+            .filter(|g| g.is_finite())
+            .map(|g| g.clamp(0.0, MAX_ROUTE_GAIN) as f64);
+        let muted_param: Option<i64> = muted.map(|m| if m { 1 } else { 0 });
+
+        let updated: Option<(f64, i64)> = sqlx::query_as(
+            "UPDATE audio_channels \
+             SET gain = COALESCE(?, gain), muted = COALESCE(?, muted), updated_at = datetime('now') \
+             WHERE source_ip = ? AND stream_name = ? AND dest_ip = ? \
+             RETURNING gain, muted",
         )
+        .bind(gain_param)
+        .bind(muted_param)
         .bind(source_ip)
         .bind(stream_name)
         .bind(dest_ip)
         .fetch_optional(pool)
         .await?;
 
-        let Some((cur_gain, cur_muted)) = current else {
+        let Some((final_gain, final_muted)) = updated else {
             return Err(RouteError::NotFound);
         };
 
-        let next_gain = match gain {
-            Some(g) if g.is_finite() => g.clamp(0.0, MAX_ROUTE_GAIN),
-            _ => (cur_gain as f32).clamp(0.0, MAX_ROUTE_GAIN),
-        };
-        let next_muted = muted.unwrap_or(cur_muted != 0);
-
-        sqlx::query(
-            "UPDATE audio_channels SET gain = ?, muted = ?, updated_at = datetime('now') \
-             WHERE source_ip = ? AND stream_name = ? AND dest_ip = ?",
-        )
-        .bind(next_gain as f64)
-        .bind(if next_muted { 1i64 } else { 0i64 })
-        .bind(source_ip)
-        .bind(stream_name)
-        .bind(dest_ip)
-        .execute(pool)
-        .await?;
-
         self.reload_from_db_pool(pool).await?;
-        Ok((next_gain, next_muted))
+        Ok((
+            (final_gain as f32).clamp(0.0, MAX_ROUTE_GAIN),
+            final_muted != 0,
+        ))
+    }
+
+    /// Replace all `audio_channels` rows inside a caller-owned SQLite transaction.
+    pub async fn replace_all_routes_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        routes: &RouteMap,
+        created_by: Option<i64>,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM audio_channels")
+            .execute(&mut **tx)
+            .await?;
+        for (route_key, dests) in routes {
+            if let Some((source_ip, stream_name)) = route_key.rsplit_once("::") {
+                for dest in dests {
+                    let clamped_gain = if dest.gain.is_finite() {
+                        dest.gain.clamp(0.0, MAX_ROUTE_GAIN) as f64
+                    } else {
+                        1.0
+                    };
+                    sqlx::query(
+                        "INSERT OR REPLACE INTO audio_channels \
+                         (name, source_ip, stream_name, dest_ip, is_active, gain, muted, created_by, updated_at) \
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))",
+                    )
+                    .bind(&dest.new_name)
+                    .bind(source_ip)
+                    .bind(stream_name)
+                    .bind(&dest.dest_ip)
+                    .bind(if dest.active { 1i64 } else { 0i64 })
+                    .bind(clamped_gain)
+                    .bind(if dest.muted { 1i64 } else { 0i64 })
+                    .bind(created_by)
+                    .execute(&mut **tx)
+                    .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Refresh in-memory routes from SQLite (or replace JSON-mode routes when DB-unbacked).
+    pub async fn sync_after_external_tx(&self, fallback_routes: RouteMap) -> Result<(), sqlx::Error> {
+        let _write_guard = self.db_write_lock.lock().await;
+        if let Some(pool) = &self.db {
+            self.reload_from_db_pool(pool).await?;
+        } else {
+            let mut guard = self.routes.write().expect("route lock poisoned");
+            *guard = fallback_routes;
+            save_config_nolock(&self.config_file, &guard);
+            self.version.fetch_add(1, Ordering::Release);
+        }
+        Ok(())
     }
 
     /// Atomically replace all VBAN routes in SQLite and refresh the in-memory table.
@@ -436,37 +490,10 @@ impl VbanEngine {
         routes: RouteMap,
         created_by: Option<i64>,
     ) -> Result<(), sqlx::Error> {
+        let _write_guard = self.db_write_lock.lock().await;
         if let Some(pool) = &self.db {
             let mut tx = pool.begin().await?;
-            sqlx::query("DELETE FROM audio_channels")
-                .execute(&mut *tx)
-                .await?;
-            for (route_key, dests) in routes {
-                if let Some((source_ip, stream_name)) = route_key.rsplit_once("::") {
-                    for dest in dests {
-                        let clamped_gain = if dest.gain.is_finite() {
-                            dest.gain.clamp(0.0, MAX_ROUTE_GAIN) as f64
-                        } else {
-                            1.0
-                        };
-                        sqlx::query(
-                            "INSERT OR REPLACE INTO audio_channels \
-                             (name, source_ip, stream_name, dest_ip, is_active, gain, muted, created_by, updated_at) \
-                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))",
-                        )
-                        .bind(&dest.new_name)
-                        .bind(source_ip)
-                        .bind(stream_name)
-                        .bind(&dest.dest_ip)
-                        .bind(if dest.active { 1i64 } else { 0i64 })
-                        .bind(clamped_gain)
-                        .bind(if dest.muted { 1i64 } else { 0i64 })
-                        .bind(created_by)
-                        .execute(&mut *tx)
-                        .await?;
-                    }
-                }
-            }
+            Self::replace_all_routes_in_tx(&mut tx, &routes, created_by).await?;
             tx.commit().await?;
             self.reload_from_db_pool(pool).await?;
         } else {

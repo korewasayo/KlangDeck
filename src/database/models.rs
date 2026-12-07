@@ -824,4 +824,33 @@ mod tests {
         assert!(req_cols.contains("loudness_lufs"));
         assert!(req_cols.contains("dedication"));
     }
+
+    #[tokio::test]
+    async fn migration_0002_upgrades_non_empty_audio_channels_table() {
+        let pool = connect_in_memory().await.unwrap();
+        sqlx::query(
+            "CREATE TABLE audio_channels (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, source_ip TEXT NOT NULL, stream_name TEXT NOT NULL, dest_ip TEXT NOT NULL, dest_port INTEGER NOT NULL DEFAULT 6980, is_active INTEGER NOT NULL DEFAULT 1, created_by INTEGER, created_at TEXT NOT NULL DEFAULT (datetime('now')))",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO audio_channels (name, source_ip, stream_name, dest_ip) VALUES ('Out1', '127.0.0.1', 'In1', '192.168.1.50')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        init_db(&pool).await.unwrap();
+
+        let (gain, muted, updated_at): (f64, i64, String) = sqlx::query_as(
+            "SELECT gain, muted, updated_at FROM audio_channels WHERE dest_ip = '192.168.1.50'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!((gain - 1.0).abs() < f64::EPSILON);
+        assert_eq!(muted, 0);
+        assert!(!updated_at.is_empty());
+    }
 }
