@@ -1,0 +1,12 @@
+.git
+.gitignore
+.env
+target/
+data/
+uploads/
+vban_config.json
+IDEAS.md
+*.db
+*.db-wal
+*.db-shm
+*.log

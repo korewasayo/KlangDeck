@@ -1,0 +1,36 @@
+[Unit]
+Description=KlangDeck / VBAN-Bridge Music Request & Audio Routing Server
+Documentation=https://github.com/AEVRSA/KlangDeck
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=klangdeck
+Group=klangdeck
+WorkingDirectory=/opt/klangdeck
+EnvironmentFile=/opt/klangdeck/.env
+Environment=RUST_LOG=info
+ExecStart=/opt/klangdeck/klangdeck
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+# Security hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+RestrictRealtime=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+ReadWritePaths=/opt/klangdeck/data /opt/klangdeck/uploads /opt/klangdeck
+
+[Install]
+WantedBy=multi-user.target

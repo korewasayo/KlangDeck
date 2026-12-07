@@ -1,0 +1,30 @@
+services:
+  klangdeck:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: klangdeck
+    restart: unless-stopped
+    stop_signal: SIGTERM
+    stop_grace_period: 15s
+    env_file:
+      - .env
+    environment:
+      WEB_HOST: "0.0.0.0"
+      WEB_PORT: "${WEB_PORT:-8000}"
+      UDP_PORT: "${UDP_PORT:-6981}"
+      VBAN_DEST_PORT: "${VBAN_DEST_PORT:-6980}"
+      VBAN_BASE_DIR: "/app"
+      UPLOAD_BASE: "/app/uploads"
+    ports:
+      - "${WEB_PORT:-8000}:8000/tcp"
+      - "${UDP_PORT:-6981}:6981/udp"
+    # Tip: For LAN VBAN auto-discovery / Voicemeeter hosts on Linux, you can
+    # replace `ports:` with `network_mode: host` so UDP replies use your LAN IP.
+    volumes:
+      - klangdeck_data:/app/data
+      - klangdeck_uploads:/app/uploads
+
+volumes:
+  klangdeck_data:
+  klangdeck_uploads:
