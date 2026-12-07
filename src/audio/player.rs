@@ -20,6 +20,7 @@ use crate::audio::loudness::{
     apply_linear_gain_s16le, loudness_gain_linear, DEFAULT_TARGET_LUFS, MAX_TARGET_LUFS,
     MIN_TARGET_LUFS,
 };
+use crate::audio::mixer::{AudioMixer, MixerConfig};
 use crate::security::file_validator::extract_mp3_metadata;
 use crate::vban_engine::{build_vban_header, VbanEngine};
 
@@ -29,6 +30,7 @@ pub struct PlaybackFinished {
 }
 
 const PCM_FRAME_BYTES: usize = 1024;
+const FRAME_DURATION_MS: f32 = (256.0 * 1000.0) / 48_000.0;
 const MAX_PACING_LAG: Duration = Duration::from_millis(100);
 
 /// Exact cumulative duration for `packet_index` 256-sample packets at 48 kHz:
@@ -91,6 +93,8 @@ pub struct PlayerStatus {
     pub loudness_lufs: Option<f64>,
     pub loudness_gain: f32,
     pub loudness_normalize: bool,
+    pub ducking_active: bool,
+    pub duck_gain: f32,
 }
 
 struct PlayerInner {
@@ -144,6 +148,7 @@ pub struct AudioPlayer {
     downloader_proxies: Vec<String>,
     music_stream_name: String,
     music_dest_ips: Vec<IpAddr>,
+    mixer: AudioMixer,
     finished_tx: broadcast::Sender<PlaybackFinished>,
 }
 
@@ -167,6 +172,7 @@ impl AudioPlayer {
             downloader_proxies,
             music_stream_name: "CableAS1".to_string(),
             music_dest_ips: Vec::new(),
+            mixer: AudioMixer::default(),
             finished_tx,
         }
     }
@@ -201,12 +207,27 @@ impl AudioPlayer {
         self
     }
 
+    /// Configure the shared audio mixer and auto-ducker defaults on startup.
+    pub fn with_mixer_config(self, config: MixerConfig) -> Self {
+        self.mixer.set_config(config);
+        self
+    }
+
+    pub fn mixer(&self) -> &AudioMixer {
+        &self.mixer
+    }
+
     pub fn set_loudness_normalization(&self, enabled: bool, target_lufs: f64) {
         let mut guard = self.inner.lock().expect("player lock poisoned");
         guard.loudness_normalize = enabled;
         if target_lufs.is_finite() {
             guard.loudness_target_lufs = target_lufs.clamp(MIN_TARGET_LUFS, MAX_TARGET_LUFS);
         }
+    }
+
+    pub fn loudness_config(&self) -> (bool, f64) {
+        let guard = self.inner.lock().expect("player lock poisoned");
+        (guard.loudness_normalize, guard.loudness_target_lufs)
     }
 
     pub fn subscribe_finished(&self) -> broadcast::Receiver<PlaybackFinished> {
@@ -388,6 +409,7 @@ impl AudioPlayer {
 
     pub fn get_status(&self) -> PlayerStatus {
         let elapsed = self.get_elapsed();
+        let mixer_status = self.mixer.status();
         let guard = self.inner.lock().expect("player lock poisoned");
         let loudness_lufs = if guard.is_playing {
             guard.current_loudness_lufs
@@ -414,6 +436,8 @@ impl AudioPlayer {
             loudness_lufs,
             loudness_gain,
             loudness_normalize: guard.loudness_normalize,
+            ducking_active: mixer_status.ducking_active,
+            duck_gain: mixer_status.duck_gain,
         }
     }
 
@@ -571,6 +595,9 @@ impl AudioPlayer {
             if (total_linear_gain - 1.0).abs() > f32::EPSILON {
                 apply_linear_gain_s16le(&mut pcm_buf, total_linear_gain);
             }
+
+            // Apply smooth DJ voice auto-ducking and optional DJ talk-over mixing
+            self.mixer.process_music_frame(&mut pcm_buf, FRAME_DURATION_MS);
 
             let wait = pacer.next_wait(Instant::now());
             if !wait.is_zero() {

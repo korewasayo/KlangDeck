@@ -28,6 +28,7 @@ use tracing::warn;
 
 use crate::audio::downloader::{download_audio_task, extract_media_url, validate_download_query};
 use crate::audio::loudness::measure_loudness_lufs_async;
+use crate::audio::mixer::MixerConfig;
 use crate::audio::station::{advance_queue, StationAdvanceError};
 use crate::database::models::add_audit_log;
 use crate::security::auth::{check_user_link_quota, get_ban_status, LinkQuotaCheck};
@@ -64,6 +65,10 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/admin/api/player/seek", post(seek_player))
         .route("/admin/api/player/advance", post(advance_player))
         .route(
+            "/admin/api/audio/settings",
+            get(get_audio_settings).patch(update_audio_settings),
+        )
+        .route(
             "/admin/api/requests/:request_id/toggle_loop",
             post(toggle_loop),
         )
@@ -97,6 +102,28 @@ struct VolumePayload {
 #[derive(Deserialize)]
 struct SeekPayload {
     time: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct AudioSettingsPatch {
+    loudness_normalize: Option<bool>,
+    loudness_target_lufs: Option<f64>,
+    auto_duck_enabled: Option<bool>,
+    auto_duck_db: Option<f32>,
+    auto_duck_threshold_db: Option<f32>,
+    dj_mix_into_music: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct AudioSettingsResponse {
+    loudness_normalize: bool,
+    loudness_target_lufs: f64,
+    auto_duck_enabled: bool,
+    auto_duck_db: f32,
+    auto_duck_threshold_db: f32,
+    dj_mix_into_music: bool,
+    ducking_active: bool,
+    duck_gain: f32,
 }
 
 #[derive(Serialize, FromRow)]
@@ -1123,6 +1150,92 @@ async fn seek_player(
     Ok(Json(json!({"status": "success", "time": target})))
 }
 
+fn build_audio_settings_response(state: &AppState) -> AudioSettingsResponse {
+    let (loudness_normalize, loudness_target_lufs) = state.player.loudness_config();
+    let mixer = state.player.mixer().status();
+    AudioSettingsResponse {
+        loudness_normalize,
+        loudness_target_lufs,
+        auto_duck_enabled: mixer.auto_duck_enabled,
+        auto_duck_db: mixer.auto_duck_db,
+        auto_duck_threshold_db: mixer.auto_duck_threshold_db,
+        dj_mix_into_music: mixer.dj_mix_into_music,
+        ducking_active: mixer.ducking_active,
+        duck_gain: mixer.duck_gain,
+    }
+}
+
+async fn get_audio_settings(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Json<AudioSettingsResponse>, ApiError> {
+    state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "view_dashboard")
+        .await?;
+    Ok(Json(build_audio_settings_response(&state)))
+}
+
+async fn update_audio_settings(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Json(patch): Json<AudioSettingsPatch>,
+) -> Result<Json<AudioSettingsResponse>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let user = state
+        .require_permission(&headers, peer, "manage_requests")
+        .await?;
+
+    let (cur_norm, cur_lufs) = state.player.loudness_config();
+    let next_norm = patch.loudness_normalize.unwrap_or(cur_norm);
+    let next_lufs = patch.loudness_target_lufs.unwrap_or(cur_lufs);
+    state
+        .player
+        .set_loudness_normalization(next_norm, next_lufs);
+
+    let cur_mixer = state.player.mixer().config();
+    let next_mixer = MixerConfig {
+        auto_duck_enabled: patch
+            .auto_duck_enabled
+            .unwrap_or(cur_mixer.auto_duck_enabled),
+        auto_duck_db: patch.auto_duck_db.unwrap_or(cur_mixer.auto_duck_db),
+        auto_duck_threshold_db: patch
+            .auto_duck_threshold_db
+            .unwrap_or(cur_mixer.auto_duck_threshold_db),
+        dj_mix_into_music: patch
+            .dj_mix_into_music
+            .unwrap_or(cur_mixer.dj_mix_into_music),
+    };
+    state.player.mixer().set_config(next_mixer);
+
+    let resp = build_audio_settings_response(&state);
+    let ip = get_client_ip(peer, &headers);
+    let detail = format!(
+        "Updated audio settings (loudnorm={} {:.1} LUFS, duck={} {:.1} dB, mix_dj={})",
+        resp.loudness_normalize,
+        resp.loudness_target_lufs,
+        resp.auto_duck_enabled,
+        resp.auto_duck_db,
+        resp.dj_mix_into_music
+    );
+    let _ = add_audit_log(
+        &state.db,
+        Some(user.id),
+        "update_audio_settings",
+        Some(&detail),
+        Some(&ip),
+        Some("administration"),
+        Some("PATCH"),
+        Some("/admin/api/audio/settings"),
+        None,
+    )
+    .await;
+
+    state.emit_event(AppEvent::PlayerUpdated);
+    Ok(Json(resp))
+}
+
 async fn advance_player(
     State(state): State<Arc<AppState>>,
     connect_info: Option<ConnectInfo<SocketAddr>>,
@@ -1902,5 +2015,88 @@ mod tests {
         let rows: Vec<Value> = serde_json::from_slice(&body).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["title"], "Track 1");
+    }
+
+    #[tokio::test]
+    async fn audio_settings_endpoint_enforces_rbac_and_clamps_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::load();
+        cfg.static_dir = dir.path().join("static");
+        cfg.templates_dir = dir.path().join("templates");
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+        seed_super_admin(&pool, "admin", "hash").await.unwrap();
+
+        let admin_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let guest_id: i64 = sqlx::query_scalar(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('audio_guest', '', 'guest', 1) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let admin_token = generate_session_token(&pool, admin_id, "unknown", 30)
+            .await
+            .unwrap();
+        let guest_token = generate_session_token(&pool, guest_id, "unknown", 30)
+            .await
+            .unwrap();
+
+        let vban = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        let player = AudioPlayer::new(
+            Arc::clone(&vban),
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            6980,
+            vec![],
+        );
+        let state = Arc::new(AppState::new(cfg, pool, vban, player));
+        let app = create_application(state);
+
+        // Guest cannot read or mutate audio settings
+        let guest_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/api/audio/settings")
+                    .header(header::COOKIE, format!("session_token={guest_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(guest_res.status(), StatusCode::FORBIDDEN);
+
+        // Admin PATCH clamps out-of-range values and persists runtime settings
+        let patch_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri("/admin/api/audio/settings")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::from(
+                        r#"{"loudness_normalize":false,"loudness_target_lufs":-99.0,"auto_duck_db":-80.0,"dj_mix_into_music":true}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patch_res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(patch_res.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let updated: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(updated["loudness_normalize"], false);
+        assert_eq!(updated["loudness_target_lufs"], -30.0);
+        assert_eq!(updated["auto_duck_db"], -30.0);
+        assert_eq!(updated["dj_mix_into_music"], true);
     }
 }

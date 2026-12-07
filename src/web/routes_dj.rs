@@ -197,6 +197,17 @@ async fn handle_dj_socket(
                     continue;
                 }
 
+                // Drive music auto-ducking and optionally mix DJ mic directly into the music bus.
+                let status = state.player.get_status();
+                let music_actively_streaming = status.is_playing && !status.is_paused;
+                let mixed_into_music = state
+                    .player
+                    .mixer()
+                    .feed_dj_pcm(&data, music_actively_streaming);
+                if mixed_into_music {
+                    continue;
+                }
+
                 let packets =
                     build_dj_vban_packets(&data, sr_byte, stream_name, &mut frame_counter);
                 if packets.is_empty() {
@@ -238,6 +249,7 @@ async fn handle_dj_socket(
         }
     }
 
+    state.player.mixer().on_dj_disconnect();
     *state.active_dj.lock().expect("active_dj lock poisoned") = None;
     info!("🎤 DJ '{}' disconnected; live mic stream ended.", user.username);
 }

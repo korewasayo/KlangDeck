@@ -61,6 +61,10 @@ pub struct AppConfig {
     pub music_dest_ips: Vec<String>,
     pub loudness_normalize: bool,
     pub loudness_target_lufs: f64,
+    pub auto_duck_enabled: bool,
+    pub auto_duck_db: f32,
+    pub auto_duck_threshold_db: f32,
+    pub dj_mix_into_music: bool,
 }
 
 impl AppConfig {
@@ -162,6 +166,11 @@ impl AppConfig {
 
         let loudness_normalize = env_bool("LOUDNESS_NORMALIZE", true);
         let loudness_target_lufs = env_parse::<f64>("LOUDNESS_TARGET_LUFS", -14.0).clamp(-30.0, -5.0);
+        let auto_duck_enabled = env_bool("AUTO_DUCK_ENABLED", true);
+        let auto_duck_db = env_parse::<f32>("AUTO_DUCK_DB", -12.0).clamp(-30.0, 0.0);
+        let auto_duck_threshold_db =
+            env_parse::<f32>("AUTO_DUCK_THRESHOLD_DB", -36.0).clamp(-60.0, -6.0);
+        let dj_mix_into_music = env_bool("DJ_MIX_INTO_MUSIC", false);
 
         Self {
             udp_ip,
@@ -200,6 +209,10 @@ impl AppConfig {
             music_dest_ips,
             loudness_normalize,
             loudness_target_lufs,
+            auto_duck_enabled,
+            auto_duck_db,
+            auto_duck_threshold_db,
+            dj_mix_into_music,
         }
     }
 

@@ -18,6 +18,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tracing::{error, info};
 
+use crate::audio::mixer::MixerConfig;
 use crate::audio::player::AudioPlayer;
 use crate::config::AppConfig;
 use crate::vban_engine::VbanEngine;
@@ -94,7 +95,13 @@ async fn main() -> anyhow::Result<()> {
         cfg.downloader_proxies.clone(),
     )
     .with_music_output(cfg.music_stream_name.clone(), cfg.music_dest_ips.clone())
-    .with_loudness_normalization(cfg.loudness_normalize, cfg.loudness_target_lufs);
+    .with_loudness_normalization(cfg.loudness_normalize, cfg.loudness_target_lufs)
+    .with_mixer_config(MixerConfig {
+        auto_duck_enabled: cfg.auto_duck_enabled,
+        auto_duck_db: cfg.auto_duck_db,
+        auto_duck_threshold_db: cfg.auto_duck_threshold_db,
+        dj_mix_into_music: cfg.dj_mix_into_music,
+    });
 
     // Optional Cloudflare Tunnel
     if args.tunnel {
