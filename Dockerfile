@@ -4,11 +4,12 @@ FROM rust:1-bookworm AS builder
 WORKDIR /build
 
 # Cache dependency compilation separately from application source
-COPY Cargo.toml Cargo.lock ./
-RUN mkdir -p src && echo "fn main() {}" > src/main.rs \
+COPY Cargo.toml Cargo.lock build.rs ./
+RUN mkdir -p src migrations && echo "fn main() {}" > src/main.rs \
     && cargo build --release --locked \
-    && rm -rf src
+    && rm -rf src migrations
 
+COPY migrations ./migrations
 COPY src ./src
 RUN touch src/main.rs && cargo build --release --locked
 

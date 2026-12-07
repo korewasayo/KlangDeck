@@ -1,204 +1,132 @@
-//! Database schema, idempotent migrations, seeding, station rules, and core row models
-//! for `vban_bridge.db`.
+//! Database schema, versioned SQLx migrations, seeding, station rules, and core row models.
 
 use serde::{Deserialize, Serialize};
-use sqlx::{FromRow, SqlitePool};
+use sqlx::{FromRow, Row, SqlitePool};
+use std::collections::HashSet;
 
-const TABLES_SQL: &[&str] = &[
-    r#"
-    CREATE TABLE IF NOT EXISTS users (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        username TEXT UNIQUE NOT NULL,
-        password_hash TEXT NOT NULL,
-        role TEXT NOT NULL DEFAULT 'user' CHECK(role IN ('super_admin', 'admin', 'moderator', 'user', 'guest')),
-        is_active INTEGER NOT NULL DEFAULT 1,
-        source_link_id INTEGER,
-        created_at TEXT NOT NULL DEFAULT (datetime('now')),
-        FOREIGN KEY (source_link_id) REFERENCES access_links(id)
-    );
-    "#,
-    r#"
-    CREATE TABLE IF NOT EXISTS sessions (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        user_id INTEGER NOT NULL,
-        token TEXT UNIQUE NOT NULL,
-        ip_address TEXT,
-        created_at TEXT NOT NULL DEFAULT (datetime('now')),
-        expires_at TEXT NOT NULL,
-        FOREIGN KEY (user_id) REFERENCES users(id)
-    );
-    "#,
-    r#"
-    CREATE TABLE IF NOT EXISTS access_links (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        token TEXT UNIQUE NOT NULL,
-        created_by INTEGER NOT NULL,
-        used_by INTEGER,
-        created_at TEXT NOT NULL DEFAULT (datetime('now')),
-        used_at TEXT,
-        expires_at TEXT NOT NULL,
-        is_used INTEGER NOT NULL DEFAULT 0,
-        purpose TEXT NOT NULL DEFAULT 'all',
-        allowed_role TEXT NOT NULL DEFAULT 'guest',
-        can_request INTEGER NOT NULL DEFAULT 1,
-        can_upload INTEGER NOT NULL DEFAULT 1,
-        max_uses INTEGER NOT NULL DEFAULT 1,
-        used_count INTEGER NOT NULL DEFAULT 0,
-        per_ip_limit INTEGER NOT NULL DEFAULT 1,
-        per_user_agent_limit INTEGER NOT NULL DEFAULT 1,
-        per_user_limit INTEGER NOT NULL DEFAULT 1,
-        quota_window_minutes INTEGER NOT NULL DEFAULT 60,
-        cooldown_minutes INTEGER NOT NULL DEFAULT 0,
-        max_uploads_per_window INTEGER NOT NULL DEFAULT 1,
-        upload_window_minutes INTEGER NOT NULL DEFAULT 60,
-        is_public INTEGER NOT NULL DEFAULT 0,
-        FOREIGN KEY (created_by) REFERENCES users(id),
-        FOREIGN KEY (used_by) REFERENCES users(id)
-    );
-    "#,
-    r#"
-    CREATE TABLE IF NOT EXISTS access_link_usage (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        link_id INTEGER NOT NULL,
-        ip_address TEXT,
-        user_agent_hash TEXT,
-        used_at TEXT NOT NULL DEFAULT (datetime('now')),
-        FOREIGN KEY (link_id) REFERENCES access_links(id)
-    );
-    "#,
-    r#"
-    CREATE TABLE IF NOT EXISTS invite_codes (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        code TEXT UNIQUE NOT NULL,
-        created_by INTEGER NOT NULL,
-        role TEXT NOT NULL DEFAULT 'guest',
-        expires_at TEXT NOT NULL,
-        max_uses INTEGER NOT NULL DEFAULT 1,
-        used_count INTEGER NOT NULL DEFAULT 0,
-        allow_uploads INTEGER NOT NULL DEFAULT 1,
-        allow_urls INTEGER NOT NULL DEFAULT 1,
-        is_active INTEGER NOT NULL DEFAULT 1,
-        created_at TEXT NOT NULL DEFAULT (datetime('now')),
-        FOREIGN KEY (created_by) REFERENCES users(id)
-    );
-    "#,
-    r#"
-    CREATE TABLE IF NOT EXISTS access_attempts (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        user_id INTEGER,
-        ip_address TEXT,
-        reason TEXT NOT NULL DEFAULT 'invalid_access',
-        created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-    "#,
-    r#"
-    CREATE TABLE IF NOT EXISTS user_bans (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        user_id INTEGER,
-        ip_address TEXT,
-        reason TEXT NOT NULL DEFAULT 'security_violation',
-        banned_until TEXT,
-        is_active INTEGER NOT NULL DEFAULT 1,
-        created_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-    "#,
-    r#"
-    CREATE TABLE IF NOT EXISTS music_requests (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        user_id INTEGER,
-        title TEXT NOT NULL,
-        artist TEXT DEFAULT '',
-        status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'approved', 'rejected', 'playing', 'played')),
-        mp3_path TEXT,
-        source_url TEXT,
-        duration_seconds REAL NOT NULL DEFAULT 0,
-        source_type TEXT NOT NULL DEFAULT 'text_request' CHECK(source_type IN ('upload', 'text_request')),
-        created_at TEXT NOT NULL DEFAULT (datetime('now')),
-        reviewed_by INTEGER,
-        reviewed_at TEXT,
-        reject_reason TEXT,
-        is_looping INTEGER NOT NULL DEFAULT 0,
-        thumbnail_url TEXT,
-        loudness_lufs REAL,
-        dedication TEXT DEFAULT '',
-        priority INTEGER NOT NULL DEFAULT 0,
-        FOREIGN KEY (user_id) REFERENCES users(id),
-        FOREIGN KEY (reviewed_by) REFERENCES users(id)
-    );
-    "#,
-    r#"
-    CREATE TABLE IF NOT EXISTS audio_channels (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        name TEXT NOT NULL,
-        source_ip TEXT NOT NULL,
-        stream_name TEXT NOT NULL,
-        dest_ip TEXT NOT NULL,
-        dest_port INTEGER NOT NULL DEFAULT 6980,
-        is_active INTEGER NOT NULL DEFAULT 1,
-        created_by INTEGER,
-        created_at TEXT NOT NULL DEFAULT (datetime('now')),
-        FOREIGN KEY (created_by) REFERENCES users(id)
-    );
-    "#,
-    r#"
-    CREATE TABLE IF NOT EXISTS audit_log (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        user_id INTEGER,
-        action TEXT NOT NULL,
-        details TEXT,
-        ip_address TEXT,
-        category TEXT NOT NULL DEFAULT 'system',
-        request_method TEXT,
-        request_path TEXT,
-        user_agent TEXT,
-        timestamp TEXT NOT NULL DEFAULT (datetime('now')),
-        FOREIGN KEY (user_id) REFERENCES users(id)
-    );
-    "#,
-    r#"
-    CREATE TABLE IF NOT EXISTS request_votes (
-        request_id INTEGER NOT NULL,
-        user_id INTEGER NOT NULL,
-        created_at TEXT NOT NULL DEFAULT (datetime('now')),
-        PRIMARY KEY (request_id, user_id),
-        FOREIGN KEY (request_id) REFERENCES music_requests(id) ON DELETE CASCADE,
-        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-    );
-    "#,
-    r#"
-    CREATE TABLE IF NOT EXISTS station_settings (
-        key TEXT PRIMARY KEY,
-        value TEXT NOT NULL,
-        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-    );
-    "#,
-];
-
-const MIGRATION_ALTERS: &[&str] = &[
-    "ALTER TABLE audit_log ADD COLUMN category TEXT NOT NULL DEFAULT 'system'",
-    "ALTER TABLE audit_log ADD COLUMN request_method TEXT",
-    "ALTER TABLE audit_log ADD COLUMN request_path TEXT",
-    "ALTER TABLE audit_log ADD COLUMN user_agent TEXT",
-    "ALTER TABLE music_requests ADD COLUMN thumbnail_url TEXT",
-    "ALTER TABLE music_requests ADD COLUMN source_url TEXT",
-    "ALTER TABLE access_links ADD COLUMN purpose TEXT NOT NULL DEFAULT 'login'",
-    "ALTER TABLE access_links ADD COLUMN allowed_role TEXT NOT NULL DEFAULT 'guest'",
-    "ALTER TABLE access_links ADD COLUMN max_uses INTEGER NOT NULL DEFAULT 1",
-    "ALTER TABLE access_links ADD COLUMN used_count INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE access_links ADD COLUMN per_ip_limit INTEGER NOT NULL DEFAULT 1",
-    "ALTER TABLE access_links ADD COLUMN per_user_agent_limit INTEGER NOT NULL DEFAULT 1",
-    "ALTER TABLE access_links ADD COLUMN per_user_limit INTEGER NOT NULL DEFAULT 1",
-    "ALTER TABLE access_links ADD COLUMN quota_window_minutes INTEGER NOT NULL DEFAULT 60",
-    "ALTER TABLE access_links ADD COLUMN cooldown_minutes INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE access_links ADD COLUMN max_uploads_per_window INTEGER NOT NULL DEFAULT 1",
-    "ALTER TABLE access_links ADD COLUMN upload_window_minutes INTEGER NOT NULL DEFAULT 60",
-    "ALTER TABLE access_links ADD COLUMN is_public INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE access_links ADD COLUMN can_request INTEGER NOT NULL DEFAULT 1",
-    "ALTER TABLE users ADD COLUMN source_link_id INTEGER",
-    "ALTER TABLE music_requests ADD COLUMN duration_seconds REAL NOT NULL DEFAULT 0",
-    "ALTER TABLE music_requests ADD COLUMN loudness_lufs REAL",
-    "ALTER TABLE music_requests ADD COLUMN dedication TEXT DEFAULT ''",
-    "ALTER TABLE music_requests ADD COLUMN priority INTEGER NOT NULL DEFAULT 0",
+/// Legacy column backfills applied strictly via `PRAGMA table_info` inspection
+/// ONLY when upgrading a pre-migration database that predates `_sqlx_migrations`.
+const LEGACY_COLUMN_BACKFILLS: &[(&str, &str, &str)] = &[
+    (
+        "audit_log",
+        "category",
+        "ALTER TABLE audit_log ADD COLUMN category TEXT NOT NULL DEFAULT 'system'",
+    ),
+    (
+        "audit_log",
+        "request_method",
+        "ALTER TABLE audit_log ADD COLUMN request_method TEXT",
+    ),
+    (
+        "audit_log",
+        "request_path",
+        "ALTER TABLE audit_log ADD COLUMN request_path TEXT",
+    ),
+    (
+        "audit_log",
+        "user_agent",
+        "ALTER TABLE audit_log ADD COLUMN user_agent TEXT",
+    ),
+    (
+        "music_requests",
+        "thumbnail_url",
+        "ALTER TABLE music_requests ADD COLUMN thumbnail_url TEXT",
+    ),
+    (
+        "music_requests",
+        "source_url",
+        "ALTER TABLE music_requests ADD COLUMN source_url TEXT",
+    ),
+    (
+        "music_requests",
+        "duration_seconds",
+        "ALTER TABLE music_requests ADD COLUMN duration_seconds REAL NOT NULL DEFAULT 0",
+    ),
+    (
+        "music_requests",
+        "loudness_lufs",
+        "ALTER TABLE music_requests ADD COLUMN loudness_lufs REAL",
+    ),
+    (
+        "music_requests",
+        "dedication",
+        "ALTER TABLE music_requests ADD COLUMN dedication TEXT DEFAULT ''",
+    ),
+    (
+        "music_requests",
+        "priority",
+        "ALTER TABLE music_requests ADD COLUMN priority INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "access_links",
+        "purpose",
+        "ALTER TABLE access_links ADD COLUMN purpose TEXT NOT NULL DEFAULT 'login'",
+    ),
+    (
+        "access_links",
+        "allowed_role",
+        "ALTER TABLE access_links ADD COLUMN allowed_role TEXT NOT NULL DEFAULT 'guest'",
+    ),
+    (
+        "access_links",
+        "max_uses",
+        "ALTER TABLE access_links ADD COLUMN max_uses INTEGER NOT NULL DEFAULT 1",
+    ),
+    (
+        "access_links",
+        "used_count",
+        "ALTER TABLE access_links ADD COLUMN used_count INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "access_links",
+        "per_ip_limit",
+        "ALTER TABLE access_links ADD COLUMN per_ip_limit INTEGER NOT NULL DEFAULT 1",
+    ),
+    (
+        "access_links",
+        "per_user_agent_limit",
+        "ALTER TABLE access_links ADD COLUMN per_user_agent_limit INTEGER NOT NULL DEFAULT 1",
+    ),
+    (
+        "access_links",
+        "per_user_limit",
+        "ALTER TABLE access_links ADD COLUMN per_user_limit INTEGER NOT NULL DEFAULT 1",
+    ),
+    (
+        "access_links",
+        "quota_window_minutes",
+        "ALTER TABLE access_links ADD COLUMN quota_window_minutes INTEGER NOT NULL DEFAULT 60",
+    ),
+    (
+        "access_links",
+        "cooldown_minutes",
+        "ALTER TABLE access_links ADD COLUMN cooldown_minutes INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "access_links",
+        "max_uploads_per_window",
+        "ALTER TABLE access_links ADD COLUMN max_uploads_per_window INTEGER NOT NULL DEFAULT 1",
+    ),
+    (
+        "access_links",
+        "upload_window_minutes",
+        "ALTER TABLE access_links ADD COLUMN upload_window_minutes INTEGER NOT NULL DEFAULT 60",
+    ),
+    (
+        "access_links",
+        "is_public",
+        "ALTER TABLE access_links ADD COLUMN is_public INTEGER NOT NULL DEFAULT 0",
+    ),
+    (
+        "access_links",
+        "can_request",
+        "ALTER TABLE access_links ADD COLUMN can_request INTEGER NOT NULL DEFAULT 1",
+    ),
+    (
+        "users",
+        "source_link_id",
+        "ALTER TABLE users ADD COLUMN source_link_id INTEGER",
+    ),
 ];
 
 #[allow(dead_code)]
@@ -228,53 +156,71 @@ pub struct AuditLogRow {
     pub timestamp: String,
 }
 
-/// Initialize all tables, indexes, and idempotent schema migrations.
+async fn table_columns(pool: &SqlitePool, table: &str) -> Result<HashSet<String>, sqlx::Error> {
+    let pragma = format!("PRAGMA table_info({table})");
+    let rows = sqlx::query(&pragma).fetch_all(pool).await?;
+    let mut cols = HashSet::with_capacity(rows.len());
+    for row in rows {
+        let name: String = row.try_get("name")?;
+        cols.insert(name);
+    }
+    Ok(cols)
+}
+
+/// Upgrade databases created before versioned SQLx migrations were introduced.
+/// Inspects existing columns via `PRAGMA table_info` so real SQL errors are never swallowed.
+async fn upgrade_legacy_pre_migration_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    let has_migrations_table: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'",
+    )
+    .fetch_one(pool)
+    .await?;
+    if has_migrations_table > 0 {
+        return Ok(());
+    }
+
+    let mut column_cache: std::collections::HashMap<&str, HashSet<String>> =
+        std::collections::HashMap::new();
+    for table in ["users", "access_links", "music_requests", "audit_log"] {
+        let cols = table_columns(pool, table).await?;
+        if !cols.is_empty() {
+            column_cache.insert(table, cols);
+        }
+    }
+
+    // Fresh empty database: let versioned migrations create all tables cleanly.
+    if column_cache.is_empty() {
+        return Ok(());
+    }
+
+    for (table, column, alter_sql) in LEGACY_COLUMN_BACKFILLS {
+        if let Some(cols) = column_cache.get_mut(table) {
+            if !cols.contains(*column) {
+                sqlx::query(alter_sql).execute(pool).await?;
+                cols.insert((*column).to_string());
+            }
+        }
+    }
+
+    if let Some(cols) = column_cache.get_mut("access_links") {
+        if !cols.contains("can_upload") {
+            sqlx::query("ALTER TABLE access_links ADD COLUMN can_upload INTEGER NOT NULL DEFAULT 1")
+                .execute(pool)
+                .await?;
+            sqlx::query("UPDATE access_links SET can_upload = 0 WHERE purpose = 'login'")
+                .execute(pool)
+                .await?;
+            cols.insert("can_upload".to_string());
+        }
+    }
+
+    Ok(())
+}
+
+/// Initialize the database schema using versioned SQLx migrations (`migrations/`).
 pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    for sql in TABLES_SQL {
-        sqlx::query(sql).execute(pool).await?;
-    }
-
-    for stmt in MIGRATION_ALTERS {
-        // Columns may already exist in databases created with the current schema.
-        let _ = sqlx::query(stmt).execute(pool).await;
-    }
-
-    // Backfill legacy login-only links once when adding `can_upload` to an older DB.
-    if sqlx::query("ALTER TABLE access_links ADD COLUMN can_upload INTEGER NOT NULL DEFAULT 1")
-        .execute(pool)
-        .await
-        .is_ok()
-    {
-        let _ = sqlx::query("UPDATE access_links SET can_upload = 0 WHERE purpose = 'login'")
-            .execute(pool)
-            .await;
-    }
-
-    sqlx::query(
-        "CREATE INDEX IF NOT EXISTS idx_audit_log_category_timestamp ON audit_log(category, timestamp)",
-    )
-    .execute(pool)
-    .await?;
-
-    sqlx::query(
-        "CREATE INDEX IF NOT EXISTS idx_request_votes_request_id ON request_votes(request_id)",
-    )
-    .execute(pool)
-    .await?;
-
-    sqlx::query(
-        r#"UPDATE audit_log SET category = CASE
-               WHEN action LIKE '%ban%' OR action LIKE '%rate_limit%' OR action LIKE '%security%' THEN 'security'
-               WHEN action LIKE '%login%' OR action LIKE '%failed_access%' OR action LIKE '%invalid_code%' THEN 'authentication'
-               WHEN action LIKE '%link%' OR action LIKE '%invite%' THEN 'access'
-               WHEN action LIKE '%request%' OR action LIKE '%upload%' OR action LIKE '%download%' OR action LIKE '%play%' OR action LIKE '%stop%' THEN 'media'
-               WHEN action LIKE '%user%' OR action LIKE '%role%' OR action LIKE '%password%' THEN 'administration'
-               ELSE 'system'
-           END WHERE category = 'system'"#,
-    )
-    .execute(pool)
-    .await?;
-
+    upgrade_legacy_pre_migration_db(pool).await?;
+    sqlx::migrate!("./migrations").run(pool).await?;
     Ok(())
 }
 
@@ -583,5 +529,80 @@ mod tests {
         assert_eq!(row.category, "security");
         assert_eq!(row.ip_address.as_deref(), Some("203.0.113.10"));
         assert_eq!(row.request_method.as_deref(), Some("POST"));
+    }
+
+    #[tokio::test]
+    async fn versioned_migrations_record_history_and_upgrade_legacy_db() {
+        let pool = connect_in_memory().await.unwrap();
+
+        // Simulate a legacy pre-migration database lacking newer columns and `_sqlx_migrations`
+        sqlx::query(
+            "CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'user', is_active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT (datetime('now')))",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TABLE access_links (id INTEGER PRIMARY KEY AUTOINCREMENT, token TEXT UNIQUE NOT NULL, created_by INTEGER NOT NULL, used_by INTEGER, created_at TEXT NOT NULL DEFAULT (datetime('now')), used_at TEXT, expires_at TEXT NOT NULL, is_used INTEGER NOT NULL DEFAULT 0, purpose TEXT NOT NULL DEFAULT 'login')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TABLE music_requests (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, title TEXT NOT NULL, artist TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'pending', mp3_path TEXT, source_type TEXT NOT NULL DEFAULT 'text_request', created_at TEXT NOT NULL DEFAULT (datetime('now')), reviewed_by INTEGER, reviewed_at TEXT, reject_reason TEXT, is_looping INTEGER NOT NULL DEFAULT 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TABLE audit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, action TEXT NOT NULL, details TEXT, ip_address TEXT, timestamp TEXT NOT NULL DEFAULT (datetime('now')))",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query("INSERT INTO users (username, password_hash, role) VALUES ('admin', 'hash', 'super_admin')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO access_links (token, created_by, expires_at, purpose) VALUES ('legacy-tok', 1, '2099-01-01 00:00:00', 'login')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO audit_log (action) VALUES ('failed_login')")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        init_db(&pool).await.unwrap();
+        init_db(&pool).await.unwrap();
+
+        let migrations_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE success = 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(migrations_count >= 1);
+
+        let can_upload: i64 =
+            sqlx::query_scalar("SELECT can_upload FROM access_links WHERE token = 'legacy-tok'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(can_upload, 0);
+
+        let audit_cat: String =
+            sqlx::query_scalar("SELECT category FROM audit_log WHERE action = 'failed_login'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(audit_cat, "authentication");
+
+        let req_cols = table_columns(&pool, "music_requests").await.unwrap();
+        assert!(req_cols.contains("priority"));
+        assert!(req_cols.contains("loudness_lufs"));
+        assert!(req_cols.contains("dedication"));
     }
 }
