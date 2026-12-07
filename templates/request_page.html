@@ -4,10 +4,14 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>KlangDeck 🎵 Music Requests</title>
+    <meta name="theme-color" content="#0a0a0d">
+    <link rel="manifest" href="/static/manifest.webmanifest">
+    <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
     <link rel="icon" type="image/x-icon" href="/favicon.ico">
-    <link rel="stylesheet" href="/static/css/style.css?v=14">
+    <link rel="stylesheet" href="/static/css/style.css?v=15">
 </head>
 <body>
+    <a href="#main-content" class="skip-link" data-i18n="skip_to_main">Skip to main content</a>
     <div class="page-shell">
         <header class="topbar">
             <div class="brand-wrap">
@@ -19,6 +23,8 @@
             </div>
 
             <div class="user-panel">
+                <button type="button" id="btn-lang-toggle" class="btn btn-secondary btn-sm">EN / DE</button>
+                <button type="button" id="btn-theme-toggle" class="btn btn-secondary btn-sm">☀️ Light</button>
                 {% if user %}
                     {% if user.role in ['admin', 'super_admin', 'moderator'] %}
                         <a href="/admin/dashboard" class="btn btn-primary btn-sm" data-i18n="admin_page">Admin Page</a>
@@ -33,7 +39,7 @@
             </div>
         </header>
 
-        <main class="container">
+        <main id="main-content" class="container">
             <!-- Live Now Playing Banner -->
             <section id="now-playing-card" class="card now-playing-card" style="display:none;" aria-live="polite">
                 <div class="np-layout">
@@ -147,6 +153,7 @@
 
     <div id="toast-container" aria-live="polite" aria-atomic="true"></div>
 
+    <script src="/static/js/i18n_theme.js" defer></script>
     <script src="/static/js/request_page.js" defer></script>
 </body>
 </html>

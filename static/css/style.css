@@ -958,3 +958,70 @@ a:hover {
         align-items: flex-start;
     }
 }
+
+/* ---- Light Theme & Accessibility ---- */
+:root[data-theme="light"] {
+    --bg-main: #f4f6fa;
+    --bg-card: #ffffff;
+    --bg-panel: #eef1f7;
+    --bg-element: #e8ecf4;
+    --bg-hover: #dce2ee;
+    --bg-soft: #f0f3f9;
+    --text-primary: #141824;
+    --text-secondary: #4e5669;
+    --accent-green: #148a3d;
+    --accent-blue: #1f5bd4;
+    --accent-red: #cf3434;
+    --accent-yellow: #b26b00;
+    --border-color: rgba(20, 24, 36, 0.12);
+    --shadow-soft: 0 12px 30px rgba(20, 24, 36, 0.08);
+}
+
+:root[data-theme="light"] body {
+    background:
+        radial-gradient(circle at top, rgba(31, 91, 212, 0.08), transparent 32%),
+        linear-gradient(180deg, #f7f9fc 0%, #eef2f8 100%);
+    color: var(--text-primary);
+}
+
+:root[data-theme="light"] .topbar {
+    background: rgba(255, 255, 255, 0.9);
+}
+
+:root[data-theme="light"] .card {
+    background: #ffffff;
+}
+
+:root[data-theme="light"] .btn-secondary {
+    background-color: var(--bg-element);
+    color: var(--text-primary);
+}
+
+:root[data-theme="light"] .user-badge {
+    background: rgba(20, 24, 36, 0.05);
+}
+
+.skip-link {
+    position: absolute;
+    left: -9999px;
+    top: 8px;
+    z-index: 200;
+    background: var(--accent-blue);
+    color: #ffffff;
+    padding: 8px 14px;
+    border-radius: 6px;
+    font-weight: 600;
+}
+
+.skip-link:focus {
+    left: 12px;
+}
+
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+.drop-zone:focus-visible {
+    outline: 2px solid var(--accent-blue);
+    outline-offset: 2px;
+}

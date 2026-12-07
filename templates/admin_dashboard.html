@@ -3,9 +3,12 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>VBAN Bridge - Admin Dashboard</title>
+    <title>KlangDeck - Admin Dashboard</title>
+    <meta name="theme-color" content="#0a0a0d">
+    <link rel="manifest" href="/static/manifest.webmanifest">
+    <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
     <link rel="icon" type="image/x-icon" href="/favicon.ico">
-    <link rel="stylesheet" href="/static/css/style.css?v=12">
+    <link rel="stylesheet" href="/static/css/style.css?v=15">
     <style>
         .dashboard-header {
             display: flex;
@@ -157,6 +160,7 @@
     <div class="dashboard-header">
         <h2>VBAN Bridge Admin 🎛️</h2>
         <div class="user-info">
+            <button type="button" id="btn-theme-toggle" class="btn btn-secondary btn-sm">☀️ Light</button>
             <span>Logged in as <strong>{{ user.username if user else 'Admin' }}</strong> ({{ user.role if user else 'Role' }})</span>
             <a href="/request" class="btn btn-primary btn-sm" style="margin-right: 8px;">Request Page</a>
             <form action="/logout" method="POST" style="display: inline; margin: 0;">
@@ -596,6 +600,7 @@
 
     <div id="toast-container"></div>
 
+    <script src="/static/js/i18n_theme.js" defer></script>
     <script src="/static/js/admin_dashboard.js" defer></script>
 </body>
 </html>

@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="KlangDeck">
+  <defs>
+    <linearGradient id="kd" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#8b5cf6"/>
+      <stop offset="50%" stop-color="#2d6cdf"/>
+      <stop offset="100%" stop-color="#1db954"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="url(#kd)"/>
+  <path d="M52 34v46.2c-2.6-1.5-5.6-2.4-8.8-2.4-9.7 0-17.6 7.9-17.6 17.6S33.5 113 43.2 113s17.6-7.9 17.6-17.6V52h22V34H52zm36 22v10h14V56H88zm0 18v10h14V74H88z" fill="#ffffff"/>
+</svg>

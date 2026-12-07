@@ -777,6 +777,9 @@ mod tests {
             "/static/js/dj_live.js",
             "/static/js/dj_pcm_processor.js",
             "/static/js/qr_poster.js",
+            "/static/js/i18n_theme.js",
+            "/static/manifest.webmanifest",
+            "/static/icon.svg",
         ] {
             let res = app
                 .clone()
