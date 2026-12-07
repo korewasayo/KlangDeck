@@ -278,6 +278,10 @@
                         <label for="rule-library-max-mb">Library Quota (MB)</label>
                         <input type="number" id="rule-library-max-mb" class="form-control" value="0" min="0" max="1048576" step="100" style="width: 110px;">
                     </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label for="rule-skip-threshold">Vote-Skip (0=off)</label>
+                        <input type="number" id="rule-skip-threshold" class="form-control" value="0" min="0" max="100" step="1" style="width: 100px;">
+                    </div>
                     <div class="form-group" style="margin-bottom:0; flex: 1; min-width: 210px;">
                         <label for="rule-blocked-keywords">Blocked Keywords (comma-separated)</label>
                         <input type="text" id="rule-blocked-keywords" class="form-control" placeholder="explicit, spoiler">

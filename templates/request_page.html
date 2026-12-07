@@ -47,7 +47,10 @@
                     <div class="np-info">
                         <div class="np-top-row">
                             <span class="pill" id="np-status-pill" data-i18n="now_playing">Now Playing</span>
-                            <span class="np-time" id="np-time">0:00 / 0:00</span>
+                            <div style="display:flex; align-items:center; gap:8px;">
+                                <button type="button" id="btn-vote-skip" class="btn btn-secondary btn-sm" style="display:none;">⏭️ Skip (0/0)</button>
+                                <span class="np-time" id="np-time">0:00 / 0:00</span>
+                            </div>
                         </div>
                         <h3 class="np-title" id="np-title">-</h3>
                         <p class="np-artist" id="np-artist">-</p>

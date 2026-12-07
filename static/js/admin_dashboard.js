@@ -666,6 +666,7 @@
             const maxDurEl = document.getElementById('rule-max-duration');
             const dupWinEl = document.getElementById('rule-dup-window');
             const libQuotaEl = document.getElementById('rule-library-max-mb');
+            const skipThrEl = document.getElementById('rule-skip-threshold');
             const kwEl = document.getElementById('rule-blocked-keywords');
 
             if (autoApproveEl) autoApproveEl.checked = Boolean(rules.auto_approve);
@@ -673,6 +674,7 @@
             if (maxDurEl) maxDurEl.value = String(rules.max_duration_secs ?? 0);
             if (dupWinEl) dupWinEl.value = String(rules.duplicate_window_minutes ?? 0);
             if (libQuotaEl) libQuotaEl.value = String(rules.library_max_mb ?? 0);
+            if (skipThrEl) skipThrEl.value = String(rules.skip_vote_threshold ?? 0);
             if (kwEl) kwEl.value = Array.isArray(rules.blocked_keywords) ? rules.blocked_keywords.join(', ') : '';
         } catch (e) {
             console.error('Failed to load station rules', e);
@@ -695,6 +697,7 @@
                     max_duration_secs: parseInt(document.getElementById('rule-max-duration').value || '0', 10),
                     duplicate_window_minutes: parseInt(document.getElementById('rule-dup-window').value || '0', 10),
                     library_max_mb: parseInt((document.getElementById('rule-library-max-mb') || {}).value || '0', 10),
+                    skip_vote_threshold: parseInt((document.getElementById('rule-skip-threshold') || {}).value || '0', 10),
                     blocked_keywords: blockedKeywords
                 };
                 const saved = await fetchAPI('/admin/api/station/rules', 'PATCH', payload);

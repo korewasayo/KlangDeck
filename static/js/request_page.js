@@ -190,9 +190,47 @@
             }
 
             renderNowPlayingTime();
+
+            const skipBtn = document.getElementById('btn-vote-skip');
+            if (skipBtn) {
+                const thr = Number(data.skip_threshold) || 0;
+                if (thr > 0) {
+                    const votes = Number(data.skip_votes) || 0;
+                    const voted = Boolean(data.user_voted_skip);
+                    skipBtn.style.display = '';
+                    skipBtn.className = voted ? 'btn btn-warning btn-sm' : 'btn btn-secondary btn-sm';
+                    skipBtn.textContent = `⏭️ Skip (${votes}/${thr})`;
+                } else {
+                    skipBtn.style.display = 'none';
+                }
+            }
         } catch (err) {
             console.error('Failed to fetch now playing', err);
         }
+    }
+
+    const voteSkipBtn = document.getElementById('btn-vote-skip');
+    if (voteSkipBtn) {
+        voteSkipBtn.addEventListener('click', async () => {
+            try {
+                const res = await fetch('/api/requests/now-playing/skip-vote', { method: 'POST' });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                    showToast(data.detail || 'Could not cast skip vote', 'error');
+                    return;
+                }
+                if (data.skipped) {
+                    showToast('Track skipped by guest vote!');
+                } else {
+                    showToast(data.voted
+                        ? `Skip vote recorded (${data.skip_votes}/${data.skip_threshold})`
+                        : `Skip vote removed (${data.skip_votes}/${data.skip_threshold})`);
+                }
+                fetchNowPlaying();
+            } catch (_) {
+                showToast('Network error occurred', 'error');
+            }
+        });
     }
 
     setInterval(() => {

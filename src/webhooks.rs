@@ -102,7 +102,6 @@ pub enum WebhookNotification {
     DjLive {
         username: String,
     },
-    #[allow(dead_code)]
     TrackSkipped {
         title: String,
         artist: String,

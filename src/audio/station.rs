@@ -72,6 +72,10 @@ pub async fn advance_queue(
             .map_err(StationAdvanceError::Db)?;
 
     if let Some(ref cur) = current_playing {
+        let _ = sqlx::query("DELETE FROM skip_votes WHERE request_id = ?")
+            .bind(cur.id)
+            .execute(db)
+            .await;
         if cur.is_looping != 0 {
             sqlx::query(
                 "UPDATE music_requests SET status = 'approved', created_at = datetime('now') WHERE id = ?",

@@ -339,6 +339,8 @@ pub struct StationRules {
     pub blocked_keywords: Vec<String>,
     #[serde(default)]
     pub library_max_mb: i64,
+    #[serde(default)]
+    pub skip_vote_threshold: i64,
 }
 
 impl Default for StationRules {
@@ -350,6 +352,7 @@ impl Default for StationRules {
             duplicate_window_minutes: 60,
             blocked_keywords: Vec::new(),
             library_max_mb: 0,
+            skip_vote_threshold: 0,
         }
     }
 }
@@ -359,6 +362,7 @@ impl StationRules {
         self.max_duration_secs = self.max_duration_secs.clamp(0, 7200);
         self.duplicate_window_minutes = self.duplicate_window_minutes.clamp(0, 1440);
         self.library_max_mb = self.library_max_mb.clamp(0, 1_048_576);
+        self.skip_vote_threshold = self.skip_vote_threshold.clamp(0, 100);
         let mut seen = std::collections::HashSet::new();
         self.blocked_keywords = self
             .blocked_keywords
@@ -427,6 +431,11 @@ pub async fn load_station_rules(pool: &SqlitePool) -> StationRules {
                     rules.library_max_mb = n;
                 }
             }
+            "skip_vote_threshold" => {
+                if let Ok(n) = v.parse::<i64>() {
+                    rules.skip_vote_threshold = n;
+                }
+            }
             _ => {}
         }
     }
@@ -439,13 +448,14 @@ pub async fn save_station_rules(
 ) -> Result<StationRules, sqlx::Error> {
     let clean = rules.clone().normalized();
     let blocked_json = serde_json::to_string(&clean.blocked_keywords).unwrap_or_else(|_| "[]".to_string());
-    let pairs: [(&str, String); 6] = [
+    let pairs: [(&str, String); 7] = [
         ("auto_approve", if clean.auto_approve { "1" } else { "0" }.to_string()),
         ("auto_dj_enabled", if clean.auto_dj_enabled { "1" } else { "0" }.to_string()),
         ("max_duration_secs", clean.max_duration_secs.to_string()),
         ("duplicate_window_minutes", clean.duplicate_window_minutes.to_string()),
         ("blocked_keywords", blocked_json),
         ("library_max_mb", clean.library_max_mb.to_string()),
+        ("skip_vote_threshold", clean.skip_vote_threshold.to_string()),
     ];
     for (key, val) in pairs {
         sqlx::query(

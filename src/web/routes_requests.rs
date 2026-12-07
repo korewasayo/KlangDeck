@@ -63,6 +63,10 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/requests/queue", get(get_queue))
         .route("/api/requests/mine", get(get_my_requests))
         .route("/api/requests/now-playing", get(get_now_playing))
+        .route(
+            "/api/requests/now-playing/skip-vote",
+            post(toggle_skip_vote),
+        )
         .route("/api/requests/:request_id/vote", post(toggle_vote))
         .route("/api/requests/:request_id/cancel", delete(cancel_own_request))
         .route("/admin/api/requests", get(admin_get_requests))
@@ -160,6 +164,7 @@ struct StationRulesPatch {
     duplicate_window_minutes: Option<i64>,
     blocked_keywords: Option<Vec<String>>,
     library_max_mb: Option<i64>,
+    skip_vote_threshold: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -297,6 +302,9 @@ struct NowPlayingResponse {
     elapsed: f64,
     duration: f64,
     track: Option<NowPlayingTrack>,
+    skip_votes: i64,
+    skip_threshold: i64,
+    user_voted_skip: bool,
 }
 
 #[derive(Serialize, FromRow)]
@@ -1546,7 +1554,7 @@ async fn get_now_playing(
     connect_info: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
 ) -> Result<Json<NowPlayingResponse>, ApiError> {
-    state
+    let user = state
         .require_permission(&headers, peer_ip_from_opt(connect_info), "view_queue")
         .await?;
 
@@ -1566,6 +1574,27 @@ async fn get_now_playing(
         t
     });
 
+    let rules = load_station_rules(&state.db).await;
+    let (skip_votes, user_voted_skip) = if let Some(ref t) = track {
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM skip_votes WHERE request_id = ?")
+                .bind(t.id)
+                .fetch_one(&state.db)
+                .await
+                .unwrap_or(0);
+        let voted: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM skip_votes WHERE request_id = ? AND user_id = ?",
+        )
+        .bind(t.id)
+        .bind(user.id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap_or(0);
+        (count, voted > 0)
+    } else {
+        (0, false)
+    };
+
     Ok(Json(NowPlayingResponse {
         is_playing: status.is_playing || track.is_some(),
         is_paused: status.is_paused,
@@ -1573,7 +1602,144 @@ async fn get_now_playing(
         elapsed: status.elapsed,
         duration: status.duration,
         track,
+        skip_votes,
+        skip_threshold: rules.skip_vote_threshold,
+        user_voted_skip,
     }))
+}
+
+async fn toggle_skip_vote(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let user = state
+        .require_permission(&headers, peer, "view_queue")
+        .await?;
+    let ip = get_client_ip(peer, &headers);
+
+    if let Some(ban) = get_ban_status(&state.db, Some(user.id), Some(&ip))
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+    {
+        return Err(ApiError::forbidden(format!("Access blocked: {}", ban.reason)));
+    }
+
+    let rules = load_station_rules(&state.db).await;
+    if rules.skip_vote_threshold <= 0 {
+        return Err(ApiError::forbidden(
+            "Vote-to-Skip is disabled on this station.",
+        ));
+    }
+
+    let playing: Option<(i64, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, title, artist FROM music_requests WHERE status = 'playing' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let Some((req_id, title, artist)) = playing else {
+        return Err(ApiError::not_found("No track is currently playing."));
+    };
+
+    let already: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM skip_votes WHERE request_id = ? AND user_id = ?",
+    )
+    .bind(req_id)
+    .bind(user.id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let voted = if already > 0 {
+        sqlx::query("DELETE FROM skip_votes WHERE request_id = ? AND user_id = ?")
+            .bind(req_id)
+            .bind(user.id)
+            .execute(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        false
+    } else {
+        sqlx::query("INSERT OR IGNORE INTO skip_votes (request_id, user_id) VALUES (?, ?)")
+            .bind(req_id)
+            .bind(user.id)
+            .execute(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        true
+    };
+
+    let skip_votes: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM skip_votes WHERE request_id = ?")
+            .bind(req_id)
+            .fetch_one(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    if skip_votes >= rules.skip_vote_threshold {
+        let _ = sqlx::query("DELETE FROM skip_votes WHERE request_id = ?")
+            .bind(req_id)
+            .execute(&state.db)
+            .await;
+
+        let _ = advance_queue(
+            &state.db,
+            &state.player,
+            &state.advance_lock,
+            &state.events,
+            None,
+            true,
+        )
+        .await;
+
+        let detail = format!(
+            "Vote-to-Skip triggered on track {req_id} ('{title}') with {skip_votes}/{} votes",
+            rules.skip_vote_threshold
+        );
+        let _ = add_audit_log(
+            &state.db,
+            Some(user.id),
+            "vote_skip_triggered",
+            Some(&detail),
+            Some(&ip),
+            Some("media"),
+            Some("POST"),
+            Some("/api/requests/now-playing/skip-vote"),
+            None,
+        )
+        .await;
+
+        spawn_webhook_dispatch(
+            state.db.clone(),
+            WebhookNotification::TrackSkipped {
+                title,
+                artist: artist.unwrap_or_else(|| "Unknown Artist".to_string()),
+                reason: format!(
+                    "Reached {skip_votes}/{} guest skip votes",
+                    rules.skip_vote_threshold
+                ),
+            },
+        );
+
+        return Ok(Json(json!({
+            "status": "skipped",
+            "skipped": true,
+            "voted": false,
+            "skip_votes": skip_votes,
+            "skip_threshold": rules.skip_vote_threshold,
+        })));
+    }
+
+    state.emit_event(AppEvent::PlayerUpdated);
+    Ok(Json(json!({
+        "status": "success",
+        "skipped": false,
+        "voted": voted,
+        "skip_votes": skip_votes,
+        "skip_threshold": rules.skip_vote_threshold,
+    })))
 }
 
 async fn cancel_own_request(
@@ -2145,6 +2311,9 @@ async fn update_station_rules(
     }
     if let Some(v) = patch.library_max_mb {
         rules.library_max_mb = v;
+    }
+    if let Some(v) = patch.skip_vote_threshold {
+        rules.skip_vote_threshold = v;
     }
 
     let saved = save_station_rules(&state.db, &rules)
@@ -4999,5 +5168,155 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(pinned_left, 0);
+    }
+
+    #[tokio::test]
+    async fn vote_to_skip_counts_distinct_guests_and_advances_at_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::load();
+        cfg.static_dir = dir.path().join("static");
+        cfg.templates_dir = dir.path().join("templates");
+
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+        seed_super_admin(&pool, "admin", "hash").await.unwrap();
+
+        let g1: i64 = sqlx::query(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('skip_g1', '', 'guest', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        let g2: i64 = sqlx::query(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('skip_g2', '', 'guest', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        let tok1 = generate_session_token(&pool, g1, "unknown", 30)
+            .await
+            .unwrap();
+        let tok2 = generate_session_token(&pool, g2, "unknown", 30)
+            .await
+            .unwrap();
+
+        let vban = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        let player = AudioPlayer::new(
+            Arc::clone(&vban),
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            6980,
+            vec![],
+        );
+        let state = Arc::new(AppState::new(cfg, pool.clone(), vban, player));
+        let app = create_application(state);
+
+        let playing_id: i64 = sqlx::query(
+            "INSERT INTO music_requests (user_id, title, artist, status, source_type) VALUES (?, 'Skippable Song', 'Band', 'playing', 'text_request')",
+        )
+        .bind(g1)
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        // Disabled by default (skip_vote_threshold = 0) -> 403
+        let disabled_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/requests/now-playing/skip-vote")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::COOKIE, format!("session_token={tok1}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disabled_res.status(), StatusCode::FORBIDDEN);
+
+        // Enable vote-to-skip with threshold = 2
+        let mut rules = load_station_rules(&pool).await;
+        rules.skip_vote_threshold = 2;
+        save_station_rules(&pool, &rules).await.unwrap();
+
+        // Guest 1 casts 1st vote -> 1/2, still playing
+        let v1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/requests/now-playing/skip-vote")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::COOKIE, format!("session_token={tok1}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(v1.status(), StatusCode::OK);
+        let v1_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(v1.into_body(), 4096).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v1_json["voted"], true);
+        assert_eq!(v1_json["skip_votes"], 1);
+        assert_eq!(v1_json["skipped"], false);
+
+        // Now-playing reflects 1/2 skip votes and user_voted_skip = true for guest 1
+        let np = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/requests/now-playing")
+                    .header(header::COOKIE, format!("session_token={tok1}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let np_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(np.into_body(), 4096).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(np_json["skip_votes"], 1);
+        assert_eq!(np_json["skip_threshold"], 2);
+        assert_eq!(np_json["user_voted_skip"], true);
+
+        // Guest 2 casts 2nd vote -> reaches 2/2 -> triggers automatic skip!
+        let v2 = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/requests/now-playing/skip-vote")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::COOKIE, format!("session_token={tok2}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(v2.status(), StatusCode::OK);
+        let v2_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(v2.into_body(), 4096).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(v2_json["skipped"], true);
+
+        let new_status: String =
+            sqlx::query_scalar("SELECT status FROM music_requests WHERE id = ?")
+                .bind(playing_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(new_status, "played");
     }
 }
