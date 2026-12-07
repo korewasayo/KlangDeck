@@ -1,6 +1,4 @@
 //! Password hashing, verification, and random password generation.
-//!
-//! Mirrors `security/passwords.py`.
 
 #[cfg(test)]
 use rand::seq::SliceRandom;
@@ -99,7 +97,7 @@ mod tests {
     #[tokio::test]
     async fn dummy_hash_is_valid_bcrypt_and_async_verify_works() {
         // Ensure the dummy hash parses cleanly and runs full bcrypt verification (Ok(false), not Err)
-        assert_eq!(bcrypt::verify("probe-password", DUMMY_BCRYPT_HASH).unwrap(), false);
+        assert!(!bcrypt::verify("probe-password", DUMMY_BCRYPT_HASH).unwrap());
 
         let hashed = bcrypt::hash("correct-horse-battery", 4).unwrap();
         assert!(

@@ -1,4 +1,4 @@
-//! KlangDeck / VBAN-Bridge Server Entry Point (Full Rust Port).
+//! KlangDeck / VBAN-Bridge Server Entry Point.
 //!
 //! Starts the SQLite database, seeds the super admin, launches the VBAN UDP
 //! routing engine, optionally spawns a Cloudflare Tunnel, and serves the Axum

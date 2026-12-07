@@ -31,6 +31,7 @@ const VERSION_SPECS_M: [VersionSpec; 10] = [
 ];
 
 pub struct QrMatrix {
+    #[allow(dead_code)]
     pub version: usize,
     pub size: usize,
     modules: Vec<bool>,
@@ -130,7 +131,7 @@ fn encode_byte_data(data: &[u8], spec: &VersionSpec) -> Vec<u8> {
     }
 
     let mut codewords = Vec::with_capacity(spec.total_data_cw);
-    for chunk in bits.chunks_exact(8) {
+    for chunk in bits.as_chunks::<8>().0 {
         let mut byte = 0u8;
         for &bit in chunk {
             byte = (byte << 1) | u8::from(bit);
@@ -356,14 +357,14 @@ fn place_data_bits(size: usize, codewords: &[u8], grid: &mut [bool], is_func: &[
 
 fn mask_condition(mask: u8, r: usize, c: usize) -> bool {
     match mask {
-        0 => (r + c) % 2 == 0,
-        1 => r % 2 == 0,
-        2 => c % 3 == 0,
-        3 => (r + c) % 3 == 0,
-        4 => ((r / 2) + (c / 3)) % 2 == 0,
+        0 => (r + c).is_multiple_of(2),
+        1 => r.is_multiple_of(2),
+        2 => c.is_multiple_of(3),
+        3 => (r + c).is_multiple_of(3),
+        4 => ((r / 2) + (c / 3)).is_multiple_of(2),
         5 => ((r * c) % 2) + ((r * c) % 3) == 0,
-        6 => (((r * c) % 2) + ((r * c) % 3)) % 2 == 0,
-        7 => (((r + c) % 2) + ((r * c) % 3)) % 2 == 0,
+        6 => (((r * c) % 2) + ((r * c) % 3)).is_multiple_of(2),
+        7 => (((r + c) % 2) + ((r * c) % 3)).is_multiple_of(2),
         _ => false,
     }
 }

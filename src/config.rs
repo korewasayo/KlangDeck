@@ -1,6 +1,5 @@
-//! Application configuration loaded from `.env` and environment variables.
-//!
-//! Mirrors the settings and binary discovery behavior of `config.py`.
+//! Application configuration loaded from `.env` and environment variables,
+//! including external binary discovery (`ffmpeg`, `ffprobe`, `yt-dlp`, `spotdl`).
 
 use std::env;
 use std::fs;

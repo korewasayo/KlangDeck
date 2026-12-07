@@ -1,7 +1,5 @@
-//! Database schema, idempotent migrations, seeding, and core row models.
-//!
-//! Mirrors `database/models.py` while keeping 100% SQLite schema compatibility
-//! with existing `vban_bridge.db` files.
+//! Database schema, idempotent migrations, seeding, station rules, and core row models
+//! for `vban_bridge.db`.
 
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, SqlitePool};

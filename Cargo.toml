@@ -2,10 +2,10 @@
 name = "vban-bridge"
 version = "0.1.0"
 edition = "2021"
-description = "VBAN-Bridge Music Request System (Rust port)"
+description = "KlangDeck / VBAN-Bridge Music Request & VBAN Audio Routing Server"
 
 [dependencies]
-# Async runtime & web stack (used across upcoming migration steps)
+# Async runtime & web stack
 tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["io"] }
 axum = { version = "0.7", features = ["ws", "multipart"] }
@@ -26,7 +26,7 @@ thiserror = "2"
 anyhow = "1"
 tempfile = "3"
 
-# Database & security (upcoming steps: database/ and security/)
+# Database & security
 sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite"] }
 bcrypt = "0.15"
 rand = "0.8"

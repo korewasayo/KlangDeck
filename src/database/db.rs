@@ -1,6 +1,4 @@
-//! Async SQLite connection pool management.
-//!
-//! Mirrors `database/db.py` using `sqlx::SqlitePool` with WAL mode,
+//! Async SQLite connection pool management via `sqlx::SqlitePool` with WAL mode,
 //! foreign keys enabled, and a busy timeout for concurrent reads/writes.
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};

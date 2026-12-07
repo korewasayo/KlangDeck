@@ -1,6 +1,4 @@
 //! Access links, invite codes, quota enforcement, and automated/manual bans.
-//!
-//! Mirrors `security/auth.py`.
 
 use chrono::{Duration, Utc};
 use rand::RngCore;
@@ -253,6 +251,7 @@ pub async fn generate_access_link(
     Ok(token)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn generate_invite_code(
     pool: &SqlitePool,
     created_by_user_id: i64,

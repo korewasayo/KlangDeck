@@ -1,6 +1,4 @@
-//! Audio download and live-stream resolution via `yt-dlp` and `spotdl`.
-//!
-//! Mirrors `audio/downloader.py`.
+//! Audio download, search preview, and live-stream resolution via `yt-dlp` and `spotdl`.
 
 use serde_json::Value;
 use sqlx::SqlitePool;

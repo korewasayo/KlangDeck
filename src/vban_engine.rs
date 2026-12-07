@@ -1,7 +1,7 @@
-//! VBAN UDP packet routing engine and route configuration store.
+//! VBAN UDP packet routing engine, telemetry, discovery, and protocol helpers.
 //!
-//! Mirrors `vban_engine.py`, plus shared 28-byte VBAN header helpers for
-//! upcoming `audio::player` and `web::routes_dj` modules.
+//! Provides the 28-byte VBAN audio, text, and service-ping packet builders used
+//! across `audio::player` and `web::routes_dj`.
 
 use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};

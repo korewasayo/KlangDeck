@@ -1,6 +1,4 @@
-//! VBAN route management API endpoints.
-//!
-//! Mirrors `web/routes_vban.py`.
+//! VBAN route management, live telemetry, discovery, and per-route gain/mute API endpoints.
 
 use axum::{
     extract::{ConnectInfo, Form, Path, State},

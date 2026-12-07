@@ -1,7 +1,7 @@
-//! Cloudflare Tunnel subprocess manager for VBAN-Bridge.
+//! Cloudflare Tunnel subprocess manager for KlangDeck.
 //!
-//! Mirrors `tunnel.py`: locates `cloudflared`, launches either a named tunnel
-//! (when `CLOUDFLARE_TUNNEL_TOKEN` is configured) or a quick `trycloudflare.com`
+//! Locates `cloudflared`, launches either a named tunnel (when
+//! `CLOUDFLARE_TUNNEL_TOKEN` is configured) or a quick `trycloudflare.com`
 //! tunnel, and streams logs until shutdown.
 
 use std::env;

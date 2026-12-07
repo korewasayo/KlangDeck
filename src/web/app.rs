@@ -1,6 +1,4 @@
-//! Axum application factory, shared state, middlewares, and auth helpers.
-//!
-//! Mirrors `web/app.py` and `security/rbac.py` FastAPI dependencies.
+//! Axum application factory, shared state, security middlewares, and auth helpers.
 
 use axum::{
     body::Body,
@@ -42,6 +40,7 @@ use crate::web::{
 /// clients re-fetch their own role-filtered API endpoints on notification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::enum_variant_names)]
 pub enum AppEvent {
     QueueUpdated,
     PlayerUpdated,

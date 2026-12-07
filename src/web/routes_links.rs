@@ -1,6 +1,4 @@
-//! Access link generation, listing, and revocation endpoints.
-//!
-//! Mirrors `web/routes_links.py`.
+//! Access link generation, listing, revocation, QR SVG encoding, and printable event posters.
 
 use axum::{
     extract::{ConnectInfo, Path, Query, State},

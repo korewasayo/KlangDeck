@@ -1,7 +1,5 @@
-//! Music request submission, MP3 upload, queue management, player controls,
+//! Music request submission, streaming MP3 upload, queue management, player controls,
 //! and HTTP Range / live-stream audio monitoring routes.
-//!
-//! Mirrors `web/routes_requests.py`.
 
 use axum::{
     body::Body,
@@ -40,7 +38,8 @@ use crate::database::models::{
 use crate::security::auth::{check_user_link_quota, get_ban_status, LinkQuotaCheck};
 use crate::security::client_ip::get_client_ip;
 use crate::security::file_validator::{
-    extract_mp3_metadata, quarantine_file, sanitize_metadata_value, save_mp3, validate_mp3,
+    extract_mp3_metadata, quarantine_file_from_path, sanitize_metadata_value, save_mp3_from_path,
+    validate_streamed_mp3, StreamingThreatScanner,
 };
 use crate::security::rbac::has_permission;
 use crate::web::app::{peer_ip_from_opt, ApiError, AppEvent, AppState};
@@ -355,34 +354,43 @@ async fn obs_overlay_page(
     state.render_template("obs_overlay.html", context!())
 }
 
+#[derive(FromRow)]
+struct PublicPlayingRow {
+    id: i64,
+    title: String,
+    artist: Option<String>,
+    thumbnail_url: Option<String>,
+    dedication: Option<String>,
+    is_looping: i64,
+}
+
 async fn get_public_now_playing(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<PublicNowPlayingResponse>, ApiError> {
     let status = state.player.get_status();
-    let playing: Option<(i64, String, Option<String>, Option<String>, Option<String>, i64)> =
-        sqlx::query_as(
-            "SELECT id, title, artist, thumbnail_url, dedication, is_looping \
-             FROM music_requests WHERE status = 'playing' ORDER BY id DESC LIMIT 1",
-        )
-        .fetch_optional(&state.db)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let playing: Option<PublicPlayingRow> = sqlx::query_as(
+        "SELECT id, title, artist, thumbnail_url, dedication, is_looping \
+         FROM music_requests WHERE status = 'playing' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
 
-    let track = playing.map(|(id, title, artist, thumb, ded, is_looping)| {
-        let public_thumb = thumb.map(|url| {
+    let track = playing.map(|row| {
+        let public_thumb = row.thumbnail_url.map(|url| {
             if url.starts_with("/admin/api/requests/") && url.ends_with("/cover") {
-                format!("/api/public/cover/{id}")
+                format!("/api/public/cover/{}", row.id)
             } else {
                 url
             }
         });
         PublicNowPlayingTrack {
-            id,
-            title,
-            artist,
+            id: row.id,
+            title: row.title,
+            artist: row.artist,
             thumbnail_url: public_thumb,
-            dedication: ded.filter(|d| !d.is_empty()),
-            is_looping,
+            dedication: row.dedication.filter(|d| !d.is_empty()),
+            is_looping: row.is_looping,
         }
     });
 
@@ -697,6 +705,28 @@ async fn submit_request(
     })))
 }
 
+async fn read_bounded_field_text(
+    mut field: axum::extract::multipart::Field<'_>,
+    max_bytes: usize,
+) -> String {
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = field.chunk().await {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+struct StreamedUpload {
+    temp_path: tempfile::TempPath,
+    total_bytes: usize,
+    header_bytes: Vec<u8>,
+    scanner: StreamingThreatScanner,
+}
+
 async fn upload_request(
     State(state): State<Arc<AppState>>,
     connect_info: Option<ConnectInfo<SocketAddr>>,
@@ -727,58 +757,114 @@ async fn upload_request(
         }
     }
 
+    let max_bytes = state.config.max_upload_size_bytes;
     let mut title = String::new();
     let mut artist = String::new();
     let mut dedication = String::new();
     let mut filename = String::new();
-    let mut file_data: Option<Vec<u8>> = None;
+    let mut streamed: Option<StreamedUpload> = None;
 
-    while let Some(field) = multipart.next_field().await.map_err(|e| {
+    while let Some(mut field) = multipart.next_field().await.map_err(|e| {
         warn!("Invalid multipart upload on /api/requests/upload: {e}");
         ApiError::bad_request("Invalid multipart upload")
     })? {
         let name = field.name().unwrap_or("").to_string();
         match name.as_str() {
             "title" => {
-                title = field.text().await.unwrap_or_default();
+                title = read_bounded_field_text(field, 1024).await;
             }
             "artist" => {
-                artist = field.text().await.unwrap_or_default();
+                artist = read_bounded_field_text(field, 1024).await;
             }
             "dedication" => {
-                dedication = field.text().await.unwrap_or_default();
+                dedication = read_bounded_field_text(field, 1024).await;
             }
             "file" => {
                 filename = field.file_name().unwrap_or("upload.mp3").to_string();
-                let bytes = field.bytes().await.map_err(|e| {
-                    warn!("Failed reading upload on /api/requests/upload: {e}");
+                let named_tmp = tempfile::Builder::new()
+                    .suffix(".mp3")
+                    .tempfile()
+                    .map_err(|e| ApiError::internal(format!("Failed to create upload temp file: {e}")))?;
+                let (std_file, temp_path) = named_tmp.into_parts();
+                let mut async_file = tokio::fs::File::from_std(std_file);
+
+                let mut total_bytes: usize = 0;
+                let mut header_bytes = Vec::with_capacity(8192);
+                let mut scanner = StreamingThreatScanner::new();
+
+                while let Some(chunk) = field.chunk().await.map_err(|e| {
+                    warn!("Failed reading upload chunk on /api/requests/upload: {e}");
                     ApiError::bad_request("Failed reading upload")
-                })?;
-                file_data = Some(bytes.to_vec());
+                })? {
+                    let next_total = total_bytes.saturating_add(chunk.len());
+                    if next_total > max_bytes {
+                        drop(async_file);
+                        drop(temp_path);
+                        return Err(ApiError::payload_too_large("File too large"));
+                    }
+
+                    if header_bytes.len() < 8192 {
+                        let take = (8192 - header_bytes.len()).min(chunk.len());
+                        header_bytes.extend_from_slice(&chunk[..take]);
+                    }
+                    scanner.feed(&chunk);
+                    async_file
+                        .write_all(&chunk)
+                        .await
+                        .map_err(|e| ApiError::internal(format!("Failed buffering upload: {e}")))?;
+                    total_bytes = next_total;
+                }
+
+                async_file
+                    .flush()
+                    .await
+                    .map_err(|e| ApiError::internal(format!("Failed flushing upload: {e}")))?;
+                drop(async_file);
+
+                streamed = Some(StreamedUpload {
+                    temp_path,
+                    total_bytes,
+                    header_bytes,
+                    scanner,
+                });
             }
             _ => {}
         }
     }
 
-    let file_bytes =
-        file_data.ok_or_else(|| ApiError::bad_request("Missing uploaded MP3 file"))?;
-    if file_bytes.len() > state.config.max_upload_size_bytes {
-        return Err(ApiError::payload_too_large("File too large"));
-    }
+    let uploaded =
+        streamed.ok_or_else(|| ApiError::bad_request("Missing uploaded MP3 file"))?;
 
-    if let Err(err_msg) = validate_mp3(&filename, &file_bytes, state.config.max_upload_size_bytes) {
-        let _ = quarantine_file(&file_bytes, &filename, &err_msg, &state.config.quarantine_dir);
+    if let Err(err_msg) = validate_streamed_mp3(
+        &filename,
+        uploaded.total_bytes,
+        max_bytes,
+        &uploaded.header_bytes,
+        &uploaded.scanner,
+    ) {
+        let _ = quarantine_file_from_path(
+            uploaded.temp_path.as_ref(),
+            &filename,
+            &err_msg,
+            &state.config.quarantine_dir,
+        );
         return Err(ApiError::bad_request(err_msg));
     }
 
-    let saved_path = save_mp3(
-        &file_bytes,
-        &state.config.upload_dir,
-        &state.config.ffmpeg_path,
-    )
-    .map_err(ApiError::internal)?;
+    let upload_dir = state.config.upload_dir.clone();
+    let ffmpeg_path = state.config.ffmpeg_path.clone();
+    let ffprobe_path = state.config.ffprobe_path.clone();
+    let temp_path_guard = uploaded.temp_path;
 
-    let metadata = extract_mp3_metadata(&state.config.ffprobe_path, &saved_path);
+    let (saved_path, metadata) = tokio::task::spawn_blocking(move || {
+        let saved = save_mp3_from_path(temp_path_guard.as_ref(), &upload_dir, &ffmpeg_path)?;
+        let meta = extract_mp3_metadata(&ffprobe_path, &saved);
+        drop(temp_path_guard);
+        Ok::<_, String>((saved, meta))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("Upload processing task panicked: {e}")))?
+    .map_err(ApiError::internal)?;
     let mut safe_title = sanitize_metadata_value(Some(&title), 200);
     if safe_title.is_empty() || safe_title == "Untitled Song" {
         let meta_title = sanitize_metadata_value(Some(&metadata.title), 200);
@@ -3835,5 +3921,78 @@ mod tests {
                 .unwrap();
             assert_eq!(res.status(), StatusCode::OK, "expected 200 for {page}");
         }
+    }
+
+    #[tokio::test]
+    async fn streaming_upload_rejects_oversized_payloads_with_413() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::load();
+        cfg.upload_dir = dir.path().join("uploads");
+        cfg.quarantine_dir = dir.path().join("quarantine");
+        cfg.static_dir = dir.path().join("static");
+        cfg.templates_dir = dir.path().join("templates");
+        cfg.max_upload_size_bytes = 512;
+
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+        let guest_id: i64 = sqlx::query_scalar(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('up_guest', '', 'guest', 1) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let tok = generate_session_token(&pool, guest_id, "unknown", 30)
+            .await
+            .unwrap();
+
+        let vban = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        let player = AudioPlayer::new(
+            Arc::clone(&vban),
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            6980,
+            vec![],
+        );
+        let state = Arc::new(AppState::new(cfg, pool.clone(), vban, player));
+        let app = create_application(state);
+
+        let boundary = "----KlangDeckTestBoundary";
+        let mut payload = Vec::new();
+        payload.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nBig Song\r\n\
+                 --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"big.mp3\"\r\nContent-Type: audio/mpeg\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        payload.extend_from_slice(b"ID3");
+        payload.extend(std::iter::repeat_n(0x41u8, 2048));
+        payload.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/requests/upload")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::COOKIE, format!("session_token={tok}"))
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM music_requests")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
     }
 }

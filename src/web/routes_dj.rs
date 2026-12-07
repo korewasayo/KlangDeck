@@ -1,6 +1,4 @@
 //! DJ live microphone streaming page, status API, and WebSocket-to-VBAN bridge.
-//!
-//! Mirrors `web/routes_dj.py`.
 
 use axum::{
     body::Body,

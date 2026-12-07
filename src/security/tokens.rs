@@ -1,6 +1,4 @@
-//! DB-backed session tokens with IP binding and sliding expiration.
-//!
-//! Mirrors `security/tokens.py`.
+//! DB-backed SHA-256 hashed session tokens with configurable IP binding and sliding expiration.
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;

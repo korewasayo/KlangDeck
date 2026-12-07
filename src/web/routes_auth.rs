@@ -1,6 +1,4 @@
 //! Authentication routes: guest access links, invite codes, admin login, and logout.
-//!
-//! Mirrors `web/routes_auth.py`.
 
 use axum::{
     extract::{ConnectInfo, Form, Query, State},

@@ -1,6 +1,5 @@
-//! Admin dashboard, user/role management, audit log, invite codes, and bans.
-//!
-//! Mirrors `web/routes_admin.py`.
+//! Admin dashboard, user/role management, audit log, invite codes, bans,
+//! statistics, CSV history export, active session revocation, and Prometheus metrics.
 
 use axum::{
     extract::{ConnectInfo, Path, Query, State},

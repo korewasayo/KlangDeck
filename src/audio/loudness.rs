@@ -173,19 +173,19 @@ pub fn apply_linear_gain_s16le(pcm: &mut [u8], gain: f32) {
     }
 
     if gain <= 1.0 {
-        for chunk in pcm.chunks_exact_mut(2) {
-            let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
+        for chunk in pcm.as_chunks_mut::<2>().0 {
+            let sample = i16::from_le_bytes(*chunk);
             let scaled = (sample as f32 * gain).round();
             let clamped = scaled.clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-            chunk.copy_from_slice(&clamped.to_le_bytes());
+            *chunk = clamped.to_le_bytes();
         }
     } else {
         let inv_max = 1.0 / (i16::MAX as f32);
-        for chunk in pcm.chunks_exact_mut(2) {
-            let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
+        for chunk in pcm.as_chunks_mut::<2>().0 {
+            let sample = i16::from_le_bytes(*chunk);
             let normalized = (sample as f32 * inv_max) * gain;
             let out = soft_limit_to_i16(normalized);
-            chunk.copy_from_slice(&out.to_le_bytes());
+            *chunk = out.to_le_bytes();
         }
     }
 }
@@ -258,8 +258,8 @@ Input #0, mp3, from 'song.mp3':
         let s2 = i16::from_le_bytes([pcm[4], pcm[5]]);
 
         assert!((s0 - 4000).abs() <= 1, "expected ~4000, got {s0}");
-        assert!(s1 > 31000 && s1 <= i16::MAX, "expected soft-limited peak, got {s1}");
-        assert!(s2 < -31000 && s2 >= i16::MIN, "expected negative soft-limited peak, got {s2}");
+        assert!(s1 > 31000, "expected soft-limited peak, got {s1}");
+        assert!(s2 < -31000, "expected negative soft-limited peak, got {s2}");
         assert_eq!(s1, -s2);
     }
 }

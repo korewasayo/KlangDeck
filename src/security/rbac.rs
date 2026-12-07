@@ -1,6 +1,5 @@
-//! Role-Based Access Control (RBAC) for VBAN-Bridge / KlangDeck.
-//!
-//! Mirrors `security/rbac.py`: 5-tier role hierarchy and granular permissions.
+//! Role-Based Access Control (RBAC) for KlangDeck: 5-tier role hierarchy
+//! and granular endpoint permissions.
 
 use serde::Serialize;
 

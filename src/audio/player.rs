@@ -461,6 +461,7 @@ impl AudioPlayer {
         guard.preloaded = None;
     }
 
+    #[cfg(test)]
     pub fn play(&self, file_path: &str, start_time: f64) -> bool {
         self.play_with_loudness(file_path, start_time, None)
     }
@@ -923,10 +924,7 @@ impl AudioPlayer {
                 continue;
             }
 
-            let mut bytes_read = match read_up_to(&mut active_deck.stdout, &mut in_pcm) {
-                Ok(n) => n,
-                Err(_) => 0,
-            };
+            let mut bytes_read = read_up_to(&mut active_deck.stdout, &mut in_pcm).unwrap_or_default();
 
             // 3. Gapless EOF promotion when a preloaded next track is ready (e.g. crossfade == 0)
             if bytes_read == 0 {
@@ -968,10 +966,7 @@ impl AudioPlayer {
 
                 if let Some(ev) = promoted_event {
                     let _ = self.events_tx.send(ev);
-                    bytes_read = match read_up_to(&mut active_deck.stdout, &mut in_pcm) {
-                        Ok(n) => n,
-                        Err(_) => 0,
-                    };
+                    bytes_read = read_up_to(&mut active_deck.stdout, &mut in_pcm).unwrap_or_default();
                 }
 
                 if bytes_read == 0 {
@@ -1350,11 +1345,11 @@ fn read_up_to<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize>
 #[allow(dead_code)]
 pub fn scale_pcm_s16le(pcm: &mut [u8], volume: f32) {
     let factor = volume.clamp(0.0, 1.0).powi(2);
-    for chunk in pcm.chunks_exact_mut(2) {
-        let sample = i16::from_le_bytes([chunk[0], chunk[1]]);
+    for chunk in pcm.as_chunks_mut::<2>().0 {
+        let sample = i16::from_le_bytes(*chunk);
         let scaled = (sample as f32 * factor).round();
         let clamped = scaled.clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-        chunk.copy_from_slice(&clamped.to_le_bytes());
+        *chunk = clamped.to_le_bytes();
     }
 }
 

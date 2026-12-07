@@ -1,11 +1,11 @@
 //! Multi-layer MP3 upload validator, sanitizer, re-encoder, and quarantine.
 //!
-//! Mirrors `security/file_validator.py`:
+//! Validation layers:
 //! 1. Extension check (`.mp3` only)
 //! 2. File size check (1 byte ..= MAX_UPLOAD_SIZE_BYTES)
 //! 3. MP3 / ID3 magic bytes check
 //! 4. MIME type check (`infer` crate)
-//! 5. Embedded executable / archive scan after byte 128
+//! 5. Embedded executable / archive scan after byte 128 (streaming-capable)
 //! 6. Metadata sanitization & FFmpeg re-encoding (`-map_metadata -1`)
 
 use rand::RngCore;
@@ -215,34 +215,118 @@ pub fn validate_mime_type(file_data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-pub fn scan_for_embedded_threats(file_data: &[u8]) -> Result<(), String> {
-    if file_data.len() <= 128 {
-        return Ok(());
+const THREAT_SCAN_START_OFFSET: usize = 128;
+const MAX_THREAT_SIG_LEN: usize = 4;
+
+/// Incremental scanner detecting embedded executable/archive headers after byte 128
+/// across arbitrarily chunked multipart uploads using O(1) memory.
+#[derive(Debug, Default)]
+pub struct StreamingThreatScanner {
+    offset: usize,
+    tail: Vec<u8>,
+    found_threat: bool,
+}
+
+impl StreamingThreatScanner {
+    pub fn new() -> Self {
+        Self::default()
     }
-    let scan_region = &file_data[128..];
-    for sig in DANGEROUS_SIGNATURES {
-        if scan_region.windows(sig.len()).any(|w| w == *sig) {
+
+    pub fn feed(&mut self, chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
+        if self.found_threat {
+            self.offset = self.offset.saturating_add(chunk.len());
+            return;
+        }
+
+        let start = THREAT_SCAN_START_OFFSET.saturating_sub(self.offset);
+        self.offset = self.offset.saturating_add(chunk.len());
+        if start >= chunk.len() {
+            return;
+        }
+
+        let region = &chunk[start..];
+        let keep_tail = MAX_THREAT_SIG_LEN - 1;
+
+        if !self.tail.is_empty() {
+            let mut bridge = Vec::with_capacity(self.tail.len() + keep_tail.min(region.len()));
+            bridge.extend_from_slice(&self.tail);
+            bridge.extend_from_slice(&region[..keep_tail.min(region.len())]);
+            if contains_dangerous_signature(&bridge) {
+                self.found_threat = true;
+                return;
+            }
+        }
+
+        if contains_dangerous_signature(region) {
+            self.found_threat = true;
+            return;
+        }
+
+        let mut combined_tail = Vec::with_capacity(self.tail.len() + region.len().min(keep_tail));
+        if region.len() >= keep_tail {
+            combined_tail.extend_from_slice(&region[region.len() - keep_tail..]);
+        } else {
+            combined_tail.extend_from_slice(&self.tail);
+            combined_tail.extend_from_slice(region);
+            if combined_tail.len() > keep_tail {
+                let drop_n = combined_tail.len() - keep_tail;
+                combined_tail.drain(..drop_n);
+            }
+        }
+        self.tail = combined_tail;
+    }
+
+    pub fn finish(&self) -> Result<(), String> {
+        if self.found_threat {
             return Err(
                 "Suspicious content detected in file (possible embedded payload). Upload rejected."
                     .to_string(),
             );
         }
+        Ok(())
     }
+}
+
+fn contains_dangerous_signature(bytes: &[u8]) -> bool {
+    DANGEROUS_SIGNATURES
+        .iter()
+        .any(|sig| bytes.windows(sig.len()).any(|w| w == *sig))
+}
+
+/// Run all 5 static validation layers on a streamed MP3 upload (header slice + streaming scanner).
+pub fn validate_streamed_mp3(
+    filename: &str,
+    total_size: usize,
+    max_upload_size_bytes: usize,
+    header_bytes: &[u8],
+    scanner: &StreamingThreatScanner,
+) -> Result<(), String> {
+    validate_extension(filename)?;
+    validate_file_size(total_size, max_upload_size_bytes)?;
+    validate_magic_bytes(header_bytes)?;
+    validate_mime_type(header_bytes)?;
+    scanner.finish()?;
     Ok(())
 }
 
-/// Run all 5 static validation layers on an uploaded MP3 payload.
+#[cfg(test)]
 pub fn validate_mp3(
     filename: &str,
     file_data: &[u8],
     max_upload_size_bytes: usize,
 ) -> Result<(), String> {
-    validate_extension(filename)?;
-    validate_file_size(file_data.len(), max_upload_size_bytes)?;
-    validate_magic_bytes(file_data)?;
-    validate_mime_type(file_data)?;
-    scan_for_embedded_threats(file_data)?;
-    Ok(())
+    let mut scanner = StreamingThreatScanner::new();
+    scanner.feed(file_data);
+    validate_streamed_mp3(
+        filename,
+        file_data.len(),
+        max_upload_size_bytes,
+        &file_data[..file_data.len().min(8192)],
+        &scanner,
+    )
 }
 
 fn random_hex(num_bytes: usize) -> String {
@@ -251,9 +335,9 @@ fn random_hex(num_bytes: usize) -> String {
     hex::encode(bytes)
 }
 
-/// Re-encode a validated MP3 via `ffmpeg` (stripping all metadata) and save under a random name.
-pub fn save_mp3(
-    file_data: &[u8],
+/// Re-encode a validated MP3 file on disk via `ffmpeg` (stripping all metadata) under a random name.
+pub fn save_mp3_from_path(
+    input_path: &Path,
     upload_dir: &Path,
     ffmpeg_path: &str,
 ) -> Result<PathBuf, String> {
@@ -262,18 +346,6 @@ pub fn save_mp3(
     let safe_filename = format!("{}.mp3", random_hex(16));
     let save_path = upload_dir.join(safe_filename);
 
-    let mut temp_input = tempfile::Builder::new()
-        .suffix(".mp3")
-        .tempfile()
-        .map_err(|e| format!("Failed to create temp file: {e}"))?;
-    use std::io::Write;
-    temp_input
-        .write_all(file_data)
-        .map_err(|e| format!("Failed to write temp file: {e}"))?;
-    temp_input
-        .flush()
-        .map_err(|e| format!("Failed to flush temp file: {e}"))?;
-
     let bin = if ffmpeg_path.is_empty() {
         "ffmpeg"
     } else {
@@ -281,7 +353,7 @@ pub fn save_mp3(
     };
     let output = Command::new(bin)
         .args(["-y", "-i"])
-        .arg(temp_input.path())
+        .arg(input_path)
         .args([
             "-vn",
             "-ar",
@@ -304,9 +376,9 @@ pub fn save_mp3(
     Ok(save_path)
 }
 
-/// Store a rejected/suspicious upload in quarantine with an adjacent `.reason.txt`.
-pub fn quarantine_file(
-    file_data: &[u8],
+/// Copy a rejected/suspicious upload from disk into quarantine with an adjacent `.reason.txt`.
+pub fn quarantine_file_from_path(
+    source_path: &Path,
     original_filename: &str,
     reason: &str,
     quarantine_dir: &Path,
@@ -332,8 +404,8 @@ pub fn quarantine_file(
 
     let safe_filename = format!("{}_QUARANTINED_{sanitized_name}", random_hex(16));
     let quarantine_path = quarantine_dir.join(&safe_filename);
-    fs::write(&quarantine_path, file_data)
-        .map_err(|e| format!("Failed to write quarantined file: {e}"))?;
+    fs::copy(source_path, &quarantine_path)
+        .map_err(|e| format!("Failed to copy quarantined file: {e}"))?;
 
     let reason_path = quarantine_dir.join(format!("{safe_filename}.reason.txt"));
     let reason_body = format!("Original filename: {original_filename}\nReason: {reason}\n");
@@ -378,8 +450,10 @@ mod tests {
         assert_eq!(sanitize_metadata_value(Some("Rock & Roll"), 6), "Rock &");
 
         let dir = tempfile::tempdir().unwrap();
-        let qpath = quarantine_file(
-            b"badbytes",
+        let src_path = dir.path().join("suspect.bin");
+        fs::write(&src_path, b"badbytes").unwrap();
+        let qpath = quarantine_file_from_path(
+            &src_path,
             "../../evil\\payload.exe",
             "invalid ext",
             dir.path(),
@@ -391,6 +465,29 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .ends_with("_QUARANTINED_payload.exe"));
+    }
+
+    #[test]
+    fn streaming_threat_scanner_detects_split_signatures_after_offset_128() {
+        // Signature inside the first 128 bytes is ignored (valid ID3/header bytes)
+        let mut benign = [0u8; 200];
+        benign[0..3].copy_from_slice(b"ID3");
+        benign[10..14].copy_from_slice(b"PK\x03\x04");
+        let mut s_ok = StreamingThreatScanner::new();
+        for b in benign.chunks(1) {
+            s_ok.feed(b);
+        }
+        assert!(s_ok.finish().is_ok());
+
+        // 4-byte ZIP signature split across 1-byte chunks at offset 129 must be caught
+        let mut malicious = [0u8; 200];
+        malicious[0..3].copy_from_slice(b"ID3");
+        malicious[129..133].copy_from_slice(b"PK\x03\x04");
+        let mut s_bad = StreamingThreatScanner::new();
+        for b in malicious.chunks(1) {
+            s_bad.feed(b);
+        }
+        assert!(s_bad.finish().is_err());
     }
 
     #[test]

@@ -1,6 +1,4 @@
 //! Sliding-window per-IP rate limiter with bounded memory.
-//!
-//! Mirrors `security/rate_limiter.py`.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;

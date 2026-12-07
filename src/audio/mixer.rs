@@ -156,10 +156,8 @@ impl AudioMixer {
                 let aligned_drop = to_drop - (to_drop % 2);
                 guard.dj_ring.drain(..aligned_drop);
             }
-            for chunk in pcm_s16le.chunks_exact(2) {
-                guard
-                    .dj_ring
-                    .push_back(i16::from_le_bytes([chunk[0], chunk[1]]));
+            for chunk in pcm_s16le.as_chunks::<2>().0 {
+                guard.dj_ring.push_back(i16::from_le_bytes(*chunk));
             }
             return true;
         }
@@ -316,8 +314,8 @@ pub fn compute_pcm_rms_db(pcm_s16le: &[u8]) -> f32 {
     let mut count = 0usize;
     let inv_max = 1.0 / (i16::MAX as f64);
 
-    for chunk in pcm_s16le.chunks_exact(2) {
-        let s = i16::from_le_bytes([chunk[0], chunk[1]]) as f64 * inv_max;
+    for chunk in pcm_s16le.as_chunks::<2>().0 {
+        let s = i16::from_le_bytes(*chunk) as f64 * inv_max;
         sum_sq += s * s;
         count += 1;
     }
@@ -433,7 +431,7 @@ mod tests {
         let mut hot_music = make_const_pcm(28_000, 256);
         mixer.process_music_frame_at(&mut hot_music, 5.333, t0);
         let hot_mixed = i16::from_le_bytes([hot_music[0], hot_music[1]]);
-        assert!(hot_mixed > 31_000 && hot_mixed <= i16::MAX);
+        assert!(hot_mixed > 31_000);
 
         // Disconnect flushes buffered DJ samples
         mixer.feed_dj_pcm_at(&dj, true, t0);

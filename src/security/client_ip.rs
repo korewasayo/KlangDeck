@@ -1,7 +1,7 @@
 //! Client IP extraction for a local reverse-proxy / Cloudflare Tunnel deployment.
 //!
-//! Mirrors `security/client_ip.py`: forwarding headers (`CF-Connecting-IP`,
-//! `X-Forwarded-For`) are trusted ONLY when the direct TCP peer is loopback.
+//! Forwarding headers (`CF-Connecting-IP`, `X-Forwarded-For`) are trusted ONLY
+//! when the direct TCP peer is loopback.
 
 use axum::http::HeaderMap;
 use std::net::IpAddr;
