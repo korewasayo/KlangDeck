@@ -726,6 +726,16 @@ mod tests {
                 minijinja::context!(error => "<script>evil()</script>"),
                 "&lt;script&gt;evil()&lt;",
             ),
+            (
+                "qr_poster.html",
+                minijinja::context!(
+                    link_id => Some(1i64),
+                    join_url => "http://localhost:8000/login?token=abc",
+                    poster_title => "<script>alert(1)</script>",
+                    poster_subtitle => "Join the party"
+                ),
+                "&lt;script&gt;alert(1)&lt;",
+            ),
         ] {
             // Raw template source must contain no inline <script> blocks or inline event handlers
             let raw_source =
@@ -766,6 +776,7 @@ mod tests {
             "/static/js/request_page.js",
             "/static/js/dj_live.js",
             "/static/js/dj_pcm_processor.js",
+            "/static/js/qr_poster.js",
         ] {
             let res = app
                 .clone()

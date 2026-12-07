@@ -3,11 +3,13 @@
 //! Mirrors `web/routes_links.py`.
 
 use axum::{
-    extract::{ConnectInfo, Path, State},
-    http::HeaderMap,
+    extract::{ConnectInfo, Path, Query, State},
+    http::{header, HeaderMap},
+    response::{Html, IntoResponse, Response},
     routing::{delete, get, post},
     Json, Router,
 };
+use minijinja::context;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
@@ -19,6 +21,7 @@ use crate::security::auth::{
 };
 use crate::security::client_ip::get_client_ip;
 use crate::web::app::{peer_ip_from_opt, ApiError, AppState};
+use crate::web::qr::encode_qr_svg;
 
 const MAX_LINKS_PER_REQUEST: i64 = 100;
 const MAX_EXPIRY_MINUTES: i64 = 5_256_000; // 10 years ("Never" option)
@@ -30,6 +33,15 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/admin/api/links/generate", post(generate_links))
         .route("/admin/api/links", get(list_links))
         .route("/admin/api/links/:link_id", delete(delete_link))
+        .route("/admin/api/links/:link_id/qr.svg", get(link_qr_svg))
+        .route("/admin/poster", get(qr_poster_page))
+}
+
+#[derive(Deserialize)]
+struct PosterQuery {
+    link_id: Option<i64>,
+    title: Option<String>,
+    subtitle: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -248,6 +260,104 @@ async fn delete_link(
     Ok(Json(json!({"status": "success"})))
 }
 
+fn build_join_url(state: &AppState, headers: &HeaderMap, token: &str) -> String {
+    if state.config.domain != "localhost" && !state.config.domain.trim().is_empty() {
+        format!("https://{}/login?token={token}", state.config.domain.trim())
+    } else if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        let trimmed = host.trim();
+        if !trimmed.is_empty() {
+            format!("http://{trimmed}/login?token={token}")
+        } else {
+            format!("http://localhost:{}/login?token={token}", state.config.web_port)
+        }
+    } else {
+        format!("http://localhost:{}/login?token={token}", state.config.web_port)
+    }
+}
+
+async fn link_qr_svg(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Path(link_id): Path<i64>,
+) -> Result<Response, ApiError> {
+    state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "generate_links")
+        .await?;
+
+    let token: Option<String> =
+        sqlx::query_scalar("SELECT token FROM access_links WHERE id = ?")
+            .bind(link_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let Some(token) = token else {
+        return Err(ApiError::not_found("Access link not found"));
+    };
+
+    let url = build_join_url(&state, &headers, &token);
+    let svg = encode_qr_svg(&url).map_err(ApiError::bad_request)?;
+    Ok(([(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")], svg).into_response())
+}
+
+async fn qr_poster_page(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Query(query): Query<PosterQuery>,
+) -> Result<Html<String>, ApiError> {
+    state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "generate_links")
+        .await?;
+
+    let link: Option<(i64, String)> = if let Some(id) = query.link_id {
+        sqlx::query_as("SELECT id, token FROM access_links WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+    } else {
+        sqlx::query_as(
+            "SELECT id, token FROM access_links \
+             WHERE is_used = 0 AND datetime(expires_at) > datetime('now') \
+             ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+    };
+
+    let poster_title: String = query
+        .title
+        .map(|s| s.trim().chars().take(80).collect::<String>())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Scan to Request Music".to_string());
+    let poster_subtitle: String = query
+        .subtitle
+        .map(|s| s.trim().chars().take(160).collect::<String>())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            "Point your phone camera at the QR code to add tracks & vote for the next song!"
+                .to_string()
+        });
+
+    let (link_id, join_url) = match link {
+        Some((id, token)) => (Some(id), build_join_url(&state, &headers, &token)),
+        None => (None, String::new()),
+    };
+
+    state.render_template(
+        "qr_poster.html",
+        context!(
+            link_id => link_id,
+            join_url => join_url,
+            poster_title => poster_title,
+            poster_subtitle => poster_subtitle,
+        ),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -403,5 +513,127 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(total_rows, 101);
+    }
+
+    #[tokio::test]
+    async fn qr_svg_and_poster_endpoints_require_generate_links_and_render_valid_svg() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::load();
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        cfg.static_dir = manifest_dir.join("static");
+        cfg.templates_dir = manifest_dir.join("templates");
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+        seed_super_admin(&pool, "admin", "hash").await.unwrap();
+
+        let admin_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let guest_id: i64 = sqlx::query_scalar(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('qr_guest', '', 'guest', 1) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let admin_token = generate_session_token(&pool, admin_id, "unknown", 30)
+            .await
+            .unwrap();
+        let guest_token = generate_session_token(&pool, guest_id, "unknown", 30)
+            .await
+            .unwrap();
+
+        let link_token = generate_access_link(
+            &pool,
+            admin_id,
+            60,
+            AccessLinkOptions::default(),
+        )
+        .await
+        .unwrap();
+        let link_id: i64 = sqlx::query_scalar("SELECT id FROM access_links WHERE token = ?")
+            .bind(&link_token)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+        let vban = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        let player = AudioPlayer::new(
+            Arc::clone(&vban),
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            6980,
+            vec![],
+        );
+        let state = Arc::new(AppState::new(cfg, pool, vban, player));
+        let app = create_application(state);
+
+        // Guest gets 403 on QR SVG and Poster page
+        let guest_qr = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/admin/api/links/{link_id}/qr.svg"))
+                    .header(header::COOKIE, format!("session_token={guest_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(guest_qr.status(), StatusCode::FORBIDDEN);
+
+        // Admin receives crisp SVG
+        let admin_qr = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/admin/api/links/{link_id}/qr.svg"))
+                    .header(header::HOST, "party.local:8000")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admin_qr.status(), StatusCode::OK);
+        assert!(admin_qr
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("image/svg+xml"));
+        let svg_body = axum::body::to_bytes(admin_qr.into_body(), 128 * 1024)
+            .await
+            .unwrap();
+        let svg_text = String::from_utf8(svg_body.to_vec()).unwrap();
+        assert!(svg_text.starts_with("<svg"));
+        assert!(svg_text.ends_with("</svg>"));
+
+        // Poster HTML auto-escapes title and references the QR SVG endpoint
+        let poster = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/admin/poster?link_id={link_id}&title=%3Cscript%3Ealert(1)%3C/script%3E"
+                    ))
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(poster.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            axum::body::to_bytes(poster.into_body(), 64 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains(&format!("/admin/api/links/{link_id}/qr.svg")));
+        assert!(!html.contains("<script>alert(1)</script>"));
     }
 }

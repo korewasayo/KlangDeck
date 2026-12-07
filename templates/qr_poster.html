@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>KlangDeck — Event QR Poster</title>
+    <link rel="icon" type="image/x-icon" href="/favicon.ico">
+    <link rel="stylesheet" href="/static/css/style.css?v=13">
+    <style>
+        body {
+            padding-bottom: 40px;
+        }
+        .poster-toolbar {
+            max-width: 780px;
+            margin: 24px auto 16px;
+            padding: 16px 20px;
+            display: flex;
+            flex-wrap: wrap;
+            gap: 12px;
+            align-items: flex-end;
+            justify-content: space-between;
+        }
+        .poster-sheet {
+            max-width: 720px;
+            margin: 0 auto 32px;
+            background: #ffffff;
+            color: #111318;
+            border-radius: 20px;
+            padding: 48px 40px;
+            text-align: center;
+            box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+        }
+        .poster-brand {
+            display: inline-block;
+            font-size: 0.9rem;
+            font-weight: 700;
+            letter-spacing: 0.16em;
+            text-transform: uppercase;
+            color: #1db954;
+            margin-bottom: 12px;
+        }
+        .poster-title {
+            font-size: 2.5rem;
+            font-weight: 800;
+            letter-spacing: -0.03em;
+            margin: 0 0 12px;
+            color: #0d1016;
+        }
+        .poster-subtitle {
+            font-size: 1.15rem;
+            color: #4b5563;
+            margin: 0 auto 28px;
+            max-width: 520px;
+        }
+        .poster-qr-frame {
+            display: inline-flex;
+            padding: 20px;
+            border: 3px solid #111318;
+            border-radius: 18px;
+            background: #ffffff;
+            margin-bottom: 24px;
+        }
+        .poster-qr-img {
+            width: 320px;
+            height: 320px;
+            display: block;
+        }
+        .poster-url {
+            font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+            font-size: 0.95rem;
+            color: #1f2937;
+            background: #f3f4f6;
+            padding: 10px 16px;
+            border-radius: 10px;
+            word-break: break-all;
+            display: inline-block;
+            max-width: 100%;
+        }
+        .poster-steps {
+            margin-top: 24px;
+            display: flex;
+            justify-content: center;
+            gap: 20px;
+            flex-wrap: wrap;
+            color: #374151;
+            font-size: 0.95rem;
+            font-weight: 600;
+        }
+        @media print {
+            body {
+                background: #ffffff !important;
+                padding: 0;
+            }
+            .poster-toolbar {
+                display: none !important;
+            }
+            .poster-sheet {
+                box-shadow: none;
+                border-radius: 0;
+                max-width: 100%;
+                margin: 0;
+                padding: 24px;
+            }
+        }
+    </style>
+</head>
+<body>
+    <div class="card poster-toolbar">
+        <div style="display:flex; gap:12px; flex-wrap:wrap; flex:1;">
+            <div class="form-group" style="margin-bottom:0; flex:1; min-width:180px;">
+                <label for="poster-title-input">Poster Title</label>
+                <input type="text" id="poster-title-input" class="form-control" value="{{ poster_title }}">
+            </div>
+            <div class="form-group" style="margin-bottom:0; flex:1; min-width:220px;">
+                <label for="poster-subtitle-input">Subtitle</label>
+                <input type="text" id="poster-subtitle-input" class="form-control" value="{{ poster_subtitle }}">
+            </div>
+        </div>
+        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button type="button" id="btn-print-poster" class="btn btn-primary btn-sm">🖨️ Print</button>
+            {% if join_url %}
+            <button type="button" id="btn-copy-poster-url" class="btn btn-secondary btn-sm" data-url="{{ join_url }}">📋 Copy Link</button>
+            {% endif %}
+            <a href="/admin/dashboard" class="btn btn-secondary btn-sm">← Dashboard</a>
+        </div>
+    </div>
+
+    <main class="poster-sheet">
+        <div class="poster-brand">KLANGDECK LIVE JUKEBOX</div>
+        <h1 class="poster-title" id="poster-title-preview">{{ poster_title }}</h1>
+        <p class="poster-subtitle" id="poster-subtitle-preview">{{ poster_subtitle }}</p>
+
+        {% if link_id %}
+            <div class="poster-qr-frame">
+                <img class="poster-qr-img" src="/admin/api/links/{{ link_id }}/qr.svg" alt="QR Code to join KlangDeck music requests">
+            </div>
+            <div>
+                <div class="poster-url" id="poster-url-text">{{ join_url }}</div>
+            </div>
+            <div class="poster-steps">
+                <span>1. Scan QR Code</span>
+                <span>2. Search or Upload a Track</span>
+                <span>3. Vote for the Next Song</span>
+            </div>
+        {% else %}
+            <p style="color:#b91c1c; font-weight:600; margin: 24px 0;">
+                No active access link found. Generate a guest access link from the Admin Dashboard first.
+            </p>
+        {% endif %}
+    </main>
+
+    <div id="toast-container" aria-live="polite"></div>
+    <script src="/static/js/qr_poster.js" defer></script>
+</body>
+</html>

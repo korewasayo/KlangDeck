@@ -675,9 +675,23 @@
 
                 stack.append(s1, s2, s3);
                 if (item.status === 'active') {
-                    stack.appendChild(
+                    const btnRow = document.createElement('div');
+                    btnRow.style.display = 'flex';
+                    btnRow.style.gap = '6px';
+                    btnRow.style.flexWrap = 'wrap';
+
+                    const qrLink = document.createElement('a');
+                    qrLink.href = `/admin/poster?link_id=${encodeURIComponent(item.id)}`;
+                    qrLink.target = '_blank';
+                    qrLink.rel = 'noopener noreferrer';
+                    qrLink.className = 'btn btn-primary btn-sm';
+                    qrLink.textContent = '🖨️ QR Poster';
+                    btnRow.appendChild(qrLink);
+
+                    btnRow.appendChild(
                         createButton('btn btn-warning btn-sm', 'Revoke', { revokeLinkId: item.id })
                     );
+                    stack.appendChild(btnRow);
                 }
                 tdActions.appendChild(stack);
 
