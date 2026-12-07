@@ -9,6 +9,7 @@ pub struct AuthenticatedUser {
     pub username: String,
     pub role: String,
     pub source_link_id: Option<i64>,
+    pub is_api_key: bool,
 }
 
 /// Numeric level for each role (higher inherits lower privilege tiers).

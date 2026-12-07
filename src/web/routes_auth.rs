@@ -299,15 +299,14 @@ async fn try_guest_login(
         return Ok(Some(redirect_with_cookie("/request", headers, &session_token)));
     }
 
-    if let Some(invite) = validate_invite_code(&state.db, access_value, Some("guest"))
+    if let Some(invite) = validate_invite_code(&state.db, access_value, None)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
     {
         let guest_username = random_guest_username();
-        let role = if invite.role.is_empty() {
-            "guest"
-        } else {
-            &invite.role
+        let role = match invite.role.as_str() {
+            "guest" | "user" | "moderator" => invite.role.as_str(),
+            _ => "guest",
         };
         let res = sqlx::query("INSERT INTO users (username, password_hash, role) VALUES (?, ?, ?)")
             .bind(&guest_username)
@@ -395,6 +394,17 @@ async fn admin_login(
     if is_valid {
         let matched_user = user.expect("checked is_some");
         let user_id = matched_user.id;
+        if get_ban_status(&state.db, Some(user_id), None)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+            .is_some()
+        {
+            let html = state.render_template(
+                "admin_login.html",
+                context!(error => "Your account is temporarily blocked."),
+            )?;
+            return Ok((StatusCode::FORBIDDEN, html).into_response());
+        }
         let used_2fa = matched_user.totp_enabled != 0;
 
         if used_2fa {
@@ -419,7 +429,7 @@ async fn admin_login(
             else {
                 let _ = register_failed_access(
                     &state.db,
-                    Some(user_id),
+                    None,
                     Some(&ip),
                     "admin_totp_failed",
                     Some("POST"),
@@ -503,7 +513,7 @@ async fn admin_login(
     let detail = format!("Failed administrator login for username: {safe_username}");
     let _ = register_failed_access(
         &state.db,
-        user.map(|u| u.id),
+        None,
         Some(&ip),
         "admin_login_failed",
         Some("POST"),

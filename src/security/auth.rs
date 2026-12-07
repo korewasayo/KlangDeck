@@ -140,6 +140,7 @@ struct LinkQuotaRow {
     can_upload: i64,
     expires_at: String,
     per_user_limit: i64,
+    quota_window_minutes: i64,
     cooldown_minutes: i64,
     max_uploads_per_window: i64,
     upload_window_minutes: i64,
@@ -296,6 +297,55 @@ pub async fn generate_invite_code(
     .await?;
 
     Ok(code_value)
+}
+
+/// Non-destructive read-only invite code check (does NOT increment `used_count`).
+pub async fn check_invite_code(
+    pool: &SqlitePool,
+    code: &str,
+    required_role: Option<&str>,
+) -> Result<Option<InviteValidation>, sqlx::Error> {
+    let trimmed = code.trim().to_uppercase();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    let row: Option<InviteRow> = sqlx::query_as(
+        "SELECT id, code, role, expires_at, max_uses, used_count, allow_uploads, allow_urls, is_active FROM invite_codes WHERE code = ?",
+    )
+    .bind(&trimmed)
+    .fetch_optional(pool)
+    .await?;
+
+    let Some(row) = row else {
+        return Ok(None);
+    };
+
+    if row.is_active != 1 {
+        return Ok(None);
+    }
+    if let Some(req_role) = required_role {
+        if !row.role.is_empty() && row.role != req_role {
+            return Ok(None);
+        }
+    }
+
+    let now = Utc::now().naive_utc();
+    if parse_utc_timestamp(&row.expires_at).is_none_or(|exp| now > exp) {
+        return Ok(None);
+    }
+    if row.used_count >= row.max_uses.max(1) {
+        return Ok(None);
+    }
+
+    Ok(Some(InviteValidation {
+        id: row.id,
+        code: row.code,
+        role: row.role,
+        allow_uploads: row.allow_uploads != 0,
+        allow_urls: row.allow_urls != 0,
+        used_count: row.used_count,
+    }))
 }
 
 pub async fn validate_invite_code(
@@ -479,7 +529,8 @@ pub async fn check_user_link_quota(
 
     let link: Option<LinkQuotaRow> = sqlx::query_as(
         r#"SELECT can_request, can_upload, expires_at, per_user_limit,
-                  cooldown_minutes, max_uploads_per_window, upload_window_minutes
+                  quota_window_minutes, cooldown_minutes,
+                  max_uploads_per_window, upload_window_minutes
            FROM access_links WHERE id = ?"#,
     )
     .bind(link_id)
@@ -508,13 +559,13 @@ pub async fn check_user_link_quota(
         ));
     }
 
-    let window_minutes = link.upload_window_minutes.max(1);
+    let quota_window = link.quota_window_minutes.max(1);
     if link.per_user_limit > 0 {
         let count: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM music_requests WHERE user_id = ? AND datetime(created_at) >= datetime('now', '-' || ? || ' minutes')",
         )
         .bind(user_id)
-        .bind(window_minutes)
+        .bind(quota_window)
         .fetch_one(pool)
         .await?;
         if count >= link.per_user_limit {
@@ -542,18 +593,19 @@ pub async fn check_user_link_quota(
         }
     }
 
-    if link.max_uploads_per_window > 0 {
+    let upload_window = link.upload_window_minutes.max(1);
+    if is_upload && link.max_uploads_per_window > 0 {
         let recent_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM music_requests WHERE user_id = ? AND datetime(created_at) >= datetime('now', '-' || ? || ' minutes')",
+            "SELECT COUNT(*) FROM music_requests WHERE user_id = ? AND source_type = 'upload' AND datetime(created_at) >= datetime('now', '-' || ? || ' minutes')",
         )
         .bind(user_id)
-        .bind(window_minutes)
+        .bind(upload_window)
         .fetch_one(pool)
         .await?;
         if recent_count >= link.max_uploads_per_window {
             return Ok(LinkQuotaCheck::RateLimited(format!(
-                "You have reached the submission limit for this window ({} in {} minutes).",
-                link.max_uploads_per_window, window_minutes
+                "You have reached the upload limit for this window ({} in {} minutes).",
+                link.max_uploads_per_window, upload_window
             )));
         }
     }
@@ -617,10 +669,31 @@ pub async fn get_all_links(pool: &SqlitePool) -> Result<Vec<AccessLinkView>, sql
 }
 
 pub async fn revoke_link(pool: &SqlitePool, link_id: i64) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let active_exists: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM access_links WHERE id = ? AND is_used = 0")
+            .bind(link_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if active_exists.is_none() {
+        return Ok(false);
+    }
+
+    // Clear foreign-key references from already-admitted multi-use guests before deleting.
+    sqlx::query("UPDATE users SET source_link_id = NULL WHERE source_link_id = ?")
+        .bind(link_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM access_link_usage WHERE link_id = ?")
+        .bind(link_id)
+        .execute(&mut *tx)
+        .await?;
+
     let res = sqlx::query("DELETE FROM access_links WHERE id = ? AND is_used = 0")
         .bind(link_id)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(res.rows_affected() > 0)
 }
 
@@ -1013,5 +1086,114 @@ mod tests {
         assert_eq!(invite_used, 2);
 
         pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn partially_used_link_revokes_cleanly_and_upload_quota_only_caps_uploads() {
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+        seed_super_admin(&pool, "admin", "hash").await.unwrap();
+        let admin_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+        let token = generate_access_link(
+            &pool,
+            admin_id,
+            60,
+            AccessLinkOptions {
+                purpose: "all".to_string(),
+                allowed_role: "guest".to_string(),
+                can_request: true,
+                can_upload: true,
+                max_uses: 5,
+                per_ip_limit: 5,
+                per_user_agent_limit: 5,
+                per_user_limit: 3,
+                quota_window_minutes: 60,
+                cooldown_minutes: 0,
+                max_uploads_per_window: 1,
+                upload_window_minutes: 60,
+                is_public: false,
+                ..AccessLinkOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let consumed = validate_and_consume_link(
+            &pool,
+            &token,
+            None,
+            Some("guest"),
+            Some("192.0.2.10"),
+            Some("Browser/1"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let guest_id: i64 = sqlx::query(
+            "INSERT INTO users (username, password_hash, role, source_link_id) VALUES ('q_guest', '', 'guest', ?)",
+        )
+        .bind(consumed.id)
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        // After 1 text_request, a 2nd text_request MUST still be allowed (max_uploads_per_window=1 only caps uploads)
+        sqlx::query(
+            "INSERT INTO music_requests (user_id, title, artist, source_type) VALUES (?, 'Track 1', 'Art', 'text_request')",
+        )
+        .bind(guest_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(matches!(
+            check_user_link_quota(&pool, guest_id, consumed.id, false)
+                .await
+                .unwrap(),
+            LinkQuotaCheck::Allowed
+        ));
+        // And an upload is also still allowed since 0 uploads exist so far
+        assert!(matches!(
+            check_user_link_quota(&pool, guest_id, consumed.id, true)
+                .await
+                .unwrap(),
+            LinkQuotaCheck::Allowed
+        ));
+
+        // Insert 1 upload -> 2nd upload hits max_uploads_per_window, while 3rd text_request is still allowed
+        sqlx::query(
+            "INSERT INTO music_requests (user_id, title, artist, source_type) VALUES (?, 'Up 1', 'Art', 'upload')",
+        )
+        .bind(guest_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(matches!(
+            check_user_link_quota(&pool, guest_id, consumed.id, true)
+                .await
+                .unwrap(),
+            LinkQuotaCheck::RateLimited(_)
+        ));
+        assert!(matches!(
+            check_user_link_quota(&pool, guest_id, consumed.id, false)
+                .await
+                .unwrap(),
+            LinkQuotaCheck::Allowed
+        ));
+
+        // Revoking this partially-used multi-use link must succeed cleanly without FK errors
+        assert!(revoke_link(&pool, consumed.id).await.unwrap());
+        let cleared_ref: Option<i64> =
+            sqlx::query_scalar("SELECT source_link_id FROM users WHERE id = ?")
+                .bind(guest_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(cleared_ref, None);
     }
 }

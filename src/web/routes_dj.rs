@@ -1072,18 +1072,21 @@ mod tests {
             username: "dj_alpha".to_string(),
             role: "admin".to_string(),
             source_link_id: None,
+            is_api_key: false,
         };
         let dj2 = AuthenticatedUser {
             id: 2,
             username: "dj_beta".to_string(),
             role: "moderator".to_string(),
             source_link_id: None,
+            is_api_key: false,
         };
         let dj3 = AuthenticatedUser {
             id: 3,
             username: "dj_gamma".to_string(),
             role: "moderator".to_string(),
             source_link_id: None,
+            is_api_key: false,
         };
 
         let (sid1, revoke1) = match coord.join(dj1.clone(), &active_dj) {

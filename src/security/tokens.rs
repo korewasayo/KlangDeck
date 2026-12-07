@@ -179,6 +179,7 @@ pub async fn get_session_user(
         username: row.username,
         role: row.role,
         source_link_id: row.source_link_id,
+        is_api_key: false,
     }))
 }
 

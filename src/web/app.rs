@@ -729,6 +729,7 @@ mod tests {
             username: "<script>alert(1)</script>".to_string(),
             role: "admin".to_string(),
             source_link_id: None,
+            is_api_key: false,
         };
 
         for (tmpl, ctx, expected_escaped) in [

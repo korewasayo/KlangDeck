@@ -25,7 +25,9 @@ use crate::database::models::{
 use crate::security::api_keys::{
     create_api_key, list_api_keys, revoke_api_key, validate_api_key_role,
 };
-use crate::security::auth::{create_manual_ban, generate_invite_code, validate_invite_code};
+use crate::security::auth::{
+    check_invite_code, create_manual_ban, generate_invite_code,
+};
 use crate::security::client_ip::get_client_ip;
 use crate::security::passwords::hash_password_async;
 use crate::security::rbac::{extract_session_cookie, role_level};
@@ -230,7 +232,7 @@ async fn admin_dashboard(
     headers: HeaderMap,
 ) -> Result<Html<String>, ApiError> {
     let user = state
-        .require_role(&headers, peer_ip_from_opt(connect_info), &["admin", "super_admin"])
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "view_dashboard")
         .await?;
     state.render_template("admin_dashboard.html", context!(user => user))
 }
@@ -290,7 +292,27 @@ async fn create_user(
         .password
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ApiError::bad_request("Username and password required"))?;
-    let role = data.role.unwrap_or_else(|| "user".to_string());
+    let role = data
+        .role
+        .unwrap_or_else(|| "user".to_string())
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(
+        role.as_str(),
+        "super_admin" | "admin" | "moderator" | "user" | "guest"
+    ) {
+        return Err(ApiError::bad_request("Invalid role"));
+    }
+    if role == "super_admin" && user.role != "super_admin" {
+        return Err(ApiError::forbidden(
+            "Only a super_admin can create another super_admin account",
+        ));
+    }
+    if role_level(&role) > role_level(&user.role) {
+        return Err(ApiError::forbidden(
+            "Cannot create a user with higher privileges than your own role",
+        ));
+    }
 
     let hashed_pw = hash_password_async(password)
         .await
@@ -336,6 +358,23 @@ async fn deactivate_user(
     let user = state
         .require_permission(&headers, peer, "manage_users")
         .await?;
+
+    if user_id == user.id {
+        return Err(ApiError::bad_request("Cannot deactivate your own account"));
+    }
+    let target_role: Option<String> = sqlx::query_scalar("SELECT role FROM users WHERE id = ?")
+        .bind(user_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let Some(target_role) = target_role else {
+        return Err(ApiError::not_found("User not found"));
+    };
+    if role_level(&target_role) >= role_level(&user.role) {
+        return Err(ApiError::forbidden(
+            "Cannot deactivate a user with equal or higher role",
+        ));
+    }
 
     sqlx::query("UPDATE users SET is_active = 0 WHERE id = ?")
         .bind(user_id)
@@ -581,7 +620,13 @@ async fn generate_codes(
     let role = data
         .role
         .unwrap_or_else(|| "guest".to_string())
-        .to_lowercase();
+        .trim()
+        .to_ascii_lowercase();
+    if !matches!(role.as_str(), "guest" | "user" | "moderator") {
+        return Err(ApiError::bad_request(
+            "Invite code role must be one of: guest, user, moderator",
+        ));
+    }
     let expires_minutes = data.expires_minutes.unwrap_or(60).max(1);
     let max_uses = data.max_uses.unwrap_or(1).max(1);
     let allow_uploads = data.allow_uploads.unwrap_or(true);
@@ -654,13 +699,14 @@ async fn validate_code_endpoint(
         .require_role(&headers, peer_ip_from_opt(connect_info), &["admin", "super_admin"])
         .await?;
 
-    let result = validate_invite_code(&state.db, &code, Some("guest"))
+    let result = check_invite_code(&state.db, &code, None)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
 
     Ok(Json(json!({
         "valid": result.is_some(),
-        "code": result.map(|r| r.code),
+        "code": result.as_ref().map(|r| r.code.as_str()),
+        "role": result.as_ref().map(|r| r.role.as_str()),
     })))
 }
 
@@ -675,6 +721,23 @@ async fn ban_user(
     let user = state
         .require_role(&headers, peer, &["admin", "super_admin"])
         .await?;
+
+    if user_id == user.id {
+        return Err(ApiError::bad_request("Cannot ban your own account"));
+    }
+    let target_role: Option<String> = sqlx::query_scalar("SELECT role FROM users WHERE id = ?")
+        .bind(user_id)
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let Some(target_role) = target_role else {
+        return Err(ApiError::not_found("User not found"));
+    };
+    if role_level(&target_role) >= role_level(&user.role) {
+        return Err(ApiError::forbidden(
+            "Cannot ban a user with equal or higher role",
+        ));
+    }
 
     let reason = data.reason.unwrap_or_else(|| "manual_ban".to_string());
     let minutes = data.minutes.unwrap_or(60).max(1);
@@ -1134,14 +1197,16 @@ async fn get_active_sessions(
     connect_info: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<ActiveSessionSummary>>, ApiError> {
-    state
+    let caller = state
         .require_permission(&headers, peer_ip_from_opt(connect_info), "manage_users")
         .await?;
 
-    let current_hash = extract_session_cookie(
-        headers.get(header::COOKIE).and_then(|v| v.to_str().ok()),
-    )
-    .map(|t| hash_session_token(&t));
+    let current_hash = if caller.is_api_key {
+        None
+    } else {
+        extract_session_cookie(headers.get(header::COOKIE).and_then(|v| v.to_str().ok()))
+            .map(|t| hash_session_token(&t))
+    };
 
     let rows: Vec<ActiveSessionQueryRow> = sqlx::query_as(
         "SELECT s.id, s.user_id, u.username, u.role, s.ip_address, \
@@ -1242,11 +1307,13 @@ async fn revoke_other_sessions(
         .await?;
 
     let body = payload.map(|Json(p)| p).unwrap_or_default();
-    let current_hash = extract_session_cookie(
-        headers.get(header::COOKIE).and_then(|v| v.to_str().ok()),
-    )
-    .map(|t| hash_session_token(&t))
-    .unwrap_or_default();
+    let current_hash = if caller.is_api_key {
+        String::new()
+    } else {
+        extract_session_cookie(headers.get(header::COOKIE).and_then(|v| v.to_str().ok()))
+            .map(|t| hash_session_token(&t))
+            .unwrap_or_default()
+    };
 
     let (revoked, audit_detail) = if let Some(target_user_id) = body.user_id {
         let target: Option<(String, String)> =
@@ -1277,6 +1344,11 @@ async fn revoke_other_sessions(
             ),
         )
     } else if body.scope.as_deref() == Some("self") {
+        if caller.is_api_key {
+            return Err(ApiError::forbidden(
+                "Self-session revocation requires an interactive browser session",
+            ));
+        }
         let res = sqlx::query("DELETE FROM sessions WHERE user_id = ? AND token != ?")
             .bind(caller.id)
             .bind(&current_hash)
@@ -1584,6 +1656,11 @@ async fn get_2fa_status(
     let user = state
         .require_permission(&headers, peer_ip_from_opt(connect_info), "view_dashboard")
         .await?;
+    if user.is_api_key {
+        return Err(ApiError::forbidden(
+            "TOTP 2FA must be managed from an interactive browser session",
+        ));
+    }
 
     let row: Option<(i64, Option<String>)> =
         sqlx::query_as("SELECT totp_enabled, totp_secret FROM users WHERE id = ?")
@@ -1613,6 +1690,11 @@ async fn setup_2fa(
     let user = state
         .require_permission(&headers, peer, "view_dashboard")
         .await?;
+    if user.is_api_key {
+        return Err(ApiError::forbidden(
+            "TOTP 2FA must be managed from an interactive browser session",
+        ));
+    }
 
     let enabled: i64 = sqlx::query_scalar("SELECT totp_enabled FROM users WHERE id = ?")
         .bind(user.id)
@@ -1652,6 +1734,11 @@ async fn get_2fa_qr_svg(
     let user = state
         .require_permission(&headers, peer_ip_from_opt(connect_info), "view_dashboard")
         .await?;
+    if user.is_api_key {
+        return Err(ApiError::forbidden(
+            "TOTP 2FA must be managed from an interactive browser session",
+        ));
+    }
 
     let row: Option<(i64, Option<String>)> =
         sqlx::query_as("SELECT totp_enabled, totp_secret FROM users WHERE id = ?")
@@ -1691,6 +1778,11 @@ async fn enable_2fa(
     let user = state
         .require_permission(&headers, peer, "view_dashboard")
         .await?;
+    if user.is_api_key {
+        return Err(ApiError::forbidden(
+            "TOTP 2FA must be managed from an interactive browser session",
+        ));
+    }
 
     let secret: Option<String> =
         sqlx::query_scalar("SELECT totp_secret FROM users WHERE id = ?")
@@ -1746,6 +1838,11 @@ async fn disable_2fa(
     let user = state
         .require_permission(&headers, peer, "view_dashboard")
         .await?;
+    if user.is_api_key {
+        return Err(ApiError::forbidden(
+            "TOTP 2FA must be managed from an interactive browser session",
+        ));
+    }
 
     let row: Option<(i64, Option<String>, Option<i64>)> =
         sqlx::query_as("SELECT totp_enabled, totp_secret, totp_last_step FROM users WHERE id = ?")
@@ -1811,7 +1908,12 @@ async fn reset_user_2fa(
     let Some((target_username, target_role)) = target else {
         return Err(ApiError::not_found("User not found"));
     };
-    if target_user_id != actor.id && role_level(&target_role) >= role_level(&actor.role) {
+    if target_user_id == actor.id {
+        return Err(ApiError::forbidden(
+            "Use /admin/api/auth/2fa/disable with your authenticator code to disable your own 2FA",
+        ));
+    }
+    if role_level(&target_role) >= role_level(&actor.role) {
         return Err(ApiError::forbidden(
             "Cannot reset 2FA for a user with equal or higher role",
         ));
@@ -3501,5 +3603,179 @@ mod tests {
             .unwrap();
         assert_eq!(after_revoke.status(), StatusCode::UNAUTHORIZED);
         let _ = pool;
+    }
+
+    #[tokio::test]
+    async fn rbac_hierarchy_api_key_isolation_and_non_consuming_invite_validation() {
+        let (app, pool, super_token, dir) = build_admin_test_app().await;
+        std::fs::copy(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("templates/admin_dashboard.html"),
+            dir.path().join("templates/admin_dashboard.html"),
+        )
+        .unwrap();
+
+        let super_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let regular_admin_id: i64 = sqlx::query(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('reg_admin', 'hash', 'admin', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        let mod_id: i64 = sqlx::query(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('mod_user', 'hash', 'moderator', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        let reg_admin_tok = generate_session_token(&pool, regular_admin_id, "unknown", 30)
+            .await
+            .unwrap();
+        let mod_tok = generate_session_token(&pool, mod_id, "unknown", 30)
+            .await
+            .unwrap();
+
+        // 1. Moderator CAN access /admin/dashboard
+        let mod_dash = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/dashboard")
+                    .header(header::COOKIE, format!("session_token={mod_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mod_dash.status(), StatusCode::OK);
+
+        // 2. Regular admin CANNOT create super_admin, deactivate super_admin, or ban super_admin
+        let esc_create = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/api/users")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={reg_admin_tok}"))
+                    .body(Body::from(
+                        r#"{"username":"rogue_sa","password":"StrongPassword123!","role":"super_admin"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(esc_create.status(), StatusCode::FORBIDDEN);
+
+        let esc_deact = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/admin/api/users/{super_id}"))
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::COOKIE, format!("session_token={reg_admin_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(esc_deact.status(), StatusCode::FORBIDDEN);
+
+        let esc_ban = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/admin/api/users/{super_id}/ban"))
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={reg_admin_tok}"))
+                    .body(Body::from(r#"{"reason":"nope","minutes":60}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(esc_ban.status(), StatusCode::FORBIDDEN);
+
+        // 3. API key owned by super_admin CANNOT manage 2FA, reset own 2FA, or revoke self sessions
+        let (_, key_plain) = create_api_key(&pool, "AdminKey", "admin", super_id, None)
+            .await
+            .unwrap();
+        for (method, uri) in [
+            ("GET", "/admin/api/auth/2fa/status"),
+            ("POST", "/admin/api/auth/2fa/setup"),
+            ("POST", &format!("/admin/api/users/{super_id}/reset-2fa")),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header(header::AUTHORIZATION, format!("Bearer {key_plain}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "expected 403 for {method} {uri}");
+        }
+
+        let revoke_self_key = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/api/sessions/revoke-others")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, format!("Bearer {key_plain}"))
+                    .body(Body::from(r#"{"scope":"self"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoke_self_key.status(), StatusCode::FORBIDDEN);
+
+        // 4. Invite code validation is non-destructive and supports non-guest roles
+        let inv_code = generate_invite_code(&pool, super_id, Some("USER-INV"), "user", 60, 1, true, true)
+            .await
+            .unwrap();
+        let val_res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/admin/api/invite-codes/{inv_code}/validate"))
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::COOKIE, format!("session_token={super_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(val_res.status(), StatusCode::OK);
+        let val_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(val_res.into_body(), 4096).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(val_json["valid"], true);
+        assert_eq!(val_json["role"], "user");
+        let used_count: i64 =
+            sqlx::query_scalar("SELECT used_count FROM invite_codes WHERE code = ?")
+                .bind(&inv_code)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(used_count, 0);
     }
 }

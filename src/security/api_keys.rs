@@ -200,6 +200,7 @@ pub async fn authenticate_api_key(
         username: format!("{} [key:{}]", found.owner_username, found.name),
         role: effective_role,
         source_link_id: None,
+        is_api_key: true,
     }))
 }
 

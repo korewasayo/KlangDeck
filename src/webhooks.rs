@@ -366,7 +366,7 @@ async fn post_json(client: &reqwest::Client, url: &str, body: &Value) -> Result<
         .json(body)
         .send()
         .await
-        .map_err(|e| format!("HTTP request failed: {e}"))?;
+        .map_err(|e| format!("HTTP request failed: {}", e.without_url()))?;
     let status = resp.status();
     if status.is_success() {
         Ok(format!("HTTP {}", status.as_u16()))
