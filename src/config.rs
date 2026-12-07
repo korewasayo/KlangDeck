@@ -466,59 +466,217 @@ fn find_file_recursive(dir: &Path, target: &str, max_depth: usize) -> Option<Pat
     None
 }
 
+fn python_dir_sort_key(name: &str) -> (Vec<u64>, String) {
+    let mut nums = Vec::new();
+    let mut current: Option<u64> = None;
+    for b in name.bytes() {
+        if b.is_ascii_digit() {
+            let d = (b - b'0') as u64;
+            current = Some(current.unwrap_or(0).saturating_mul(10).saturating_add(d));
+        } else if let Some(n) = current.take() {
+            nums.push(n);
+        }
+    }
+    if let Some(n) = current {
+        nums.push(n);
+    }
+    (nums, name.to_ascii_lowercase())
+}
+
+fn find_in_python_scripts_dir(
+    root: &Path,
+    bin_name: &str,
+    python_prefix_only: bool,
+) -> Option<PathBuf> {
+    if !root.is_dir() {
+        return None;
+    }
+    let mut subdirs: Vec<(String, PathBuf)> = fs::read_dir(root)
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !path.is_dir() {
+                return None;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if python_prefix_only && !name.to_ascii_lowercase().starts_with("python") {
+                return None;
+            }
+            Some((name, path))
+        })
+        .collect();
+
+    // Prefer newer Python installations deterministically (e.g. pythoncore-3.15-64 > 3.9, Python312 > Python39).
+    subdirs.sort_by_key(|(a, _)| std::cmp::Reverse(python_dir_sort_key(a)));
+
+    for (_, dir) in subdirs {
+        let cand = dir.join("Scripts").join(bin_name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
 fn resolve_downloader_binary(env_key: &str, name: &str, base_dir: &Path) -> String {
-    let bin_name = if cfg!(windows) {
+    let explicit_env = env::var(env_key).ok();
+    let local_app_data = env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let app_data = env::var_os("APPDATA").map(PathBuf::from);
+    let user_profile = if cfg!(windows) {
+        env::var_os("USERPROFILE").map(PathBuf::from)
+    } else {
+        env::var_os("HOME").map(PathBuf::from)
+    };
+    let program_files = env::var_os("ProgramFiles").map(PathBuf::from);
+
+    resolve_downloader_binary_with_roots(
+        explicit_env.as_deref(),
+        name,
+        base_dir,
+        |bin| which::which(bin).ok(),
+        local_app_data.as_deref(),
+        app_data.as_deref(),
+        user_profile.as_deref(),
+        program_files.as_deref(),
+        cfg!(windows),
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_downloader_binary_with_roots<F>(
+    explicit_env: Option<&str>,
+    name: &str,
+    base_dir: &Path,
+    which_fn: F,
+    local_app_data: Option<&Path>,
+    app_data: Option<&Path>,
+    user_profile: Option<&Path>,
+    program_files: Option<&Path>,
+    is_windows: bool,
+    include_system_defaults: bool,
+) -> String
+where
+    F: Fn(&str) -> Option<PathBuf>,
+{
+    let bin_name = if is_windows {
         format!("{name}.exe")
     } else {
         name.to_string()
     };
 
-    if let Ok(val) = env::var(env_key) {
+    if let Some(val) = explicit_env {
         let trimmed = val.trim();
-        if !trimmed.is_empty() && Path::new(trimmed).exists() {
-            return trimmed.to_string();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return p.to_string_lossy().into_owned();
+            }
+            if p.is_dir() {
+                let cand = p.join(&bin_name);
+                if cand.is_file() {
+                    return cand.to_string_lossy().into_owned();
+                }
+            }
         }
     }
 
-    if let Ok(found) = which::which(name) {
-        return found.to_string_lossy().into_owned();
+    if let Some(found) = which_fn(name) {
+        if found.is_file() {
+            return found.to_string_lossy().into_owned();
+        }
     }
 
-    let venv_rel = if cfg!(windows) {
-        PathBuf::from("venv").join("Scripts").join(&bin_name)
-    } else {
-        PathBuf::from("venv").join("bin").join(&bin_name)
-    };
-
+    let scripts_dir = if is_windows { "Scripts" } else { "bin" };
     let mut candidates = vec![
         base_dir.join("bin").join(&bin_name),
-        base_dir.join(&venv_rel),
+        base_dir.join("venv").join(scripts_dir).join(&bin_name),
+        base_dir.join(".venv").join(scripts_dir).join(&bin_name),
     ];
 
-    if cfg!(windows) {
-        if let Ok(local_app_data) = env::var("LOCALAPPDATA") {
+    if is_windows {
+        if let Some(lad) = local_app_data {
             candidates.push(
-                PathBuf::from(local_app_data)
-                    .join("Microsoft")
+                lad.join("Microsoft")
                     .join("WinGet")
                     .join("Links")
                     .join(&bin_name),
             );
+            candidates.push(lad.join("Python").join("bin").join(&bin_name));
         }
-        if let Ok(user_profile) = env::var("USERPROFILE") {
-            candidates.push(
-                PathBuf::from(user_profile)
-                    .join("scoop")
-                    .join("shims")
-                    .join(&bin_name),
-            );
+        if let Some(profile) = user_profile {
+            candidates.push(profile.join("scoop").join("shims").join(&bin_name));
+            candidates.push(profile.join(".local").join("bin").join(&bin_name));
         }
-        candidates.push(PathBuf::from(r"C:\ProgramData\chocolatey\bin").join(&bin_name));
+        if include_system_defaults {
+            candidates.push(PathBuf::from(r"C:\ProgramData\chocolatey\bin").join(&bin_name));
+        }
+    } else {
+        if let Some(home) = user_profile {
+            candidates.push(home.join(".local").join("bin").join(&bin_name));
+        }
+        if include_system_defaults {
+            candidates.push(PathBuf::from("/opt/homebrew/bin").join(&bin_name));
+            candidates.push(PathBuf::from("/usr/local/bin").join(&bin_name));
+        }
     }
 
     for cand in candidates {
-        if cand.exists() {
+        if cand.is_file() {
             return cand.to_string_lossy().into_owned();
+        }
+    }
+
+    if is_windows {
+        // Check standard Windows Python Scripts directories (Python Install Manager,
+        // official python.org per-user/all-users installers, and `pip install --user`).
+        if let Some(lad) = local_app_data {
+            if let Some(found) = find_in_python_scripts_dir(&lad.join("Python"), &bin_name, false) {
+                return found.to_string_lossy().into_owned();
+            }
+            if let Some(found) = find_in_python_scripts_dir(
+                &lad.join("Programs").join("Python"),
+                &bin_name,
+                false,
+            ) {
+                return found.to_string_lossy().into_owned();
+            }
+        }
+        if let Some(roaming) = app_data {
+            if let Some(found) =
+                find_in_python_scripts_dir(&roaming.join("Python"), &bin_name, false)
+            {
+                return found.to_string_lossy().into_owned();
+            }
+        }
+        if let Some(pf) = program_files {
+            if let Some(found) = find_in_python_scripts_dir(pf, &bin_name, true) {
+                return found.to_string_lossy().into_owned();
+            }
+        }
+
+        // Check sibling `Scripts` directory of any `python` / `python3` executable on PATH
+        // (covers custom installs, Conda, etc. when Python is on PATH but Scripts is not).
+        for py_cmd in ["python", "python3"] {
+            if let Some(py_exe) = which_fn(py_cmd) {
+                if let Some(py_dir) = py_exe.parent() {
+                    let cand = py_dir.join("Scripts").join(&bin_name);
+                    if cand.is_file() {
+                        return cand.to_string_lossy().into_owned();
+                    }
+                }
+            }
+        }
+
+        // Fallback to WinGet Packages directory (matches ffmpeg discovery).
+        if let Some(lad) = local_app_data {
+            let winget_pkgs = lad.join("Microsoft").join("WinGet").join("Packages");
+            if winget_pkgs.is_dir() {
+                if let Some(found) = find_file_recursive(&winget_pkgs, &bin_name, 4) {
+                    return found.to_string_lossy().into_owned();
+                }
+            }
         }
     }
 
@@ -547,5 +705,239 @@ mod tests {
         let preferred = dir.path().join("klangdeck.db");
         fs::write(&preferred, b"").unwrap();
         assert_eq!(resolve_database_path(dir.path()), preferred);
+    }
+
+    #[test]
+    fn resolve_downloader_binary_supports_explicit_file_and_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools_dir = dir.path().join("tools");
+        fs::create_dir_all(&tools_dir).unwrap();
+        let exe = tools_dir.join("yt-dlp.exe");
+        fs::write(&exe, b"").unwrap();
+
+        // Explicit file path
+        let found_file = resolve_downloader_binary_with_roots(
+            Some(exe.to_str().unwrap()),
+            "yt-dlp",
+            dir.path(),
+            |_| None,
+            None,
+            None,
+            None,
+            None,
+            true,
+            false,
+        );
+        assert_eq!(PathBuf::from(found_file), exe);
+
+        // Explicit directory path resolves to <dir>/yt-dlp.exe
+        let found_dir = resolve_downloader_binary_with_roots(
+            Some(tools_dir.to_str().unwrap()),
+            "yt-dlp",
+            dir.path(),
+            |_| None,
+            None,
+            None,
+            None,
+            None,
+            true,
+            false,
+        );
+        assert_eq!(PathBuf::from(found_dir), exe);
+    }
+
+    #[test]
+    fn resolve_downloader_binary_discovers_windows_python_install_manager_scripts() {
+        let dir = tempfile::tempdir().unwrap();
+        let lad = dir.path().join("LocalAppData");
+        let old_py = lad.join("Python").join("pythoncore-3.9-64").join("Scripts");
+        let new_py = lad.join("Python").join("pythoncore-3.15-64").join("Scripts");
+        fs::create_dir_all(&old_py).unwrap();
+        fs::create_dir_all(&new_py).unwrap();
+        fs::write(old_py.join("yt-dlp.exe"), b"").unwrap();
+        let expected = new_py.join("yt-dlp.exe");
+        fs::write(&expected, b"").unwrap();
+
+        let found = resolve_downloader_binary_with_roots(
+            None,
+            "yt-dlp",
+            dir.path(),
+            |_| None,
+            Some(&lad),
+            None,
+            None,
+            None,
+            true,
+            false,
+        );
+        assert_eq!(PathBuf::from(found), expected);
+    }
+
+    #[test]
+    fn resolve_downloader_binary_discovers_programs_python_roaming_and_winget_packages() {
+        let dir = tempfile::tempdir().unwrap();
+        let lad = dir.path().join("LocalAppData");
+        let roaming = dir.path().join("AppData");
+
+        // 1. WinGet Packages recursive fallback
+        let winget_bin = lad
+            .join("Microsoft")
+            .join("WinGet")
+            .join("Packages")
+            .join("yt-dlp.yt-dlp_Microsoft")
+            .join("yt-dlp.exe");
+        fs::create_dir_all(winget_bin.parent().unwrap()).unwrap();
+        fs::write(&winget_bin, b"").unwrap();
+
+        let found_winget = resolve_downloader_binary_with_roots(
+            None,
+            "yt-dlp",
+            dir.path(),
+            |_| None,
+            Some(&lad),
+            Some(&roaming),
+            None,
+            None,
+            true,
+            false,
+        );
+        assert_eq!(PathBuf::from(found_winget), winget_bin);
+
+        // 2. Roaming AppData\Python\Python312\Scripts takes priority over recursive WinGet scan
+        let roaming_bin = roaming
+            .join("Python")
+            .join("Python312")
+            .join("Scripts")
+            .join("yt-dlp.exe");
+        fs::create_dir_all(roaming_bin.parent().unwrap()).unwrap();
+        fs::write(&roaming_bin, b"").unwrap();
+
+        let found_roaming = resolve_downloader_binary_with_roots(
+            None,
+            "yt-dlp",
+            dir.path(),
+            |_| None,
+            Some(&lad),
+            Some(&roaming),
+            None,
+            None,
+            true,
+            false,
+        );
+        assert_eq!(PathBuf::from(found_roaming), roaming_bin);
+
+        // 3. LocalAppData\Programs\Python\Python312\Scripts prefers 312 over 39
+        let prog_old = lad
+            .join("Programs")
+            .join("Python")
+            .join("Python39")
+            .join("Scripts")
+            .join("yt-dlp.exe");
+        let prog_new = lad
+            .join("Programs")
+            .join("Python")
+            .join("Python312")
+            .join("Scripts")
+            .join("yt-dlp.exe");
+        fs::create_dir_all(prog_old.parent().unwrap()).unwrap();
+        fs::create_dir_all(prog_new.parent().unwrap()).unwrap();
+        fs::write(&prog_old, b"").unwrap();
+        fs::write(&prog_new, b"").unwrap();
+
+        let found_prog = resolve_downloader_binary_with_roots(
+            None,
+            "yt-dlp",
+            dir.path(),
+            |_| None,
+            Some(&lad),
+            Some(&roaming),
+            None,
+            None,
+            true,
+            false,
+        );
+        assert_eq!(PathBuf::from(found_prog), prog_new);
+    }
+
+    #[test]
+    fn resolve_downloader_binary_discovers_dot_venv_python_sibling_and_unix_local_bin() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Sibling Scripts dir of python on PATH
+        let custom_py_dir = dir.path().join("CustomPy");
+        let custom_scripts = custom_py_dir.join("Scripts");
+        fs::create_dir_all(&custom_scripts).unwrap();
+        let py_exe = custom_py_dir.join("python.exe");
+        let sibling_ytdlp = custom_scripts.join("yt-dlp.exe");
+        fs::write(&py_exe, b"").unwrap();
+        fs::write(&sibling_ytdlp, b"").unwrap();
+
+        let found_sibling = resolve_downloader_binary_with_roots(
+            None,
+            "yt-dlp",
+            dir.path(),
+            |bin| if bin == "python" { Some(py_exe.clone()) } else { None },
+            None,
+            None,
+            None,
+            None,
+            true,
+            false,
+        );
+        assert_eq!(PathBuf::from(found_sibling), sibling_ytdlp);
+
+        // Project-local .venv
+        let dot_venv_bin = dir.path().join(".venv").join("Scripts").join("yt-dlp.exe");
+        fs::create_dir_all(dot_venv_bin.parent().unwrap()).unwrap();
+        fs::write(&dot_venv_bin, b"").unwrap();
+
+        let found_venv = resolve_downloader_binary_with_roots(
+            None,
+            "yt-dlp",
+            dir.path(),
+            |_| None,
+            None,
+            None,
+            None,
+            None,
+            true,
+            false,
+        );
+        assert_eq!(PathBuf::from(found_venv), dot_venv_bin);
+
+        // Unix ~/.local/bin
+        let home = dir.path().join("home");
+        let unix_bin = home.join(".local").join("bin").join("yt-dlp");
+        fs::create_dir_all(unix_bin.parent().unwrap()).unwrap();
+        fs::write(&unix_bin, b"").unwrap();
+
+        let found_unix = resolve_downloader_binary_with_roots(
+            None,
+            "yt-dlp",
+            dir.path(),
+            |_| None,
+            None,
+            None,
+            Some(&home),
+            None,
+            false,
+            false,
+        );
+        assert_eq!(PathBuf::from(found_unix), unix_bin);
+
+        // Fallback to bare name when nothing exists
+        let missing = resolve_downloader_binary_with_roots(
+            None,
+            "spotdl",
+            dir.path(),
+            |_| None,
+            None,
+            None,
+            None,
+            None,
+            true,
+            false,
+        );
+        assert_eq!(missing, "spotdl");
     }
 }

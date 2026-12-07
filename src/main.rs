@@ -17,7 +17,7 @@ use clap::Parser;
 use std::fs;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::audio::mixer::MixerConfig;
 use crate::audio::player::AudioPlayer;
@@ -56,6 +56,16 @@ async fn main() -> anyhow::Result<()> {
 
     let web_port = args.port.unwrap_or(cfg.web_port);
     cfg.web_port = web_port;
+
+    info!(
+        "🔧 Media tools: ffmpeg='{}', yt-dlp='{}', spotdl='{}'",
+        cfg.ffmpeg_path, cfg.ytdlp_path, cfg.spotdl_path
+    );
+    if cfg.ytdlp_path == "yt-dlp" && which::which("yt-dlp").is_err() {
+        warn!(
+            "⚠️  yt-dlp was not found on PATH or standard install locations; YouTube search and downloads will fail until yt-dlp is installed or YTDLP_PATH is set in .env."
+        );
+    }
 
     // Ensure required directories exist
     fs::create_dir_all(&cfg.data_dir)?;

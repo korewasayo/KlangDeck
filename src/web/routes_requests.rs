@@ -683,7 +683,7 @@ async fn search_requests_preview(
         &state.config.ytdlp_path,
         &state.config.downloader_proxies,
         limit,
-        std::time::Duration::from_secs(15),
+        std::time::Duration::from_secs(25),
     )
     .await
     .map_err(ApiError::bad_gateway)?;
