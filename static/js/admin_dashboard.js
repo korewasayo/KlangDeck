@@ -302,14 +302,117 @@
         refreshQueueBtn.addEventListener('click', fetchQueue);
     }
 
+    // ---- Audio Quality & Mixer Settings ----
+    function updateDuckIndicator(duckingActive, duckGain) {
+        const el = document.getElementById('audio-duck-indicator');
+        if (!el) return;
+        if (duckingActive) {
+            const db = 20 * Math.log10(Math.max(duckGain || 0.01, 1e-4));
+            el.className = 'badge badge-pending';
+            el.textContent = `Ducking: Active (${db.toFixed(1)} dB)`;
+        } else {
+            el.className = 'badge badge-played';
+            el.textContent = 'Ducking: Idle';
+        }
+    }
+
+    async function fetchAudioSettings() {
+        try {
+            const cfg = await fetchAPI('/admin/api/audio/settings');
+            const loudnormEl = document.getElementById('audio-loudnorm');
+            const lufsEl = document.getElementById('audio-target-lufs');
+            const xfadeEl = document.getElementById('audio-crossfade');
+            const duckEl = document.getElementById('audio-auto-duck');
+            const duckDbEl = document.getElementById('audio-duck-db');
+            const djMixEl = document.getElementById('audio-dj-mix');
+
+            if (loudnormEl) loudnormEl.checked = Boolean(cfg.loudness_normalize);
+            if (lufsEl) lufsEl.value = String(cfg.loudness_target_lufs);
+            if (xfadeEl) xfadeEl.value = String(cfg.crossfade_secs);
+            if (duckEl) duckEl.checked = Boolean(cfg.auto_duck_enabled);
+            if (duckDbEl) duckDbEl.value = String(cfg.auto_duck_db);
+            if (djMixEl) djMixEl.checked = Boolean(cfg.dj_mix_into_music);
+            updateDuckIndicator(Boolean(cfg.ducking_active), cfg.duck_gain);
+        } catch (e) {
+            console.error('Failed to load audio settings', e);
+        }
+    }
+
+    const audioSettingsForm = document.getElementById('audio-settings-form');
+    if (audioSettingsForm) {
+        audioSettingsForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            try {
+                const payload = {
+                    loudness_normalize: document.getElementById('audio-loudnorm').checked,
+                    loudness_target_lufs: parseFloat(document.getElementById('audio-target-lufs').value),
+                    crossfade_secs: parseFloat(document.getElementById('audio-crossfade').value),
+                    auto_duck_enabled: document.getElementById('audio-auto-duck').checked,
+                    auto_duck_db: parseFloat(document.getElementById('audio-duck-db').value),
+                    dj_mix_into_music: document.getElementById('audio-dj-mix').checked
+                };
+                const saved = await fetchAPI('/admin/api/audio/settings', 'PATCH', payload);
+                updateDuckIndicator(Boolean(saved.ducking_active), saved.duck_gain);
+                showToast('Audio settings updated');
+            } catch (err) {
+                showToast(err.message, 'error');
+            }
+        });
+    }
+
     // ---- Audio Channels (VBAN) ----
+    function renderDiscoveredStreams(streams) {
+        const tbody = document.getElementById('discovered-tbody');
+        if (!tbody) return;
+        if (!streams || streams.length === 0) {
+            tbody.replaceChildren(createEmptyRow(5, 'No unrouted VBAN streams detected.'));
+            return;
+        }
+        const fragment = document.createDocumentFragment();
+        streams.forEach(s => {
+            const tr = document.createElement('tr');
+
+            const tdName = document.createElement('td');
+            tdName.style.fontWeight = '600';
+            tdName.textContent = s.stream_name || '-';
+
+            const tdSrc = document.createElement('td');
+            tdSrc.textContent = s.source_ip || '-';
+
+            const tdFmt = document.createElement('td');
+            const srKhz = s.sample_rate ? `${(s.sample_rate / 1000).toFixed(1)} kHz` : '-';
+            tdFmt.textContent = `${srKhz} / ${s.channels || 0}ch`;
+
+            const tdRate = document.createElement('td');
+            tdRate.textContent = `${Number(s.packets_per_sec || 0).toFixed(1)} pps`;
+
+            const tdAct = document.createElement('td');
+            tdAct.appendChild(
+                createButton('btn btn-primary btn-sm', 'Use in Form', {
+                    discoverFill: '1',
+                    sourceIp: s.source_ip || '',
+                    streamName: s.stream_name || ''
+                })
+            );
+
+            tr.append(tdName, tdSrc, tdFmt, tdRate, tdAct);
+            fragment.appendChild(tr);
+        });
+        tbody.replaceChildren(fragment);
+    }
+
     async function fetchChannels() {
         const tbody = document.getElementById('channels-tbody');
         if (!tbody) return;
         try {
-            const data = await fetchAPI('/api/vban/status');
+            const [data, discovered] = await Promise.all([
+                fetchAPI('/api/vban/status'),
+                fetchAPI('/api/vban/discovered').catch(() => [])
+            ]);
+            renderDiscoveredStreams(discovered);
+
             if (!data || data.length === 0) {
-                tbody.replaceChildren(createEmptyRow(5, 'No routes configured.'));
+                tbody.replaceChildren(createEmptyRow(7, 'No routes configured.'));
                 return;
             }
 
@@ -318,13 +421,86 @@
                 const tr = document.createElement('tr');
 
                 const tdStream = document.createElement('td');
-                tdStream.textContent = item.stream_name || '-';
+                const renameSuffix = item.new_name && item.new_name !== item.stream_name
+                    ? ` → ${item.new_name}`
+                    : '';
+                tdStream.textContent = `${item.stream_name || '-'}${renameSuffix}`;
 
                 const tdSrc = document.createElement('td');
                 tdSrc.textContent = item.source_ip || '-';
 
                 const tdDst = document.createElement('td');
                 tdDst.textContent = item.dest_ip || '-';
+
+                const tdStats = document.createElement('td');
+                const onlineBadge = document.createElement('span');
+                onlineBadge.className = `badge ${item.online ? 'badge-playing' : 'badge-played'}`;
+                onlineBadge.textContent = item.online ? 'ONLINE' : 'IDLE';
+                tdStats.appendChild(onlineBadge);
+
+                const statsLine = document.createElement('div');
+                statsLine.style.fontSize = '0.8em';
+                statsLine.style.color = 'var(--text-secondary)';
+                statsLine.style.marginTop = '4px';
+                const srText = item.sample_rate ? `${(item.sample_rate / 1000).toFixed(1)}kHz` : '-';
+                statsLine.textContent = `${Number(item.packets_per_sec || 0).toFixed(0)} pps · ${srText}`;
+                tdStats.appendChild(statsLine);
+
+                const meterBg = document.createElement('div');
+                meterBg.style.height = '4px';
+                meterBg.style.width = '90px';
+                meterBg.style.marginTop = '4px';
+                meterBg.style.background = 'rgba(255,255,255,0.12)';
+                meterBg.style.borderRadius = '2px';
+                meterBg.style.overflow = 'hidden';
+                const meterFill = document.createElement('div');
+                const rmsDb = typeof item.rms_db === 'number' ? item.rms_db : -120;
+                const meterPct = item.online ? Math.max(0, Math.min(100, ((rmsDb + 60) / 60) * 100)) : 0;
+                meterFill.style.height = '100%';
+                meterFill.style.width = `${meterPct}%`;
+                meterFill.style.background = meterPct > 85 ? 'var(--accent-red)' : 'var(--accent-green)';
+                meterBg.appendChild(meterFill);
+                tdStats.appendChild(meterBg);
+
+                const routeData = {
+                    sourceIp: item.source_ip,
+                    streamName: item.stream_name,
+                    destIp: item.dest_ip
+                };
+
+                const tdGain = document.createElement('td');
+                const gainWrap = document.createElement('div');
+                gainWrap.style.display = 'flex';
+                gainWrap.style.alignItems = 'center';
+                gainWrap.style.gap = '6px';
+                const gainPct = Math.round((typeof item.gain === 'number' ? item.gain : 1.0) * 100);
+                const slider = document.createElement('input');
+                slider.type = 'range';
+                slider.min = '0';
+                slider.max = '200';
+                slider.step = '5';
+                slider.value = String(gainPct);
+                slider.style.width = '80px';
+                slider.dataset.routeGain = '1';
+                slider.dataset.sourceIp = item.source_ip;
+                slider.dataset.streamName = item.stream_name;
+                slider.dataset.destIp = item.dest_ip;
+
+                const gainLabel = document.createElement('span');
+                gainLabel.style.fontSize = '0.8em';
+                gainLabel.style.minWidth = '38px';
+                gainLabel.textContent = `${gainPct}%`;
+
+                const isMuted = Boolean(item.muted);
+                const muteBtn = createButton(
+                    `btn ${isMuted ? 'btn-danger' : 'btn-secondary'} btn-sm`,
+                    isMuted ? '🔇' : '🔊',
+                    { ...routeData, routeAction: 'mute', muted: isMuted ? '1' : '0' }
+                );
+                muteBtn.title = isMuted ? 'Unmute route' : 'Mute route';
+
+                gainWrap.append(slider, gainLabel, muteBtn);
+                tdGain.appendChild(gainWrap);
 
                 const tdStatus = document.createElement('td');
                 const badge = document.createElement('span');
@@ -335,11 +511,6 @@
                 const tdActions = document.createElement('td');
                 tdActions.style.display = 'flex';
                 tdActions.style.gap = '6px';
-                const routeData = {
-                    sourceIp: item.source_ip,
-                    streamName: item.stream_name,
-                    destIp: item.dest_ip
-                };
                 tdActions.appendChild(
                     createButton('btn btn-secondary btn-sm', 'Toggle', { ...routeData, routeAction: 'toggle' })
                 );
@@ -347,13 +518,26 @@
                     createButton('btn btn-danger btn-sm', '🗑️', { ...routeData, routeAction: 'delete' })
                 );
 
-                tr.append(tdStream, tdSrc, tdDst, tdStatus, tdActions);
+                tr.append(tdStream, tdSrc, tdDst, tdStats, tdGain, tdStatus, tdActions);
                 fragment.appendChild(tr);
             });
 
             tbody.replaceChildren(fragment);
         } catch (e) {
-            tbody.replaceChildren(createEmptyRow(5, 'Failed to load channels'));
+            tbody.replaceChildren(createEmptyRow(7, 'Failed to load channels'));
+        }
+    }
+
+    async function updateRouteGain(sourceIp, streamName, destIp, payload) {
+        try {
+            await fetchAPI(
+                `/api/vban/route/${encodeURIComponent(sourceIp)}/${encodeURIComponent(streamName)}/${encodeURIComponent(destIp)}/gain`,
+                'PATCH',
+                payload
+            );
+            fetchChannels();
+        } catch (e) {
+            showToast(e.message, 'error');
         }
     }
 
@@ -389,13 +573,48 @@
         channelsTbody.addEventListener('click', (e) => {
             const btn = e.target.closest('[data-route-action]');
             if (!btn) return;
-            const { routeAction, sourceIp, streamName, destIp } = btn.dataset;
+            const { routeAction, sourceIp, streamName, destIp, muted } = btn.dataset;
             if (routeAction === 'toggle') {
                 toggleRoute(sourceIp, streamName, destIp);
             } else if (routeAction === 'delete') {
                 deleteRoute(sourceIp, streamName, destIp);
+            } else if (routeAction === 'mute') {
+                updateRouteGain(sourceIp, streamName, destIp, { muted: muted !== '1' });
             }
         });
+        channelsTbody.addEventListener('input', (e) => {
+            const slider = e.target.closest('[data-route-gain]');
+            if (!slider) return;
+            const label = slider.nextElementSibling;
+            if (label) label.textContent = `${slider.value}%`;
+        });
+        channelsTbody.addEventListener('change', (e) => {
+            const slider = e.target.closest('[data-route-gain]');
+            if (!slider) return;
+            const { sourceIp, streamName, destIp } = slider.dataset;
+            const gain = parseFloat(slider.value) / 100.0;
+            updateRouteGain(sourceIp, streamName, destIp, { gain });
+        });
+    }
+
+    const discoveredTbody = document.getElementById('discovered-tbody');
+    if (discoveredTbody) {
+        discoveredTbody.addEventListener('click', (e) => {
+            const btn = e.target.closest('[data-discover-fill]');
+            if (!btn) return;
+            const streamInput = document.getElementById('route_stream');
+            const srcInput = document.getElementById('route_src_ip');
+            const dstInput = document.getElementById('route_dest_ip');
+            if (streamInput) streamInput.value = btn.dataset.streamName || '';
+            if (srcInput) srcInput.value = btn.dataset.sourceIp || '';
+            if (dstInput) dstInput.focus();
+            showToast(`Loaded discovered stream "${btn.dataset.streamName}" into route form`);
+        });
+    }
+
+    const refreshChannelsBtn = document.getElementById('btn-refresh-channels');
+    if (refreshChannelsBtn) {
+        refreshChannelsBtn.addEventListener('click', fetchChannels);
     }
 
     // ---- Access Links ----
@@ -893,6 +1112,9 @@
                 }
                 _monitorAudio.volume = res.volume;
             }
+            if (typeof res.ducking_active === 'boolean') {
+                updateDuckIndicator(res.ducking_active, res.duck_gain);
+            }
 
             if (_wasPlaying && !res.is_playing && _playerCurrentId) {
                 // Server-side station owns auto-advance; simply refresh the UI queue state.
@@ -1174,6 +1396,13 @@
 
     // Init
     fetchQueue();
+    fetchAudioSettings();
+    setInterval(() => {
+        const activePane = document.querySelector('.tab-pane.active');
+        if (activePane && activePane.id === 'tab-channels') {
+            fetchChannels();
+        }
+    }, 3000);
     setInterval(() => {
         if (!eventSource || eventSource.readyState !== EventSource.OPEN) {
             const activePane = document.querySelector('.tab-pane.active');

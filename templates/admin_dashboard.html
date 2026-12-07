@@ -182,6 +182,36 @@
                 <h3>Manage Music Queue</h3>
                 <button type="button" id="btn-refresh-queue" class="btn btn-secondary btn-sm">Refresh</button>
             </div>
+            <div class="card" style="background-color: var(--bg-element); margin-bottom: 16px; padding: 14px;">
+                <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:10px; gap:8px; flex-wrap:wrap;">
+                    <h4 style="margin:0;">Audio Quality &amp; Mixer</h4>
+                    <span id="audio-duck-indicator" class="badge badge-played">Ducking: Idle</span>
+                </div>
+                <form id="audio-settings-form" class="flex-row" style="align-items: flex-end; flex-wrap: wrap; gap: 14px;">
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label><input type="checkbox" id="audio-loudnorm" checked> Loudness Norm</label>
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label for="audio-target-lufs">Target (LUFS)</label>
+                        <input type="number" id="audio-target-lufs" class="form-control" value="-14" min="-30" max="-5" step="0.5" style="width: 90px;">
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label for="audio-crossfade">Crossfade (s)</label>
+                        <input type="number" id="audio-crossfade" class="form-control" value="2" min="0" max="10" step="0.5" style="width: 85px;">
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label><input type="checkbox" id="audio-auto-duck" checked> DJ Auto-Duck</label>
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label for="audio-duck-db">Duck (dB)</label>
+                        <input type="number" id="audio-duck-db" class="form-control" value="-12" min="-30" max="0" step="1" style="width: 85px;">
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label><input type="checkbox" id="audio-dj-mix"> Mix DJ into Music</label>
+                    </div>
+                    <button type="submit" class="btn btn-primary btn-sm">Save Audio</button>
+                </form>
+            </div>
             <div class="table-responsive">
                 <table class="table" id="queue-table">
                     <thead>
@@ -231,6 +261,10 @@
                 </form>
             </div>
             
+            <div class="card-header" style="border:none; padding-left:0; padding-right:0;">
+                <h4 style="margin:0;">Configured Routes</h4>
+                <button type="button" id="btn-refresh-channels" class="btn btn-secondary btn-sm">Refresh</button>
+            </div>
             <div class="table-responsive">
                 <table class="table">
                     <thead>
@@ -238,14 +272,36 @@
                             <th>Stream Name</th>
                             <th>Source</th>
                             <th>Destination</th>
+                            <th>Live Stats</th>
+                            <th>Gain / Mute</th>
                             <th>Status</th>
                             <th>Actions</th>
                         </tr>
                     </thead>
                     <tbody id="channels-tbody">
-                        <tr><td colspan="5" class="text-center">Loading...</td></tr>
+                        <tr><td colspan="7" class="text-center">Loading...</td></tr>
                     </tbody>
                 </table>
+            </div>
+
+            <div class="card" style="background-color: var(--bg-element); margin-top: 20px;">
+                <h4>Discovered Unrouted VBAN Streams</h4>
+                <div class="table-responsive">
+                    <table class="table">
+                        <thead>
+                            <tr>
+                                <th>Stream Name</th>
+                                <th>Source IP</th>
+                                <th>Format</th>
+                                <th>Rate</th>
+                                <th>Action</th>
+                            </tr>
+                        </thead>
+                        <tbody id="discovered-tbody">
+                            <tr><td colspan="5" class="text-center">No unrouted VBAN streams detected.</td></tr>
+                        </tbody>
+                    </table>
+                </div>
             </div>
         </div>
 
