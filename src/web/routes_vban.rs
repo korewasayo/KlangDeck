@@ -6,7 +6,7 @@ use axum::{
     extract::{ConnectInfo, Form, Path, State},
     http::{header, HeaderMap},
     response::Redirect,
-    routing::{delete, get, post},
+    routing::{delete, get, patch, post},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -16,15 +16,20 @@ use std::sync::Arc;
 
 use crate::database::models::add_audit_log;
 use crate::security::client_ip::get_client_ip;
-use crate::vban_engine::RouteError;
+use crate::vban_engine::{DiscoveredStream, RouteError};
 use crate::web::app::{peer_ip_from_opt, ApiError, AppEvent, AppState};
 
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/vban/status", get(get_status))
+        .route("/api/vban/discovered", get(get_discovered))
         .route(
             "/api/vban/toggle/:source_ip/:stream_name/:dest_ip",
             post(toggle_route),
+        )
+        .route(
+            "/api/vban/route/:source_ip/:stream_name/:dest_ip/gain",
+            patch(update_route_gain),
         )
         .route(
             "/api/vban/delete/:source_ip/:stream_name/:dest_ip",
@@ -38,7 +43,21 @@ struct VbanRouteItem {
     source_ip: String,
     stream_name: String,
     dest_ip: String,
+    new_name: String,
     active: bool,
+    gain: f32,
+    muted: bool,
+    online: bool,
+    packets_per_sec: f64,
+    sample_rate: u32,
+    channels: u8,
+    rms_db: f32,
+}
+
+#[derive(Deserialize)]
+struct RouteGainPayload {
+    gain: Option<f32>,
+    muted: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -111,20 +130,90 @@ async fn get_status(
         .await?;
 
     let routes = state.vban.get_routes();
+    let stats_map = state.vban.get_route_stats();
     let mut result = Vec::new();
     for (key, dests) in routes {
         if let Some((source_ip, stream_name)) = key.rsplit_once("::") {
+            let stats = stats_map.get(&key);
             for dest in dests {
                 result.push(VbanRouteItem {
                     source_ip: source_ip.to_string(),
                     stream_name: stream_name.to_string(),
                     dest_ip: dest.dest_ip,
+                    new_name: dest.new_name,
                     active: dest.active,
+                    gain: dest.gain,
+                    muted: dest.muted,
+                    online: stats.is_some_and(|s| s.online),
+                    packets_per_sec: stats.map_or(0.0, |s| s.packets_per_sec),
+                    sample_rate: stats.map_or(0, |s| s.sample_rate),
+                    channels: stats.map_or(0, |s| s.channels),
+                    rms_db: stats.map_or(-120.0, |s| s.rms_db),
                 });
             }
         }
     }
     Ok(Json(result))
+}
+
+async fn get_discovered(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<DiscoveredStream>>, ApiError> {
+    state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "manage_channels")
+        .await?;
+    Ok(Json(state.vban.get_discovered_streams()))
+}
+
+async fn update_route_gain(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Path((source_ip, stream_name, dest_ip)): Path<(String, String, String)>,
+    Json(payload): Json<RouteGainPayload>,
+) -> Result<Json<Value>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let user = state
+        .require_permission(&headers, peer, "manage_channels")
+        .await?;
+
+    match state
+        .vban
+        .set_route_gain(&source_ip, &stream_name, &dest_ip, payload.gain, payload.muted)
+    {
+        Ok((gain, muted)) => {
+            let ip = get_client_ip(peer, &headers);
+            let ua = user_agent(&headers);
+            let detail = format!(
+                "Updated VBAN route gain {source_ip}::{stream_name} -> {dest_ip} (gain={gain:.2}, muted={muted})"
+            );
+            let path = format!("/api/vban/route/{source_ip}/{stream_name}/{dest_ip}/gain");
+            let _ = add_audit_log(
+                &state.db,
+                Some(user.id),
+                "vban_update_gain",
+                Some(&detail),
+                Some(&ip),
+                Some("administration"),
+                Some("PATCH"),
+                Some(&path),
+                ua.as_deref(),
+            )
+            .await;
+            state.emit_event(AppEvent::RoutesUpdated);
+            Ok(Json(json!({
+                "status": "success",
+                "gain": gain,
+                "muted": muted,
+            })))
+        }
+        Err(RouteError::NotFound) => Err(ApiError::not_found("Route not found")),
+        Err(RouteError::DuplicateDestination) => {
+            Err(ApiError::conflict("Destination IP already exists for this stream"))
+        }
+    }
 }
 
 async fn toggle_route(
@@ -383,6 +472,36 @@ mod tests {
             .unwrap();
         assert_eq!(toggle_res.status(), StatusCode::FORBIDDEN);
 
+        let disc_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/vban/discovered")
+                    .header(header::COOKIE, format!("session_token={guest_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disc_res.status(), StatusCode::FORBIDDEN);
+
+        let gain_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri("/api/vban/route/127.0.0.1/CableAS1/192.168.1.50/gain")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={guest_token}"))
+                    .body(Body::from(r#"{"gain":0.5}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gain_res.status(), StatusCode::FORBIDDEN);
+
         let delete_res = app
             .oneshot(
                 Request::builder()
@@ -486,6 +605,44 @@ mod tests {
             .unwrap();
         assert_eq!(toggle_ok.status(), StatusCode::OK);
 
+        // Gain & mute PATCH succeeds and clamps out-of-range gain to 2.0
+        let gain_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri("/api/vban/route/127.0.0.1/CableAS1/192.168.1.50/gain")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::from(r#"{"gain":5.0,"muted":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gain_ok.status(), StatusCode::OK);
+        let gain_body = axum::body::to_bytes(gain_ok.into_body(), 4096)
+            .await
+            .unwrap();
+        let gain_json: Value = serde_json::from_slice(&gain_body).unwrap();
+        assert_eq!(gain_json["gain"], 2.0);
+        assert_eq!(gain_json["muted"], true);
+
+        // Discovered streams endpoint works for admin
+        let disc_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/vban/discovered")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disc_ok.status(), StatusCode::OK);
+
         // Delete succeeds
         let delete_ok = app
             .oneshot(
@@ -502,7 +659,7 @@ mod tests {
             .unwrap();
         assert_eq!(delete_ok.status(), StatusCode::OK);
 
-        // All 3 mutations recorded in audit_log
+        // All 4 mutations recorded in audit_log
         let actions: Vec<String> = sqlx::query_scalar(
             "SELECT action FROM audit_log WHERE action LIKE 'vban_%' ORDER BY id ASC",
         )
@@ -511,7 +668,12 @@ mod tests {
         .unwrap();
         assert_eq!(
             actions,
-            vec!["vban_add_route", "vban_toggle_route", "vban_delete_route"]
+            vec![
+                "vban_add_route",
+                "vban_toggle_route",
+                "vban_update_gain",
+                "vban_delete_route"
+            ]
         );
     }
 }

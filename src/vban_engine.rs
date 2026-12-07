@@ -12,12 +12,25 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tracing::{error, info};
 
+use crate::audio::loudness::apply_linear_gain_s16le;
+use crate::audio::mixer::compute_pcm_rms_db;
+
 pub const VBAN_HEADER_LEN: usize = 28;
 pub const VBAN_MAGIC: &[u8; 4] = b"VBAN";
+pub const VBAN_PROTOCOL_MASK: u8 = 0xE0;
+pub const VBAN_PROTOCOL_AUDIO: u8 = 0x00;
+const VBAN_SR_MASK: u8 = 0x1F;
+const VBAN_DATATYPE_MASK: u8 = 0x07;
+const VBAN_DATATYPE_INT16: u8 = 0x01;
 const SOCKET_BUF_BYTES: usize = 1024 * 1024;
+const ROUTE_ONLINE_WINDOW: Duration = Duration::from_secs(3);
+const DISCOVERY_STALE_WINDOW: Duration = Duration::from_secs(60);
+const MAX_TRACKED_STREAMS: usize = 64;
+pub const MAX_ROUTE_GAIN: f32 = 2.0;
 
 /// Official VBAN protocol sample-rate table (`VBAN_SRList`, indices 0..=20).
 pub const VBAN_SR_LIST: [u32; 21] = [
@@ -33,11 +46,57 @@ pub fn sample_rate_to_vban_sr(sample_rate: u32) -> Option<u8> {
         .map(|idx| idx as u8)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+fn default_route_gain() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RouteDestination {
     pub dest_ip: String,
     pub new_name: String,
     pub active: bool,
+    #[serde(default = "default_route_gain")]
+    pub gain: f32,
+    #[serde(default)]
+    pub muted: bool,
+}
+
+#[derive(Debug, Clone)]
+struct StreamTelemetry {
+    source_ip: String,
+    stream_name: String,
+    packets_total: u64,
+    bytes_total: u64,
+    window_start: Instant,
+    window_packets: u64,
+    packets_per_sec: f64,
+    sample_rate: u32,
+    channels: u8,
+    rms_db: f32,
+    last_seen: Instant,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StreamStatsSnapshot {
+    pub online: bool,
+    pub packets_total: u64,
+    pub bytes_total: u64,
+    pub packets_per_sec: f64,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub rms_db: f32,
+    pub last_seen_secs_ago: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiscoveredStream {
+    pub source_ip: String,
+    pub stream_name: String,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub packets_per_sec: f64,
+    pub rms_db: f32,
+    pub last_seen_secs_ago: f64,
 }
 
 pub type RouteMap = HashMap<String, Vec<RouteDestination>>;
@@ -53,6 +112,7 @@ pub enum RouteError {
 #[derive(Debug, Clone)]
 pub struct VbanEngine {
     routes: Arc<RwLock<RouteMap>>,
+    telemetry: Arc<RwLock<HashMap<String, StreamTelemetry>>>,
     version: Arc<AtomicU64>,
     config_file: PathBuf,
 }
@@ -62,6 +122,7 @@ impl VbanEngine {
     pub fn new(config_file: impl Into<PathBuf>) -> Self {
         let engine = Self {
             routes: Arc::new(RwLock::new(HashMap::new())),
+            telemetry: Arc::new(RwLock::new(HashMap::new())),
             version: Arc::new(AtomicU64::new(1)),
             config_file: config_file.into(),
         };
@@ -162,10 +223,194 @@ impl VbanEngine {
             dest_ip: dest_ip.to_string(),
             new_name: new_name.to_string(),
             active: true,
+            gain: 1.0,
+            muted: false,
         });
         save_config_nolock(&self.config_file, &guard);
         self.version.fetch_add(1, Ordering::Release);
         Ok(())
+    }
+
+    pub fn set_route_gain(
+        &self,
+        source_ip: &str,
+        stream_name: &str,
+        dest_ip: &str,
+        gain: Option<f32>,
+        muted: Option<bool>,
+    ) -> Result<(f32, bool), RouteError> {
+        let route_key = make_route_key(source_ip, stream_name);
+        let mut guard = self.routes.write().expect("route lock poisoned");
+        if let Some(destinations) = guard.get_mut(&route_key) {
+            for dest in destinations.iter_mut() {
+                if dest.dest_ip == dest_ip {
+                    if let Some(g) = gain {
+                        if g.is_finite() {
+                            dest.gain = g.clamp(0.0, MAX_ROUTE_GAIN);
+                        }
+                    }
+                    if let Some(m) = muted {
+                        dest.muted = m;
+                    }
+                    let result = (dest.gain, dest.muted);
+                    save_config_nolock(&self.config_file, &guard);
+                    self.version.fetch_add(1, Ordering::Release);
+                    return Ok(result);
+                }
+            }
+        }
+        Err(RouteError::NotFound)
+    }
+
+    /// Snapshot live telemetry for all observed source streams (keyed by `source_ip::stream_name`).
+    pub fn get_route_stats(&self) -> HashMap<String, StreamStatsSnapshot> {
+        let now = Instant::now();
+        let guard = self.telemetry.read().expect("telemetry lock poisoned");
+        guard
+            .iter()
+            .map(|(key, entry)| {
+                let age = now.saturating_duration_since(entry.last_seen);
+                let online = age <= ROUTE_ONLINE_WINDOW;
+                let pps = if online {
+                    let win_secs = now
+                        .saturating_duration_since(entry.window_start)
+                        .as_secs_f64();
+                    if entry.packets_per_sec > 0.0 {
+                        entry.packets_per_sec
+                    } else if win_secs > 0.05 {
+                        entry.window_packets as f64 / win_secs
+                    } else {
+                        entry.window_packets as f64
+                    }
+                } else {
+                    0.0
+                };
+                (
+                    key.clone(),
+                    StreamStatsSnapshot {
+                        online,
+                        packets_total: entry.packets_total,
+                        bytes_total: entry.bytes_total,
+                        packets_per_sec: (pps * 10.0).round() / 10.0,
+                        sample_rate: entry.sample_rate,
+                        channels: entry.channels,
+                        rms_db: if online { entry.rms_db } else { -120.0 },
+                        last_seen_secs_ago: (age.as_secs_f64() * 10.0).round() / 10.0,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Return recently received VBAN audio streams that do not yet have a configured route.
+    pub fn get_discovered_streams(&self) -> Vec<DiscoveredStream> {
+        let now = Instant::now();
+        let configured_keys: std::collections::HashSet<String> = self
+            .routes
+            .read()
+            .expect("route lock poisoned")
+            .keys()
+            .cloned()
+            .collect();
+        let guard = self.telemetry.read().expect("telemetry lock poisoned");
+
+        let mut list: Vec<DiscoveredStream> = guard
+            .iter()
+            .filter(|(key, entry)| {
+                !configured_keys.contains(*key)
+                    && now.saturating_duration_since(entry.last_seen) <= DISCOVERY_STALE_WINDOW
+            })
+            .map(|(_, entry)| {
+                let age = now.saturating_duration_since(entry.last_seen);
+                let online = age <= ROUTE_ONLINE_WINDOW;
+                let pps = if online {
+                    if entry.packets_per_sec > 0.0 {
+                        entry.packets_per_sec
+                    } else {
+                        entry.window_packets as f64
+                    }
+                } else {
+                    0.0
+                };
+                DiscoveredStream {
+                    source_ip: entry.source_ip.clone(),
+                    stream_name: entry.stream_name.clone(),
+                    sample_rate: entry.sample_rate,
+                    channels: entry.channels,
+                    packets_per_sec: (pps * 10.0).round() / 10.0,
+                    rms_db: if online { entry.rms_db } else { -120.0 },
+                    last_seen_secs_ago: (age.as_secs_f64() * 10.0).round() / 10.0,
+                }
+            })
+            .collect();
+
+        list.sort_by(|a, b| {
+            a.source_ip
+                .cmp(&b.source_ip)
+                .then_with(|| a.stream_name.cmp(&b.stream_name))
+        });
+        list
+    }
+
+    fn record_audio_telemetry(&self, source_ip: IpAddr, stream_name: &str, raw_packet: &[u8]) {
+        if raw_packet.len() < VBAN_HEADER_LEN {
+            return;
+        }
+        if (raw_packet[4] & VBAN_PROTOCOL_MASK) != VBAN_PROTOCOL_AUDIO {
+            return;
+        }
+
+        let sr_idx = (raw_packet[4] & VBAN_SR_MASK) as usize;
+        let sample_rate = VBAN_SR_LIST.get(sr_idx).copied().unwrap_or(0);
+        let channels = raw_packet[6].saturating_add(1);
+        let is_s16le = (raw_packet[7] & VBAN_DATATYPE_MASK) == VBAN_DATATYPE_INT16;
+        let rms_db = if is_s16le && raw_packet.len() > VBAN_HEADER_LEN {
+            compute_pcm_rms_db(&raw_packet[VBAN_HEADER_LEN..])
+        } else {
+            -120.0
+        };
+
+        let src_str = source_ip.to_string();
+        let route_key = make_route_key(&src_str, stream_name);
+        let now = Instant::now();
+        let mut guard = self.telemetry.write().expect("telemetry lock poisoned");
+
+        if !guard.contains_key(&route_key) && guard.len() >= MAX_TRACKED_STREAMS {
+            guard.retain(|_, v| now.saturating_duration_since(v.last_seen) <= DISCOVERY_STALE_WINDOW);
+            if guard.len() >= MAX_TRACKED_STREAMS {
+                return;
+            }
+        }
+
+        let entry = guard.entry(route_key).or_insert_with(|| StreamTelemetry {
+            source_ip: src_str,
+            stream_name: stream_name.to_string(),
+            packets_total: 0,
+            bytes_total: 0,
+            window_start: now,
+            window_packets: 0,
+            packets_per_sec: 0.0,
+            sample_rate,
+            channels,
+            rms_db,
+            last_seen: now,
+        });
+
+        entry.packets_total = entry.packets_total.saturating_add(1);
+        entry.bytes_total = entry.bytes_total.saturating_add(raw_packet.len() as u64);
+        entry.sample_rate = sample_rate;
+        entry.channels = channels;
+        entry.rms_db = entry.rms_db * 0.6 + rms_db * 0.4;
+        entry.last_seen = now;
+
+        let win_elapsed = now.saturating_duration_since(entry.window_start);
+        if win_elapsed >= Duration::from_secs(1) {
+            entry.packets_per_sec = entry.window_packets as f64 / win_elapsed.as_secs_f64();
+            entry.window_start = now;
+            entry.window_packets = 1;
+        } else {
+            entry.window_packets += 1;
+        }
     }
 
     /// Blocking UDP forwarding loop. Intended to run on a dedicated OS/blocking thread.
@@ -233,6 +478,7 @@ impl VbanEngine {
         }
 
         let original_name = extract_stream_name(&raw_packet[8..24]);
+        self.record_audio_telemetry(source_ip, &original_name, raw_packet);
         let route_key = make_route_key(&source_ip.to_string(), &original_name);
 
         let destinations = {
@@ -241,9 +487,13 @@ impl VbanEngine {
         };
 
         if let Some(dests) = destinations {
+            let is_audio_s16le = (raw_packet[4] & VBAN_PROTOCOL_MASK) == VBAN_PROTOCOL_AUDIO
+                && (raw_packet[7] & VBAN_DATATYPE_MASK) == VBAN_DATATYPE_INT16
+                && raw_packet.len() > VBAN_HEADER_LEN;
             let mut packet = raw_packet.to_vec();
+            let mut payload_modified = false;
             for dest in dests {
-                if !dest.active {
+                if !dest.active || dest.muted {
                     continue;
                 }
                 let Ok(dest_ip) = dest.dest_ip.parse::<IpAddr>() else {
@@ -251,6 +501,14 @@ impl VbanEngine {
                 };
                 if would_hit_own_socket(bind_ip, listen_port, dest_ip, dest_port, local_ip_cache) {
                     continue;
+                }
+                if payload_modified {
+                    packet[VBAN_HEADER_LEN..].copy_from_slice(&raw_packet[VBAN_HEADER_LEN..]);
+                    payload_modified = false;
+                }
+                if is_audio_s16le && (dest.gain - 1.0).abs() > f32::EPSILON {
+                    apply_linear_gain_s16le(&mut packet[VBAN_HEADER_LEN..], dest.gain);
+                    payload_modified = true;
                 }
                 rewrite_stream_name(&mut packet, &dest.new_name);
                 let _ = sock.send_to(&packet, SocketAddr::new(dest_ip, dest_port));
@@ -519,5 +777,103 @@ mod tests {
             6980,
             &mut cache,
         ));
+    }
+
+    #[test]
+    fn tracks_route_stats_discovers_unrouted_streams_and_applies_gain_and_mute() {
+        let dir = tempdir().unwrap();
+        let cfg_path = dir.path().join("vban_config.json");
+        // Verify legacy JSON without `gain`/`muted` fields loads with defaults (1.0 / false)
+        fs::write(
+            &cfg_path,
+            r#"{"127.0.0.1::MusicIn":[{"dest_ip":"127.0.0.1","new_name":"OutA","active":true}]}"#,
+        )
+        .unwrap();
+
+        let engine = VbanEngine::new(&cfg_path);
+        let routes = engine.get_routes();
+        let dest = &routes["127.0.0.1::MusicIn"][0];
+        assert_eq!(dest.gain, 1.0);
+        assert!(!dest.muted);
+
+        // Set gain = 0.5x on MusicIn -> OutA
+        let (gain, muted) = engine
+            .set_route_gain("127.0.0.1", "MusicIn", "127.0.0.1", Some(0.5), Some(false))
+            .unwrap();
+        assert_eq!(gain, 0.5);
+        assert!(!muted);
+
+        let router_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let listen_port = router_sock.local_addr().unwrap().port();
+        let dest_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        dest_sock
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let dest_port = dest_sock.local_addr().unwrap().port();
+
+        // Build stereo s16le audio packet with constant sample 10000
+        let mut pkt = build_vban_header(3, 3, 1, 1, "MusicIn", 1).to_vec();
+        for _ in 0..8 {
+            pkt.extend_from_slice(&10_000i16.to_le_bytes());
+        }
+
+        let mut cache = HashMap::new();
+        let src = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), listen_port.wrapping_add(1));
+        engine.forward_datagram(
+            &router_sock,
+            &pkt,
+            src,
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            listen_port,
+            dest_port,
+            &mut cache,
+        );
+
+        let mut recv_buf = [0u8; 128];
+        let (n, _) = dest_sock.recv_from(&mut recv_buf).unwrap();
+        assert_eq!(n, pkt.len());
+        let sample = i16::from_le_bytes([recv_buf[VBAN_HEADER_LEN], recv_buf[VBAN_HEADER_LEN + 1]]);
+        assert_eq!(sample, 5_000, "expected 0.5x gain scaling from 10000 to 5000");
+
+        // Route stats reflect online status, 48 kHz, 2 ch, and non-silent RMS
+        let stats = engine.get_route_stats();
+        let s = stats.get("127.0.0.1::MusicIn").expect("stats recorded");
+        assert!(s.online);
+        assert_eq!(s.packets_total, 1);
+        assert_eq!(s.sample_rate, 48_000);
+        assert_eq!(s.channels, 2);
+        assert!(s.rms_db > -20.0);
+
+        // Muting suppresses forwarding completely
+        engine
+            .set_route_gain("127.0.0.1", "MusicIn", "127.0.0.1", None, Some(true))
+            .unwrap();
+        engine.forward_datagram(
+            &router_sock,
+            &pkt,
+            src,
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            listen_port,
+            dest_port,
+            &mut cache,
+        );
+        assert!(dest_sock.recv_from(&mut recv_buf).is_err());
+
+        // An unrouted VBAN audio stream appears in get_discovered_streams()
+        let mut unrouted = build_vban_header(16, 3, 1, 1, "GuestMic", 1).to_vec();
+        unrouted.extend_from_slice(&[0u8; 16]);
+        engine.forward_datagram(
+            &router_sock,
+            &unrouted,
+            src,
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            listen_port,
+            dest_port,
+            &mut cache,
+        );
+        let discovered = engine.get_discovered_streams();
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].stream_name, "GuestMic");
+        assert_eq!(discovered[0].sample_rate, 44_100);
     }
 }
