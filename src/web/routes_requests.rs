@@ -50,6 +50,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/requests/submit", post(submit_request))
         .route("/api/requests/upload", post(upload_request))
         .route("/api/requests/queue", get(get_queue))
+        .route("/api/requests/:request_id/vote", post(toggle_vote))
         .route("/admin/api/requests", get(admin_get_requests))
         .route("/admin/api/requests/:request_id/approve", post(approve_request))
         .route("/admin/api/requests/:request_id/reject", post(reject_request))
@@ -149,6 +150,8 @@ struct QueueItem {
     created_at: String,
     is_looping: i64,
     thumbnail_url: Option<String>,
+    vote_count: i64,
+    user_voted: bool,
 }
 
 #[derive(Serialize, FromRow)]
@@ -166,6 +169,7 @@ struct AdminRequestItem {
     source_url: Option<String>,
     requested_by: Option<String>,
     loudness_lufs: Option<f64>,
+    vote_count: i64,
 }
 
 #[derive(FromRow)]
@@ -628,19 +632,73 @@ async fn get_queue(
 
     let rows: Vec<QueueItem> = if has_permission(&user.role, "manage_requests") {
         sqlx::query_as(
-            "SELECT id, title, artist, duration_seconds, status, source_type, created_at, is_looping, thumbnail_url \
-             FROM music_requests WHERE status IN ('pending', 'approved', 'playing') ORDER BY created_at ASC",
+            r#"WITH ranked AS (
+                   SELECT r.id, r.title, r.artist, r.duration_seconds, r.status, r.source_type,
+                          r.created_at, r.is_looping, r.thumbnail_url,
+                          (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id) AS vote_count,
+                          EXISTS(SELECT 1 FROM request_votes v WHERE v.request_id = r.id AND v.user_id = ?) AS user_voted,
+                          CASE
+                              WHEN r.status = 'playing' THEN 0
+                              WHEN r.status = 'approved' THEN 1
+                              ELSE 2
+                          END AS status_group,
+                          CASE
+                              WHEN r.status = 'approved' THEN
+                                  (ROW_NUMBER() OVER (
+                                      PARTITION BY r.status, COALESCE(r.user_id, -r.id)
+                                      ORDER BY r.created_at ASC, r.id ASC
+                                  ) - 1)
+                              ELSE 0
+                          END AS user_slot
+                   FROM music_requests r
+                   WHERE r.status IN ('pending', 'approved', 'playing')
+               )
+               SELECT id, title, artist, duration_seconds, status, source_type, created_at,
+                      is_looping, thumbnail_url, vote_count, user_voted
+               FROM ranked
+               ORDER BY
+                   status_group ASC,
+                   CASE WHEN status_group = 1 THEN (vote_count - (user_slot * 2)) ELSE 0 END DESC,
+                   created_at ASC,
+                   id ASC"#,
         )
+        .bind(user.id)
         .fetch_all(&state.db)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?
     } else {
         sqlx::query_as(
-            "SELECT id, title, artist, duration_seconds, status, source_type, created_at, is_looping, thumbnail_url \
-             FROM music_requests \
-             WHERE status IN ('approved', 'playing') OR (status = 'pending' AND user_id = ?) \
-             ORDER BY created_at ASC",
+            r#"WITH ranked AS (
+                   SELECT r.id, r.title, r.artist, r.duration_seconds, r.status, r.source_type,
+                          r.created_at, r.is_looping, r.thumbnail_url,
+                          (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id) AS vote_count,
+                          EXISTS(SELECT 1 FROM request_votes v WHERE v.request_id = r.id AND v.user_id = ?) AS user_voted,
+                          CASE
+                              WHEN r.status = 'playing' THEN 0
+                              WHEN r.status = 'approved' THEN 1
+                              ELSE 2
+                          END AS status_group,
+                          CASE
+                              WHEN r.status = 'approved' THEN
+                                  (ROW_NUMBER() OVER (
+                                      PARTITION BY r.status, COALESCE(r.user_id, -r.id)
+                                      ORDER BY r.created_at ASC, r.id ASC
+                                  ) - 1)
+                              ELSE 0
+                          END AS user_slot
+                   FROM music_requests r
+                   WHERE r.status IN ('approved', 'playing') OR (r.status = 'pending' AND r.user_id = ?)
+               )
+               SELECT id, title, artist, duration_seconds, status, source_type, created_at,
+                      is_looping, thumbnail_url, vote_count, user_voted
+               FROM ranked
+               ORDER BY
+                   status_group ASC,
+                   CASE WHEN status_group = 1 THEN (vote_count - (user_slot * 2)) ELSE 0 END DESC,
+                   created_at ASC,
+                   id ASC"#,
         )
+        .bind(user.id)
         .bind(user.id)
         .fetch_all(&state.db)
         .await
@@ -648,6 +706,78 @@ async fn get_queue(
     };
 
     Ok(Json(rows))
+}
+
+async fn toggle_vote(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Path(request_id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let user = state
+        .require_permission(&headers, peer, "view_queue")
+        .await?;
+    let ip = get_client_ip(peer, &headers);
+
+    if let Some(ban) = get_ban_status(&state.db, Some(user.id), Some(&ip))
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+    {
+        return Err(ApiError::forbidden(format!("Access blocked: {}", ban.reason)));
+    }
+
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM music_requests WHERE id = ?")
+            .bind(request_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let Some(status) = status else {
+        return Err(ApiError::not_found("Request not found"));
+    };
+    if status != "approved" {
+        return Err(ApiError::bad_request(
+            "Only approved queued tracks can be voted on.",
+        ));
+    }
+
+    let deleted = sqlx::query("DELETE FROM request_votes WHERE request_id = ? AND user_id = ?")
+        .bind(request_id)
+        .bind(user.id)
+        .execute(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .rows_affected();
+
+    let voted = if deleted > 0 {
+        false
+    } else {
+        sqlx::query("INSERT OR IGNORE INTO request_votes (request_id, user_id) VALUES (?, ?)")
+            .bind(request_id)
+            .bind(user.id)
+            .execute(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        true
+    };
+
+    let vote_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM request_votes WHERE request_id = ?")
+            .bind(request_id)
+            .fetch_one(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    state.emit_event(AppEvent::QueueUpdated);
+
+    Ok(Json(json!({
+        "status": "success",
+        "request_id": request_id,
+        "voted": voted,
+        "vote_count": vote_count,
+    })))
 }
 
 async fn admin_get_requests(
@@ -675,7 +805,8 @@ async fn admin_get_requests(
             let rows = sqlx::query_as(
                 "SELECT r.id, r.title, r.artist, r.status, r.source_type, r.created_at, r.mp3_path, \
                         r.duration_seconds, r.is_looping, r.thumbnail_url, r.source_url, \
-                        u.username as requested_by, r.loudness_lufs \
+                        u.username as requested_by, r.loudness_lufs, \
+                        (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id) AS vote_count \
                  FROM music_requests r LEFT JOIN users u ON r.user_id = u.id \
                  WHERE r.status = ? ORDER BY r.created_at ASC, r.id ASC LIMIT ? OFFSET ?",
             )
@@ -695,7 +826,8 @@ async fn admin_get_requests(
             let rows = sqlx::query_as(
                 "SELECT r.id, r.title, r.artist, r.status, r.source_type, r.created_at, r.mp3_path, \
                         r.duration_seconds, r.is_looping, r.thumbnail_url, r.source_url, \
-                        u.username as requested_by, r.loudness_lufs \
+                        u.username as requested_by, r.loudness_lufs, \
+                        (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id) AS vote_count \
                  FROM music_requests r LEFT JOIN users u ON r.user_id = u.id \
                  ORDER BY r.created_at ASC, r.id ASC LIMIT ? OFFSET ?",
             )
@@ -2246,5 +2378,158 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(banned.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn queue_upvotes_toggle_and_fair_ordering_prevents_hogging() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::load();
+        cfg.static_dir = dir.path().join("static");
+        cfg.templates_dir = dir.path().join("templates");
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+        seed_super_admin(&pool, "admin", "hash").await.unwrap();
+
+        let alice_id: i64 = sqlx::query_scalar(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('alice', '', 'guest', 1) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let bob_id: i64 = sqlx::query_scalar(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('bob', '', 'guest', 1) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let charlie_id: i64 = sqlx::query_scalar(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('charlie', '', 'guest', 1) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let alice_tok = generate_session_token(&pool, alice_id, "unknown", 30)
+            .await
+            .unwrap();
+        let bob_tok = generate_session_token(&pool, bob_id, "unknown", 30)
+            .await
+            .unwrap();
+
+        // Alice queues two tracks first, then Bob queues one, then Charlie queues one, plus a pending track
+        let a1 = sqlx::query("INSERT INTO music_requests (user_id, title, status, source_type) VALUES (?, 'Alice 1', 'approved', 'text_request')")
+            .bind(alice_id).execute(&pool).await.unwrap().last_insert_rowid();
+        let a2 = sqlx::query("INSERT INTO music_requests (user_id, title, status, source_type) VALUES (?, 'Alice 2', 'approved', 'text_request')")
+            .bind(alice_id).execute(&pool).await.unwrap().last_insert_rowid();
+        let b1 = sqlx::query("INSERT INTO music_requests (user_id, title, status, source_type) VALUES (?, 'Bob 1', 'approved', 'text_request')")
+            .bind(bob_id).execute(&pool).await.unwrap().last_insert_rowid();
+        let c1 = sqlx::query("INSERT INTO music_requests (user_id, title, status, source_type) VALUES (?, 'Charlie 1', 'approved', 'text_request')")
+            .bind(charlie_id).execute(&pool).await.unwrap().last_insert_rowid();
+        let pending_id = sqlx::query("INSERT INTO music_requests (user_id, title, status, source_type) VALUES (?, 'Unmoderated', 'pending', 'text_request')")
+            .bind(bob_id).execute(&pool).await.unwrap().last_insert_rowid();
+
+        let vban = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        let player = AudioPlayer::new(
+            Arc::clone(&vban),
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            6980,
+            vec![],
+        );
+        let state = Arc::new(AppState::new(cfg, pool, vban, player));
+        let app = create_application(state);
+
+        // Cannot vote on pending tracks
+        let bad_vote = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/requests/{pending_id}/vote"))
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::COOKIE, format!("session_token={bob_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_vote.status(), StatusCode::BAD_REQUEST);
+
+        // With 0 votes: fair ordering places Bob 1 and Charlie 1 ahead of Alice's 2nd track
+        let q1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/requests/queue")
+                    .header(header::COOKIE, format!("session_token={alice_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(q1.into_body(), 32 * 1024).await.unwrap();
+        let rows: Vec<Value> = serde_json::from_slice(&body).unwrap();
+        let ids: Vec<i64> = rows.iter().map(|r| r["id"].as_i64().unwrap()).collect();
+        assert_eq!(ids, vec![a1, b1, c1, a2]);
+
+        // Alice and Bob upvote Charlie 1 -> Charlie 1 jumps to the front (vote_count = 2)
+        for tok in [&alice_tok, &bob_tok] {
+            let v = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/api/requests/{c1}/vote"))
+                        .header(header::HOST, "localhost:8000")
+                        .header(header::ORIGIN, "http://localhost:8000")
+                        .header(header::COOKIE, format!("session_token={tok}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(v.status(), StatusCode::OK);
+        }
+
+        let q2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/requests/queue")
+                    .header(header::COOKIE, format!("session_token={alice_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(q2.into_body(), 32 * 1024).await.unwrap();
+        let rows: Vec<Value> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(rows[0]["id"], c1);
+        assert_eq!(rows[0]["vote_count"], 2);
+        assert_eq!(rows[0]["user_voted"], true);
+
+        // Calling vote again toggles Alice's vote back off (vote_count = 1)
+        let toggle_off = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/requests/{c1}/vote"))
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::COOKIE, format!("session_token={alice_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(toggle_off.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(toggle_off.into_body(), 4096)
+            .await
+            .unwrap();
+        let resp: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(resp["voted"], false);
+        assert_eq!(resp["vote_count"], 1);
     }
 }

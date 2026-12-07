@@ -90,7 +90,20 @@ pub async fn advance_queue(
     let max_attempts = if skip_broken { MAX_AUTO_SKIP_BROKEN } else { 1 };
     for _ in 0..max_attempts {
         let next_req: Option<AdvanceCandidateRow> = sqlx::query_as(
-            "SELECT id, title, artist, mp3_path, source_url, loudness_lufs FROM music_requests WHERE status = 'approved' ORDER BY created_at ASC LIMIT 1",
+            r#"WITH ranked AS (
+                   SELECT r.id, r.title, r.artist, r.mp3_path, r.source_url, r.loudness_lufs, r.created_at,
+                          (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id) AS vote_count,
+                          (ROW_NUMBER() OVER (
+                              PARTITION BY COALESCE(r.user_id, -r.id)
+                              ORDER BY r.created_at ASC, r.id ASC
+                          ) - 1) AS user_slot
+                   FROM music_requests r
+                   WHERE r.status = 'approved'
+               )
+               SELECT id, title, artist, mp3_path, source_url, loudness_lufs
+               FROM ranked
+               ORDER BY (vote_count - (user_slot * 2)) DESC, created_at ASC, id ASC
+               LIMIT 1"#,
         )
         .fetch_optional(db)
         .await
@@ -219,10 +232,22 @@ pub async fn refresh_preload(db: &SqlitePool, player: &AudioPlayer) {
     }
 
     let next_local: Option<(i64, String, Option<f64>)> = sqlx::query_as(
-        "SELECT id, mp3_path, loudness_lufs FROM music_requests \
-         WHERE status = 'approved' AND mp3_path IS NOT NULL AND mp3_path != '' \
-           AND (source_url IS NULL OR source_url = '') \
-         ORDER BY created_at ASC LIMIT 1",
+        r#"WITH ranked AS (
+               SELECT r.id, r.mp3_path, r.loudness_lufs, r.created_at,
+                      (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id) AS vote_count,
+                      (ROW_NUMBER() OVER (
+                          PARTITION BY COALESCE(r.user_id, -r.id)
+                          ORDER BY r.created_at ASC, r.id ASC
+                      ) - 1) AS user_slot
+               FROM music_requests r
+               WHERE r.status = 'approved'
+                 AND r.mp3_path IS NOT NULL AND r.mp3_path != ''
+                 AND (r.source_url IS NULL OR r.source_url = '')
+           )
+           SELECT id, mp3_path, loudness_lufs
+           FROM ranked
+           ORDER BY (vote_count - (user_slot * 2)) DESC, created_at ASC, id ASC
+           LIMIT 1"#,
     )
     .fetch_optional(db)
     .await

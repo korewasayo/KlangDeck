@@ -155,6 +155,16 @@ const TABLES_SQL: &[&str] = &[
         FOREIGN KEY (user_id) REFERENCES users(id)
     );
     "#,
+    r#"
+    CREATE TABLE IF NOT EXISTS request_votes (
+        request_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        PRIMARY KEY (request_id, user_id),
+        FOREIGN KEY (request_id) REFERENCES music_requests(id) ON DELETE CASCADE,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+    "#,
 ];
 
 const MIGRATION_ALTERS: &[&str] = &[
@@ -233,6 +243,12 @@ pub async fn init_db(pool: &SqlitePool) -> Result<(), sqlx::Error> {
 
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_audit_log_category_timestamp ON audit_log(category, timestamp)",
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_request_votes_request_id ON request_votes(request_id)",
     )
     .execute(pool)
     .await?;
