@@ -127,7 +127,11 @@
 
     function formatDate(raw) {
         if (!raw) return '-';
-        const d = new Date(raw);
+        let normalized = String(raw).trim();
+        if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(\.\d+)?$/.test(normalized)) {
+            normalized = normalized.replace(' ', 'T') + 'Z';
+        }
+        const d = new Date(normalized);
         return Number.isNaN(d.getTime()) ? String(raw) : d.toLocaleString();
     }
 
@@ -1268,8 +1272,24 @@
         }
     }
 
+    let isDraggingRouteGain = false;
     const channelsTbody = document.getElementById('channels-tbody');
     if (channelsTbody) {
+        const markRouteGainDragStart = (e) => {
+            if (e.target.closest('[data-route-gain]')) {
+                isDraggingRouteGain = true;
+            }
+        };
+        const markRouteGainDragEnd = () => {
+            isDraggingRouteGain = false;
+        };
+        channelsTbody.addEventListener('pointerdown', markRouteGainDragStart);
+        channelsTbody.addEventListener('mousedown', markRouteGainDragStart);
+        window.addEventListener('pointerup', markRouteGainDragEnd);
+        window.addEventListener('pointercancel', markRouteGainDragEnd);
+        window.addEventListener('mouseup', markRouteGainDragEnd);
+        window.addEventListener('blur', markRouteGainDragEnd);
+
         channelsTbody.addEventListener('click', (e) => {
             const btn = e.target.closest('[data-route-action]');
             if (!btn) return;
@@ -1285,12 +1305,14 @@
         channelsTbody.addEventListener('input', (e) => {
             const slider = e.target.closest('[data-route-gain]');
             if (!slider) return;
+            isDraggingRouteGain = true;
             const label = slider.nextElementSibling;
             if (label) label.textContent = `${slider.value}%`;
         });
         channelsTbody.addEventListener('change', (e) => {
             const slider = e.target.closest('[data-route-gain]');
             if (!slider) return;
+            isDraggingRouteGain = false;
             const { sourceIp, streamName, destIp } = slider.dataset;
             const gain = parseFloat(slider.value) / 100.0;
             updateRouteGain(sourceIp, streamName, destIp, { gain });
@@ -1437,19 +1459,21 @@
             const maxUploads = document.getElementById('link_max_uploads').value;
             const windowMinutes = document.getElementById('link_window').value;
 
+            const parsedMaxUses = Math.max(1, parseInt(maxUses, 10) || 1);
+
             try {
                 const res = await fetchAPI('/admin/api/links/generate', 'POST', {
                     count: parseInt(count, 10),
                     expiry_minutes: parseInt(hours, 10) * 60,
                     can_request: canRequest,
                     can_upload: canUpload,
-                    max_uses: parseInt(maxUses, 10),
+                    max_uses: parsedMaxUses,
                     per_user_limit: parseInt(perUserLimit, 10),
                     cooldown_minutes: parseInt(cooldownMinutes, 10),
                     max_uploads_per_window: parseInt(maxUploads, 10),
                     upload_window_minutes: parseInt(windowMinutes, 10),
-                    per_ip_limit: 1,
-                    per_user_agent_limit: 1,
+                    per_ip_limit: parsedMaxUses,
+                    per_user_agent_limit: parsedMaxUses,
                     quota_window_minutes: parseInt(windowMinutes, 10),
                     is_public: true
                 });
@@ -2340,6 +2364,9 @@
     let _playerElapsedSeconds = 0;
     let _playerCurrentId = null;
     let _playerDuration = 0;
+    let _playerIsLive = false;
+    let _playHistoryIds = [];
+    let _navigatingPrev = false;
     let _playerStatusInterval = null;
     let _wasPlaying = false;
     let _monitorEnabled = false;
@@ -2359,6 +2386,7 @@
         try {
             const res = await fetchAPI('/admin/api/player/status');
             _playerDuration = res.duration || 0;
+            _playerIsLive = Boolean(res.is_live);
             document.getElementById('player-duration').textContent = res.is_live
                 ? 'LIVE'
                 : formatTime(Math.floor(_playerDuration));
@@ -2373,9 +2401,11 @@
                     }
                 }
 
-                if (_monitorEnabled && res.is_playing) {
+                if (_monitorEnabled && res.is_playing && _monitorAudio && _monitorAudio.readyState >= 1) {
                     if (!res.is_live && Math.abs(_monitorAudio.currentTime - res.elapsed) > 2.0) {
-                        _monitorAudio.currentTime = res.elapsed;
+                        try {
+                            _monitorAudio.currentTime = res.elapsed;
+                        } catch (_) {}
                     }
                 }
             }
@@ -2429,8 +2459,15 @@
                 clearInterval(_playerStatusInterval);
                 _playerStatusInterval = null;
             }
+            if (_monitorAudio) {
+                _monitorAudio.pause();
+                _monitorAudio.removeAttribute('src');
+                _monitorAudio.load();
+            }
             _playerCurrentId = null;
             _playerElapsedSeconds = 0;
+            _playerDuration = 0;
+            _playerIsLive = false;
             return;
         }
 
@@ -2438,7 +2475,15 @@
         document.getElementById('player-repeat-btn').classList.toggle('active', item.is_looping === 1);
 
         if (_playerCurrentId !== item.id) {
+            if (_playerCurrentId !== null && !_navigatingPrev) {
+                if (_playHistoryIds[_playHistoryIds.length - 1] !== _playerCurrentId) {
+                    _playHistoryIds.push(_playerCurrentId);
+                    if (_playHistoryIds.length > 50) _playHistoryIds.shift();
+                }
+            }
+            _navigatingPrev = false;
             _playerCurrentId = item.id;
+            _playerIsLive = false;
             document.getElementById('player-title').textContent = item.title || 'Unknown Title';
             document.getElementById('player-artist').textContent = item.artist || 'Unknown Artist';
 
@@ -2508,14 +2553,33 @@
         const btn = document.getElementById('monitor-btn');
         btn.style.color = _monitorEnabled ? 'var(--accent-blue)' : 'var(--text-secondary)';
 
-        if (_monitorEnabled && !_isPausedState && _playerCurrentId) {
-            _monitorAudio.play().catch(e => {
+        if (_monitorEnabled && !_isPausedState && _playerCurrentId && _monitorAudio) {
+            const syncMonitorPosition = () => {
+                if (
+                    _monitorEnabled
+                    && !_playerIsLive
+                    && Number.isFinite(_playerElapsedSeconds)
+                    && _playerElapsedSeconds > 0
+                ) {
+                    try {
+                        _monitorAudio.currentTime = _playerElapsedSeconds;
+                    } catch (_) {}
+                }
+            };
+            if (_monitorAudio.readyState >= 1) {
+                syncMonitorPosition();
+            } else {
+                _monitorAudio.addEventListener('loadedmetadata', syncMonitorPosition, { once: true });
+            }
+            _monitorAudio.play().then(() => {
+                fetchPlayerStatus();
+            }).catch(e => {
                 console.log('Autoplay blocked', e);
                 _monitorEnabled = false;
                 btn.style.color = 'var(--text-secondary)';
                 showToast('Playback blocked by browser. Please interact with the page first.', 'error');
             });
-        } else {
+        } else if (_monitorAudio) {
             _monitorAudio.pause();
         }
     });
@@ -2528,10 +2592,44 @@
 
     document.getElementById('player-prev-btn').addEventListener('click', async () => {
         if (!currentQueue.length) return;
-        const currentIdx = currentQueue.findIndex(i => i.id === _playerCurrentId);
-        if (currentIdx > 0) {
+        const isPlayable = (item) => Boolean(item && (item.mp3_path || item.source_url));
+        let prevItem = null;
+        while (_playHistoryIds.length > 0) {
+            const histId = _playHistoryIds.pop();
+            if (histId === _playerCurrentId) continue;
+            const found = currentQueue.find(i => i.id === histId && isPlayable(i));
+            if (found) {
+                prevItem = found;
+                break;
+            }
+        }
+        if (!prevItem) {
+            const playedCandidates = currentQueue
+                .filter(i =>
+                    String(i.status || '').toLowerCase() === 'played'
+                    && i.id !== _playerCurrentId
+                    && isPlayable(i)
+                )
+                .sort((a, b) => Number(b.id) - Number(a.id));
+            prevItem = playedCandidates[0] || null;
+        }
+        if (prevItem) {
+            _navigatingPrev = true;
             _playerElapsedSeconds = 0;
-            await updateReq(currentQueue[currentIdx - 1].id, 'play', false);
+            await updateReq(prevItem.id, 'play', false);
+        } else if (_playerCurrentId !== null && !_playerIsLive) {
+            _playerElapsedSeconds = 0;
+            if (_monitorEnabled && _monitorAudio) {
+                try {
+                    _monitorAudio.currentTime = 0;
+                } catch (_) {}
+            }
+            try {
+                await fetchAPI('/admin/api/player/seek', 'POST', { time: 0 });
+            } catch (err) {
+                console.error('Restart track error', err);
+                showToast(err.message, 'error');
+            }
         }
     });
 
@@ -2555,9 +2653,13 @@
             if (_isPausedState) {
                 pauseIcon.style.display = 'none';
                 playIcon.style.display = '';
+                if (_monitorAudio) _monitorAudio.pause();
             } else {
                 pauseIcon.style.display = '';
                 playIcon.style.display = 'none';
+                if (_monitorEnabled && _monitorAudio && _monitorAudio.paused) {
+                    _monitorAudio.play().catch(e => console.log(e));
+                }
             }
         } catch (err) {
             console.error(err);
@@ -2663,7 +2765,7 @@
         });
         eventSource.addEventListener('routes_updated', () => {
             const activePane = document.querySelector('.tab-pane.active');
-            if (activePane && activePane.id === 'tab-channels') {
+            if (activePane && activePane.id === 'tab-channels' && !isDraggingRouteGain) {
                 fetchChannels();
             }
         });
@@ -2675,7 +2777,7 @@
     fetchStationRules();
     setInterval(() => {
         const activePane = document.querySelector('.tab-pane.active');
-        if (activePane && activePane.id === 'tab-channels') {
+        if (activePane && activePane.id === 'tab-channels' && !isDraggingRouteGain) {
             fetchChannels();
         }
     }, 3000);

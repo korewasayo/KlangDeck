@@ -21,7 +21,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command as TokioCommand;
-use tokio::sync::{broadcast, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tracing::{error, info, warn};
 
 use crate::database::models::add_audit_log;
@@ -159,7 +159,7 @@ impl DjVbanEmitter {
             let mut dest_set = HashSet::new();
             for dest_list in routes.into_values() {
                 for dest in dest_list {
-                    if dest.active {
+                    if dest.active && !dest.muted {
                         if let Ok(ip) = dest.dest_ip.parse::<IpAddr>() {
                             dest_set.insert(ip);
                         }
@@ -339,6 +339,7 @@ impl DjCoordinator {
     }
 
     /// Remove a queued DJ who disconnected before being promoted.
+    #[cfg(test)]
     pub fn cancel_waiter(&self, session_id: u64) {
         let mut guard = self.inner.lock().expect("dj_coordinator lock poisoned");
         let before = guard.queue.len();
@@ -348,29 +349,119 @@ impl DjCoordinator {
         }
     }
 
+    /// Clean up a queued DJ connection that aborted or errored before entering
+    /// the live loop. If this session was already promoted to live right before
+    /// disconnecting, release the live slot and promote the next waiter instead
+    /// of leaking `live` / `active_dj`.
+    pub fn abandon_waiter(
+        &self,
+        session_id: u64,
+        active_dj: &Mutex<Option<AuthenticatedUser>>,
+    ) -> Option<String> {
+        let mut guard = self.inner.lock().expect("dj_coordinator lock poisoned");
+        let before = guard.queue.len();
+        guard.queue.retain(|q| q.session_id != session_id);
+        if guard.queue.len() != before {
+            self.broadcast_locked(&guard);
+            return None;
+        }
+        if guard
+            .live
+            .as_ref()
+            .is_some_and(|l| l.session_id == session_id)
+        {
+            guard.live = None;
+            let promoted = self.promote_next_locked(&mut guard, active_dj);
+            self.broadcast_locked(&guard);
+            return promoted;
+        }
+        None
+    }
+
     /// Promote the next live waiter (or `target_user_id` if specified), revoking
     /// the current live DJ if one is active. Returns the promoted DJ's username.
+    #[cfg(test)]
     pub fn handover(
         &self,
         target_user_id: Option<i64>,
         active_dj: &Mutex<Option<AuthenticatedUser>>,
     ) -> Result<Option<String>, String> {
         let mut guard = self.inner.lock().expect("dj_coordinator lock poisoned");
+        self.handover_locked(&mut guard, target_user_id, active_dj)
+    }
+
+    /// Same as `handover`, but verifies atomically under lock that `session_id`
+    /// is still the active live DJ so a stale/revoked WebSocket cannot kick a
+    /// newly promoted DJ.
+    pub fn handover_for_session(
+        &self,
+        session_id: u64,
+        target_user_id: Option<i64>,
+        active_dj: &Mutex<Option<AuthenticatedUser>>,
+    ) -> Result<Option<String>, String> {
+        let mut guard = self.inner.lock().expect("dj_coordinator lock poisoned");
+        if guard
+            .live
+            .as_ref()
+            .is_none_or(|l| l.session_id != session_id)
+        {
+            return Err("Your DJ session is no longer live.".to_string());
+        }
+        self.handover_locked(&mut guard, target_user_id, active_dj)
+    }
+
+    /// Same as `handover`, but for non-admin HTTP callers enforces atomically
+    /// under lock that `required_owner_user_id` still owns the live slot.
+    pub fn handover_checked_user(
+        &self,
+        required_owner_user_id: Option<i64>,
+        target_user_id: Option<i64>,
+        active_dj: &Mutex<Option<AuthenticatedUser>>,
+    ) -> Result<Option<String>, (StatusCode, String)> {
+        let mut guard = self.inner.lock().expect("dj_coordinator lock poisoned");
+        if let Some(owner_uid) = required_owner_user_id {
+            if guard.live.as_ref().is_none_or(|l| l.user.id != owner_uid) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "Only the active DJ or an administrator can trigger mic handover".to_string(),
+                ));
+            }
+        }
+        self.handover_locked(&mut guard, target_user_id, active_dj)
+            .map_err(|msg| (StatusCode::BAD_REQUEST, msg))
+    }
+
+    fn handover_locked(
+        &self,
+        guard: &mut DjCoordinatorInner,
+        target_user_id: Option<i64>,
+        active_dj: &Mutex<Option<AuthenticatedUser>>,
+    ) -> Result<Option<String>, String> {
         if guard.live.is_none() {
             return Err("No DJ is currently live.".to_string());
         }
 
-        let next_idx = match target_user_id {
-            Some(uid) => guard
-                .queue
-                .iter()
-                .position(|q| q.user.id == uid)
-                .ok_or_else(|| "Target DJ is not in the handover queue.".to_string())?,
+        // Prune any waiters whose promotion receiver has already been dropped
+        // so we don't revoke the live DJ for a dead queue entry.
+        let before_prune = guard.queue.len();
+        guard.queue.retain(|q| !q.promote_tx.is_closed());
+        if guard.queue.len() != before_prune {
+            self.broadcast_locked(guard);
+        }
+
+        let target_idx = match target_user_id {
+            Some(uid) => Some(
+                guard
+                    .queue
+                    .iter()
+                    .position(|q| q.user.id == uid)
+                    .ok_or_else(|| "Target DJ is not in the handover queue.".to_string())?,
+            ),
             None => {
                 if guard.queue.is_empty() {
                     return Err("No DJ is waiting in the handover queue.".to_string());
                 }
-                0
+                None
             }
         };
 
@@ -378,8 +469,17 @@ impl DjCoordinator {
             let _ = prev.revoke_tx.send(true);
         }
 
-        let promoted = self.promote_at_locked(&mut guard, next_idx, active_dj);
-        self.broadcast_locked(&guard);
+        let promoted = match target_idx {
+            Some(idx) => {
+                let res = self.promote_at_locked(guard, idx, active_dj);
+                if res.is_none() && guard.live.is_none() {
+                    *active_dj.lock().expect("active_dj lock poisoned") = None;
+                }
+                res
+            }
+            None => self.promote_next_locked(guard, active_dj),
+        };
+        self.broadcast_locked(guard);
         Ok(promoted)
     }
 
@@ -390,14 +490,24 @@ impl DjCoordinator {
         session_id: u64,
         active_dj: &Mutex<Option<AuthenticatedUser>>,
     ) -> Option<String> {
+        self.release_live_checked(session_id, active_dj).1
+    }
+
+    /// Like `release_live`, but also reports whether `session_id` still owned the
+    /// live slot so a previously revoked DJ does not reset the new DJ's mixer state.
+    pub fn release_live_checked(
+        &self,
+        session_id: u64,
+        active_dj: &Mutex<Option<AuthenticatedUser>>,
+    ) -> (bool, Option<String>) {
         let mut guard = self.inner.lock().expect("dj_coordinator lock poisoned");
         if guard.live.as_ref().is_none_or(|l| l.session_id != session_id) {
-            return None;
+            return (false, None);
         }
         guard.live = None;
         let promoted = self.promote_next_locked(&mut guard, active_dj);
         self.broadcast_locked(&guard);
-        promoted
+        (true, promoted)
     }
 
     fn promote_next_locked(
@@ -527,20 +637,17 @@ async fn dj_handover(
         .require_permission(&headers, peer, "live_mic")
         .await?;
 
-    let snap = state.dj_coordinator.snapshot();
-    let is_live_owner = snap.live_user_id == Some(user.id);
     let is_admin = has_permission(&user.role, "manage_users");
-    if !is_live_owner && !is_admin {
-        return Err(ApiError::forbidden(
-            "Only the active DJ or an administrator can trigger mic handover",
-        ));
-    }
+    let required_owner = if is_admin { None } else { Some(user.id) };
 
     let target_uid = payload.and_then(|Json(p)| p.target_user_id);
     let promoted = state
         .dj_coordinator
-        .handover(target_uid, &state.active_dj)
-        .map_err(ApiError::bad_request)?;
+        .handover_checked_user(required_owner, target_uid, &state.active_dj)
+        .map_err(|(status, msg)| match status {
+            StatusCode::FORBIDDEN => ApiError::forbidden(msg),
+            _ => ApiError::bad_request(msg),
+        })?;
 
     let ip = get_client_ip(peer, &headers);
     let detail = format!(
@@ -645,16 +752,19 @@ async fn handle_dj_socket(
                 user.username
             );
             let initial_snap = state.dj_coordinator.snapshot();
-            if socket
-                .send(Message::Text(format_dj_state_message(
-                    &initial_snap,
-                    user.id,
-                    false,
-                )))
-                .await
-                .is_err()
+            if initial_snap.live_user_id != Some(user.id)
+                && socket
+                    .send(Message::Text(format_dj_state_message(
+                        &initial_snap,
+                        user.id,
+                        false,
+                    )))
+                    .await
+                    .is_err()
             {
-                state.dj_coordinator.cancel_waiter(session_id);
+                state
+                    .dj_coordinator
+                    .abandon_waiter(session_id, &state.active_dj);
                 return;
             }
 
@@ -668,12 +778,20 @@ async fn handle_dj_socket(
                     }
                     upd = updates_rx.recv() => {
                         if let Ok(snap) = upd {
+                            // If this broadcast reflects our own promotion, let `promote_rx`
+                            // exit the wait loop so the Opus decoder is initialized before
+                            // notifying the browser to start streaming audio.
+                            if snap.live_user_id == Some(user.id) {
+                                continue;
+                            }
                             if socket
                                 .send(Message::Text(format_dj_state_message(&snap, user.id, false)))
                                 .await
                                 .is_err()
                             {
-                                state.dj_coordinator.cancel_waiter(session_id);
+                                state
+                                    .dj_coordinator
+                                    .abandon_waiter(session_id, &state.active_dj);
                                 return;
                             }
                         }
@@ -681,7 +799,9 @@ async fn handle_dj_socket(
                     msg = socket.recv() => {
                         match msg {
                             Some(Ok(Message::Close(_))) | None | Some(Err(_)) => {
-                                state.dj_coordinator.cancel_waiter(session_id);
+                                state
+                                    .dj_coordinator
+                                    .abandon_waiter(session_id, &state.active_dj);
                                 return;
                             }
                             Some(Ok(_)) => {}
@@ -693,7 +813,9 @@ async fn handle_dj_socket(
             match promoted_revoke_rx {
                 Some(rx) => (session_id, rx),
                 None => {
-                    state.dj_coordinator.cancel_waiter(session_id);
+                    state
+                        .dj_coordinator
+                        .abandon_waiter(session_id, &state.active_dj);
                     return;
                 }
             }
@@ -721,10 +843,13 @@ async fn handle_dj_socket(
         }
     };
 
-    // Optional streaming WebM/Opus -> PCM decoder backed by ffmpeg
+    // Optional streaming WebM/Opus -> PCM decoder backed by ffmpeg.
+    // Writes are decoupled through a bounded channel so FFmpeg backpressure
+    // never blocks WebSocket control frames or mic handover revocations.
     let mut active_codec = requested_codec;
-    let mut opus_stdin: Option<tokio::process::ChildStdin> = None;
-    let mut _opus_child: Option<tokio::process::Child> = None;
+    let mut opus_tx: Option<mpsc::Sender<Vec<u8>>> = None;
+    let mut opus_child: Option<tokio::process::Child> = None;
+    let mut opus_writer_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut opus_reader_task: Option<tokio::task::JoinHandle<()>> = None;
 
     if active_codec == DjCodec::Opus {
@@ -733,7 +858,7 @@ async fn handle_dj_socket(
             Ok(mut child) => {
                 let stdin = child.stdin.take();
                 let stdout = child.stdout.take();
-                if let (Some(stdin), Some(mut stdout)) = (stdin, stdout) {
+                if let (Some(mut stdin), Some(mut stdout)) = (stdin, stdout) {
                     let state_bg = Arc::clone(&state);
                     let mut bg_emitter = match DjVbanEmitter::new(&state) {
                         Ok(e) => e,
@@ -743,8 +868,17 @@ async fn handle_dj_socket(
                             return;
                         }
                     };
-                    opus_stdin = Some(stdin);
-                    _opus_child = Some(child);
+                    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(32);
+                    opus_tx = Some(tx);
+                    opus_child = Some(child);
+                    opus_writer_task = Some(tokio::spawn(async move {
+                        while let Some(chunk) = rx.recv().await {
+                            if stdin.write_all(&chunk).await.is_err() {
+                                break;
+                            }
+                        }
+                        let _ = stdin.shutdown().await;
+                    }));
                     opus_reader_task = Some(tokio::spawn(async move {
                         let mut buf = [0u8; MAX_VBAN_PCM_BYTES];
                         let mut leftover: Vec<u8> = Vec::with_capacity(MAX_VBAN_PCM_BYTES);
@@ -828,7 +962,11 @@ async fn handle_dj_socket(
                         if let Ok(ctrl) = serde_json::from_str::<Value>(&text) {
                             if ctrl.get("type").and_then(|v| v.as_str()) == Some("pass_mic") {
                                 let target = ctrl.get("target_user_id").and_then(|v| v.as_i64());
-                                if state.dj_coordinator.handover(target, &state.active_dj).is_ok() {
+                                if state
+                                    .dj_coordinator
+                                    .handover_for_session(session_id, target, &state.active_dj)
+                                    .is_ok()
+                                {
                                     let _ = socket
                                         .send(Message::Close(Some(CloseFrame {
                                             code: 1000,
@@ -846,10 +984,16 @@ async fn handle_dj_socket(
                                 warn!("Dropping oversized DJ Opus chunk ({} bytes)", data.len());
                                 continue;
                             }
-                            if let Some(ref mut stdin) = opus_stdin {
-                                if stdin.write_all(&data).await.is_err() {
-                                    warn!("DJ Opus decoder stdin closed unexpectedly");
-                                    break;
+                            if let Some(ref tx) = opus_tx {
+                                match tx.try_send(data) {
+                                    Ok(()) => {}
+                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                        warn!("DJ Opus decoder backpressure; dropping audio chunk");
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                                        warn!("DJ Opus decoder stdin closed unexpectedly");
+                                        break;
+                                    }
                                 }
                             }
                             continue;
@@ -876,21 +1020,32 @@ async fn handle_dj_socket(
         }
     }
 
-    drop(opus_stdin);
+    drop(opus_tx);
+    if let Some(handle) = opus_writer_task {
+        handle.abort();
+    }
     if let Some(handle) = opus_reader_task {
         handle.abort();
     }
-    drop(_opus_child);
+    if let Some(mut child) = opus_child {
+        let _ = child.start_kill();
+    }
 
-    state.player.mixer().on_dj_disconnect();
-    let promoted = state.dj_coordinator.release_live(session_id, &state.active_dj);
+    let (was_owner, promoted) = state
+        .dj_coordinator
+        .release_live_checked(session_id, &state.active_dj);
+    if was_owner && promoted.is_none() {
+        state.player.mixer().on_dj_disconnect();
+    }
     if let Some(next_name) = promoted {
         info!(
             "🎤 DJ '{}' disconnected; automatically handed mic over to '{}'.",
             user.username, next_name
         );
-    } else {
+    } else if was_owner {
         info!("🎤 DJ '{}' disconnected; live mic stream ended.", user.username);
+    } else {
+        info!("🎤 Revoked DJ '{}' session closed.", user.username);
     }
 }
 
@@ -1137,6 +1292,87 @@ mod tests {
 
         assert!(coord.release_live(sid1, &active_dj).is_none());
         assert_eq!(active_dj.lock().unwrap().as_ref().unwrap().username, "dj_beta");
+    }
+
+    #[tokio::test]
+    async fn dj_coordinator_prevents_stale_handover_dead_waiter_leak_and_abandon_race() {
+        let coord = DjCoordinator::new();
+        let active_dj: Mutex<Option<AuthenticatedUser>> = Mutex::new(None);
+
+        let dj1 = AuthenticatedUser {
+            id: 10,
+            username: "dj_one".to_string(),
+            role: "moderator".to_string(),
+            source_link_id: None,
+            is_api_key: false,
+        };
+        let dj2 = AuthenticatedUser {
+            id: 20,
+            username: "dj_two".to_string(),
+            role: "moderator".to_string(),
+            source_link_id: None,
+            is_api_key: false,
+        };
+        let dj3 = AuthenticatedUser {
+            id: 30,
+            username: "dj_three".to_string(),
+            role: "moderator".to_string(),
+            source_link_id: None,
+            is_api_key: false,
+        };
+
+        let (sid1, _revoke1) = match coord.join(dj1.clone(), &active_dj) {
+            DjJoinOutcome::Live {
+                session_id,
+                revoke_rx,
+            } => (session_id, revoke_rx),
+            _ => panic!("expected dj_one live"),
+        };
+
+        // Queue dj2 then immediately drop its promote_rx (simulating closed tab before cleanup)
+        let (_sid2, _pos2, promote2) = match coord.join(dj2.clone(), &active_dj) {
+            DjJoinOutcome::Queued {
+                session_id,
+                position,
+                promote_rx,
+            } => (session_id, position, promote_rx),
+            _ => panic!("expected dj_two queued"),
+        };
+        drop(promote2);
+
+        // Handover with only a dead waiter must prune it and NOT revoke dj_one or corrupt active_dj
+        assert!(coord.handover(None, &active_dj).is_err());
+        assert_eq!(
+            active_dj.lock().unwrap().as_ref().map(|u| u.username.as_str()),
+            Some("dj_one")
+        );
+        assert_eq!(coord.snapshot().queue.len(), 0);
+
+        // Queue dj3 (alive) and perform handover from sid1
+        let (sid3, _pos3, _promote3) = match coord.join(dj3.clone(), &active_dj) {
+            DjJoinOutcome::Queued {
+                session_id,
+                position,
+                promote_rx,
+            } => (session_id, position, promote_rx),
+            _ => panic!("expected dj_three queued"),
+        };
+        let promoted = coord.handover_for_session(sid1, None, &active_dj).unwrap();
+        assert_eq!(promoted.as_deref(), Some("dj_three"));
+
+        // Stale sid1 must NOT be able to handover again or claim ownership on release
+        assert!(coord.handover_for_session(sid1, None, &active_dj).is_err());
+        assert_eq!(coord.release_live_checked(sid1, &active_dj), (false, None));
+        assert_eq!(
+            active_dj.lock().unwrap().as_ref().map(|u| u.username.as_str()),
+            Some("dj_three")
+        );
+
+        // Simulate dj3 disconnecting right after promotion before entering live loop:
+        // abandon_waiter must release the live slot and clear active_dj!
+        let _ = coord.abandon_waiter(sid3, &active_dj);
+        assert!(coord.snapshot().live_user_id.is_none());
+        assert!(active_dj.lock().unwrap().is_none());
     }
 
     #[test]

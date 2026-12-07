@@ -17,7 +17,9 @@
     let monitorGainNode = null;
     let opusRecorder = null;
     let opusDestNode = null;
+    let opusSendChain = Promise.resolve();
     let activeCodec = 'pcm';
+    let isConnecting = false;
     let isStreaming = false;
     let isLiveOnAir = false;
     let isQueued = false;
@@ -110,6 +112,7 @@
     }
 
     async function toggleStream() {
+        if (isConnecting) return;
         if (isStreaming || isQueued) {
             stopStream();
         } else {
@@ -119,14 +122,17 @@
     }
 
     async function togglePreview() {
+        if (isConnecting) return;
         if (isPreviewing) {
             stopStream();
             return;
         }
         if (isStreaming || isQueued) return;
+        isConnecting = true;
         hideError();
         try {
             await initMicPipeline(false);
+            isConnecting = false;
             isPreviewing = true;
             if (btnMicPreview) btnMicPreview.textContent = '⏹️ Stop Preview';
             if (statusPill) {
@@ -222,18 +228,24 @@
 
     function startOpusRecorderIfNeeded() {
         if (activeCodec !== 'opus' || !opusDestNode || opusRecorder) return;
+        const currentWs = ws;
+        opusSendChain = Promise.resolve();
         opusRecorder = new MediaRecorder(opusDestNode.stream, {
             mimeType: 'audio/webm;codecs=opus',
             audioBitsPerSecond: 96000,
         });
         opusRecorder.ondataavailable = (ev) => {
-            if (!isLiveOnAir || !ws || ws.readyState !== WebSocket.OPEN) return;
-            if (ev.data && ev.data.size > 0) {
-                ev.data.arrayBuffer().then((buf) => {
-                    if (isLiveOnAir && ws && ws.readyState === WebSocket.OPEN) {
-                        ws.send(buf);
-                    }
-                }).catch(() => {});
+            if (!isLiveOnAir || !ws || ws !== currentWs || ws.readyState !== WebSocket.OPEN) return;
+            const blob = ev.data;
+            if (blob && blob.size > 0) {
+                opusSendChain = opusSendChain
+                    .then(() => blob.arrayBuffer())
+                    .then((buf) => {
+                        if (isLiveOnAir && ws === currentWs && ws.readyState === WebSocket.OPEN) {
+                            ws.send(buf);
+                        }
+                    })
+                    .catch(() => {});
             }
         };
         opusRecorder.start(40);
@@ -274,6 +286,9 @@
     }
 
     async function startStream() {
+        if (isConnecting) return;
+        isConnecting = true;
+        if (btnGoLive) btnGoLive.disabled = true;
         hideError();
         try {
             activeCodec = (codecSelect && codecSelect.value === 'opus' && browserSupportsOpusRecorder())
@@ -286,7 +301,9 @@
             ws.binaryType = 'arraybuffer';
 
             ws.onopen = () => {
+                isConnecting = false;
                 isStreaming = true;
+                if (btnGoLive) btnGoLive.disabled = false;
                 startVisualizer();
             };
 
@@ -372,10 +389,13 @@
     }
 
     function stopStream() {
+        isConnecting = false;
         isStreaming = false;
         isLiveOnAir = false;
         isQueued = false;
         isPreviewing = false;
+        opusSendChain = Promise.resolve();
+        if (btnGoLive) btnGoLive.disabled = false;
         if (codecSelect) codecSelect.disabled = false;
         if (btnMicPreview) btnMicPreview.textContent = '🎧 Test Mic (Off-Air)';
         if (btnPassMic) btnPassMic.style.display = 'none';
