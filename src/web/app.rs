@@ -34,6 +34,7 @@ use crate::web::{
     routes_admin, routes_auth, routes_dj, routes_links, routes_requests, routes_soundboard,
     routes_vban,
 };
+use crate::web::routes_dj::DjCoordinator;
 
 /// Real-time notification signals fanned out to connected SSE clients.
 ///
@@ -78,6 +79,7 @@ pub struct AppState {
     pub rate_limiter: Arc<RateLimiter>,
     pub templates: Arc<Environment<'static>>,
     pub active_dj: Arc<Mutex<Option<AuthenticatedUser>>>,
+    pub dj_coordinator: Arc<DjCoordinator>,
     pub download_semaphore: Arc<Semaphore>,
     pub queued_downloads: Arc<AtomicUsize>,
     pub advance_lock: Arc<AsyncMutex<()>>,
@@ -110,6 +112,7 @@ impl AppState {
             rate_limiter,
             templates: Arc::new(env),
             active_dj: Arc::new(Mutex::new(None)),
+            dj_coordinator: Arc::new(DjCoordinator::new()),
             download_semaphore,
             queued_downloads: Arc::new(AtomicUsize::new(0)),
             advance_lock: Arc::new(AsyncMutex::new(())),

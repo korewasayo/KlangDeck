@@ -88,11 +88,33 @@
                     <span class="dj-meter-db" id="gain-display">100%</span>
                 </div>
 
-                <!-- Big button -->
-                <div class="dj-btn-row">
+                <!-- Local headphone monitor & preview controls -->
+                <div class="dj-gain-wrap" style="margin-top:8px;">
+                    <label for="chk-mic-monitor" class="dj-meter-label" style="width:auto; min-width:140px;">
+                        <input type="checkbox" id="chk-mic-monitor"> 🎧 Monitor Mic
+                    </label>
+                    <input type="range" id="monitor-slider" min="0" max="100" value="50"
+                           class="dj-slider" disabled>
+                    <span class="dj-meter-db" id="monitor-display">Off</span>
+                </div>
+
+                <!-- Big buttons -->
+                <div class="dj-btn-row" style="gap:10px; flex-wrap:wrap;">
+                    <button id="btn-mic-preview" class="btn btn-secondary" type="button">
+                        🎧 Test Mic (Off-Air)
+                    </button>
                     <button id="btn-go-live" class="btn dj-btn-live" type="button">
                         🎙️ Go Live
                     </button>
+                    <button id="btn-pass-mic" class="btn btn-warning" type="button" style="display:none;">
+                        🤝 Pass Mic to Next DJ
+                    </button>
+                </div>
+
+                <!-- Multi-DJ Handover Queue status -->
+                <div id="dj-handover-panel" style="margin-top:14px; padding:10px 12px; border-radius:8px; background:rgba(255,255,255,0.04); font-size:0.88rem; color:var(--text-secondary);">
+                    <div id="dj-on-air-line">On Air: Nobody</div>
+                    <div id="dj-queue-line" style="margin-top:4px;">Handover Queue: Empty</div>
                 </div>
 
                 <!-- Error area -->

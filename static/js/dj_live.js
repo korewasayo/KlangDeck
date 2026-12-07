@@ -14,13 +14,24 @@
     let captureNode = null;
     let analyser = null;
     let gainNode = null;
+    let monitorGainNode = null;
     let isStreaming = false;
+    let isLiveOnAir = false;
+    let isQueued = false;
+    let isPreviewing = false;
     let startTime = 0;
     let durationTimer = null;
     let animFrameId = null;
 
     // ---- UI refs ----
     const btnGoLive = document.getElementById('btn-go-live');
+    const btnMicPreview = document.getElementById('btn-mic-preview');
+    const btnPassMic = document.getElementById('btn-pass-mic');
+    const chkMicMonitor = document.getElementById('chk-mic-monitor');
+    const monitorSlider = document.getElementById('monitor-slider');
+    const monitorDisplay = document.getElementById('monitor-display');
+    const djOnAirLine = document.getElementById('dj-on-air-line');
+    const djQueueLine = document.getElementById('dj-queue-line');
     const statusPill = document.getElementById('status-pill');
     const levelFill = document.getElementById('level-fill');
     const levelDb = document.getElementById('level-db');
@@ -34,6 +45,29 @@
     if (btnGoLive) {
         btnGoLive.addEventListener('click', toggleStream);
     }
+    if (btnMicPreview) {
+        btnMicPreview.addEventListener('click', togglePreview);
+    }
+    if (btnPassMic) {
+        btnPassMic.addEventListener('click', passMicToNext);
+    }
+
+    function applyMonitorGain() {
+        const enabled = Boolean(chkMicMonitor && chkMicMonitor.checked);
+        const pct = monitorSlider ? parseInt(monitorSlider.value, 10) : 50;
+        if (monitorSlider) monitorSlider.disabled = !enabled;
+        if (monitorDisplay) monitorDisplay.textContent = enabled ? `${pct}%` : 'Off';
+        if (monitorGainNode) {
+            monitorGainNode.gain.value = enabled ? pct / 100 : 0;
+        }
+    }
+
+    if (chkMicMonitor) {
+        chkMicMonitor.addEventListener('change', applyMonitorGain);
+    }
+    if (monitorSlider) {
+        monitorSlider.addEventListener('input', applyMonitorGain);
+    }
 
     if (gainSlider) {
         gainSlider.addEventListener('input', () => {
@@ -46,44 +80,75 @@
     }
 
     async function toggleStream() {
-        if (isStreaming) {
+        if (isStreaming || isQueued) {
             stopStream();
         } else {
+            if (isPreviewing) stopStream();
             await startStream();
         }
     }
 
-    async function startStream() {
+    async function togglePreview() {
+        if (isPreviewing) {
+            stopStream();
+            return;
+        }
+        if (isStreaming || isQueued) return;
         hideError();
         try {
-            // 1. Get mic permission
-            micStream = await navigator.mediaDevices.getUserMedia({
-                audio: {
-                    channelCount: { ideal: 2 },
-                    sampleRate: { ideal: SAMPLE_RATE },
-                    echoCancellation: false,
-                    noiseSuppression: false,
-                    autoGainControl: false,
-                }
-            });
-
-            // 2. Set up Web Audio pipeline
-            const AudioCtx = window.AudioContext || window.webkitAudioContext;
-            audioCtx = new AudioCtx({ sampleRate: SAMPLE_RATE });
-            if (audioCtx.state === 'suspended') {
-                await audioCtx.resume();
+            await initMicPipeline(false);
+            isPreviewing = true;
+            if (btnMicPreview) btnMicPreview.textContent = '⏹️ Stop Preview';
+            if (statusPill) {
+                statusPill.textContent = 'PREVIEW';
+                statusPill.className = 'pill dj-pill-off';
             }
-            const source = audioCtx.createMediaStreamSource(micStream);
+            startVisualizer();
+        } catch (err) {
+            handleMicError(err);
+            stopStream();
+        }
+    }
 
-            // Gain
-            gainNode = audioCtx.createGain();
-            gainNode.gain.value = parseInt(gainSlider.value, 10) / 100;
+    function passMicToNext() {
+        if (ws && ws.readyState === WebSocket.OPEN && isLiveOnAir) {
+            ws.send(JSON.stringify({ type: 'pass_mic' }));
+        }
+    }
 
-            // Analyser for visualizer
-            analyser = audioCtx.createAnalyser();
-            analyser.fftSize = 256;
+    async function initMicPipeline(enableCapture) {
+        micStream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+                channelCount: { ideal: 2 },
+                sampleRate: { ideal: SAMPLE_RATE },
+                echoCancellation: false,
+                noiseSuppression: false,
+                autoGainControl: false,
+            }
+        });
 
-            // Capture raw stereo s16le PCM via AudioWorklet (with legacy ScriptProcessor fallback)
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        audioCtx = new AudioCtx({ sampleRate: SAMPLE_RATE });
+        if (audioCtx.state === 'suspended') {
+            await audioCtx.resume();
+        }
+        const source = audioCtx.createMediaStreamSource(micStream);
+
+        gainNode = audioCtx.createGain();
+        gainNode.gain.value = parseInt(gainSlider.value, 10) / 100;
+
+        analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 256;
+
+        monitorGainNode = audioCtx.createGain();
+        applyMonitorGain();
+
+        source.connect(gainNode);
+        gainNode.connect(analyser);
+        gainNode.connect(monitorGainNode);
+        monitorGainNode.connect(audioCtx.destination);
+
+        if (enableCapture) {
             if (audioCtx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
                 await audioCtx.audioWorklet.addModule('/static/js/dj_pcm_processor.js');
                 captureNode = new AudioWorkletNode(audioCtx, 'pcm-capture-processor', {
@@ -93,13 +158,13 @@
                     channelCountMode: 'explicit',
                 });
                 captureNode.port.onmessage = (event) => {
-                    if (!isStreaming || !ws || ws.readyState !== WebSocket.OPEN) return;
                     const payload = event.data;
-                    if (payload && payload.buffer) {
-                        ws.send(payload.buffer);
-                    }
                     if (payload && typeof payload.rms === 'number') {
                         updateLevelMeterFromRms(payload.rms);
+                    }
+                    if (!isLiveOnAir || !ws || ws.readyState !== WebSocket.OPEN) return;
+                    if (payload && payload.buffer) {
+                        ws.send(payload.buffer);
                     }
                 };
             } else {
@@ -111,35 +176,98 @@
                 captureNode.onaudioprocess = onAudioProcess;
             }
 
-            // Connect: source -> gain -> analyser -> captureNode -> muteNode -> destination
             const muteNode = audioCtx.createGain();
             muteNode.gain.value = 0;
-
-            source.connect(gainNode);
-            gainNode.connect(analyser);
             analyser.connect(captureNode);
             captureNode.connect(muteNode);
             muteNode.connect(audioCtx.destination);
+        }
+    }
 
-            // 3. Open WebSocket
+    function handleMicError(err) {
+        if (err && err.name === 'NotAllowedError') {
+            showError('Microphone permission denied. Please allow mic access and try again.');
+        } else if (err && err.name === 'NotFoundError') {
+            showError('No microphone found. Please connect a mic and try again.');
+        } else {
+            showError('Could not start mic: ' + (err ? err.message : String(err)));
+        }
+    }
+
+    function updateHandoverPanel(liveName, queueList) {
+        if (djOnAirLine) {
+            djOnAirLine.textContent = liveName ? `On Air: 🎙️ ${liveName}` : 'On Air: Nobody';
+        }
+        const q = Array.isArray(queueList) ? queueList : [];
+        if (djQueueLine) {
+            djQueueLine.textContent = q.length > 0
+                ? `Handover Queue (${q.length}): ${q.map((u, idx) => `#${idx + 1} ${u.username}`).join(', ')}`
+                : 'Handover Queue: Empty';
+        }
+        if (btnPassMic) {
+            btnPassMic.style.display = (isLiveOnAir && q.length > 0) ? '' : 'none';
+        }
+    }
+
+    async function fetchDjStatus() {
+        try {
+            const res = await fetch('/api/dj/status');
+            if (!res.ok) return;
+            const data = await res.json();
+            updateHandoverPanel(data.is_live ? data.dj_username : null, data.queue);
+        } catch (_) {}
+    }
+
+    async function startStream() {
+        hideError();
+        try {
+            await initMicPipeline(true);
+
             ws = new WebSocket(WS_PATH);
             ws.binaryType = 'arraybuffer';
 
             ws.onopen = () => {
                 isStreaming = true;
-                startTime = Date.now();
-                setUI(true);
-                startDurationTimer();
                 startVisualizer();
+            };
+
+            ws.onmessage = (event) => {
+                if (typeof event.data !== 'string') return;
+                let msg = null;
+                try {
+                    msg = JSON.parse(event.data);
+                } catch (_) {
+                    return;
+                }
+                if (!msg || msg.type !== 'dj_state') return;
+
+                if (msg.state === 'live') {
+                    const wasLive = isLiveOnAir;
+                    isLiveOnAir = true;
+                    isQueued = false;
+                    if (!wasLive) {
+                        startTime = Date.now();
+                        startDurationTimer();
+                    }
+                    setUI('live');
+                } else if (msg.state === 'queued') {
+                    isLiveOnAir = false;
+                    isQueued = true;
+                    setUI('queued', msg.position || 1);
+                }
+                updateHandoverPanel(msg.live_dj, msg.queue);
             };
 
             ws.onclose = (e) => {
                 if (e.code === 4409) {
-                    showError(e.reason || 'Another DJ is already live.');
+                    showError(e.reason || 'Another DJ session is already active.');
                 } else if (e.code === 4401) {
                     showError('Session expired. Please log in again.');
+                } else if (e.code === 1000 && e.reason) {
+                    showError(e.reason);
                 }
                 stopStream();
+                fetchDjStatus();
             };
 
             ws.onerror = () => {
@@ -147,26 +275,20 @@
                 stopStream();
             };
         } catch (err) {
-            if (err && err.name === 'NotAllowedError') {
-                showError('Microphone permission denied. Please allow mic access and try again.');
-            } else if (err && err.name === 'NotFoundError') {
-                showError('No microphone found. Please connect a mic and try again.');
-            } else {
-                showError('Could not start stream: ' + (err ? err.message : String(err)));
-            }
+            handleMicError(err);
             stopStream();
         }
     }
 
     function onAudioProcess(e) {
-        if (!isStreaming || !ws || ws.readyState !== WebSocket.OPEN) return;
-
         const left = e.inputBuffer.getChannelData(0);
+        updateLevelMeter(left);
+        if (!isLiveOnAir || !ws || ws.readyState !== WebSocket.OPEN) return;
+
         const right = e.inputBuffer.numberOfChannels > 1
             ? e.inputBuffer.getChannelData(1)
             : left;
 
-        // Interleave L/R into s16le PCM
         const len = left.length;
         const buffer = new ArrayBuffer(len * 4);
         const view = new DataView(buffer);
@@ -179,11 +301,15 @@
         }
 
         ws.send(buffer);
-        updateLevelMeter(left);
     }
 
     function stopStream() {
         isStreaming = false;
+        isLiveOnAir = false;
+        isQueued = false;
+        isPreviewing = false;
+        if (btnMicPreview) btnMicPreview.textContent = '🎧 Test Mic (Off-Air)';
+        if (btnPassMic) btnPassMic.style.display = 'none';
 
         if (ws) {
             ws.onclose = null;
@@ -204,6 +330,10 @@
             }
             captureNode.disconnect();
             captureNode = null;
+        }
+        if (monitorGainNode) {
+            monitorGainNode.disconnect();
+            monitorGainNode = null;
         }
         if (gainNode) {
             gainNode.disconnect();
@@ -226,15 +356,20 @@
         durationTimer = null;
         cancelAnimationFrame(animFrameId);
         animFrameId = null;
-        setUI(false);
+        setUI('off');
     }
 
-    function setUI(live) {
-        if (live) {
+    function setUI(mode, queuePos) {
+        if (mode === 'live') {
             btnGoLive.textContent = '⏹️ Stop';
             btnGoLive.classList.add('dj-btn-stop');
             statusPill.textContent = 'LIVE';
             statusPill.className = 'pill dj-pill-on';
+        } else if (mode === 'queued') {
+            btnGoLive.textContent = '⏹️ Leave Queue';
+            btnGoLive.classList.add('dj-btn-stop');
+            statusPill.textContent = `QUEUED #${queuePos || 1}`;
+            statusPill.className = 'pill dj-pill-off';
         } else {
             btnGoLive.textContent = '🎙️ Go Live';
             btnGoLive.classList.remove('dj-btn-stop');
@@ -344,6 +479,10 @@
     window.addEventListener('load', () => {
         clearCanvas();
         loadDjSoundboard();
+        fetchDjStatus();
+        setInterval(() => {
+            if (!isStreaming) fetchDjStatus();
+        }, 5000);
     });
     window.addEventListener('resize', () => {
         if (!isStreaming) clearCanvas();
