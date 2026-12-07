@@ -48,6 +48,10 @@ use crate::web::app::{peer_ip_from_opt, ApiError, AppEvent, AppState};
 pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/request", get(request_page))
+        .route("/now-playing", get(now_playing_tv_page))
+        .route("/overlay/obs", get(obs_overlay_page))
+        .route("/api/public/now-playing", get(get_public_now_playing))
+        .route("/api/public/cover/:request_id", get(get_public_playing_cover))
         .route("/api/events", get(sse_events))
         .route("/api/requests/search", get(search_requests_preview))
         .route("/api/requests/submit", post(submit_request))
@@ -260,6 +264,34 @@ struct NowPlayingResponse {
 }
 
 #[derive(Serialize, FromRow)]
+struct PublicUpNextItem {
+    title: String,
+    artist: Option<String>,
+    dedication: Option<String>,
+}
+
+#[derive(Serialize)]
+struct PublicNowPlayingTrack {
+    id: i64,
+    title: String,
+    artist: Option<String>,
+    thumbnail_url: Option<String>,
+    dedication: Option<String>,
+    is_looping: i64,
+}
+
+#[derive(Serialize)]
+struct PublicNowPlayingResponse {
+    is_playing: bool,
+    is_paused: bool,
+    is_live: bool,
+    elapsed: f64,
+    duration: f64,
+    track: Option<PublicNowPlayingTrack>,
+    up_next: Vec<PublicUpNextItem>,
+}
+
+#[derive(Serialize, FromRow)]
 struct AdminRequestItem {
     id: i64,
     title: String,
@@ -309,6 +341,142 @@ async fn request_page(
     Ok(state
         .render_template("request_page.html", context!(user => user))?
         .into_response())
+}
+
+async fn now_playing_tv_page(
+    State(state): State<Arc<AppState>>,
+) -> Result<axum::response::Html<String>, ApiError> {
+    state.render_template("now_playing.html", context!())
+}
+
+async fn obs_overlay_page(
+    State(state): State<Arc<AppState>>,
+) -> Result<axum::response::Html<String>, ApiError> {
+    state.render_template("obs_overlay.html", context!())
+}
+
+async fn get_public_now_playing(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<PublicNowPlayingResponse>, ApiError> {
+    let status = state.player.get_status();
+    let playing: Option<(i64, String, Option<String>, Option<String>, Option<String>, i64)> =
+        sqlx::query_as(
+            "SELECT id, title, artist, thumbnail_url, dedication, is_looping \
+             FROM music_requests WHERE status = 'playing' ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_optional(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let track = playing.map(|(id, title, artist, thumb, ded, is_looping)| {
+        let public_thumb = thumb.map(|url| {
+            if url.starts_with("/admin/api/requests/") && url.ends_with("/cover") {
+                format!("/api/public/cover/{id}")
+            } else {
+                url
+            }
+        });
+        PublicNowPlayingTrack {
+            id,
+            title,
+            artist,
+            thumbnail_url: public_thumb,
+            dedication: ded.filter(|d| !d.is_empty()),
+            is_looping,
+        }
+    });
+
+    let up_next: Vec<PublicUpNextItem> = sqlx::query_as(
+        r#"WITH ranked AS (
+               SELECT r.id, r.title, r.artist, r.dedication, r.priority, r.created_at,
+                      (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id) AS vote_count,
+                      (ROW_NUMBER() OVER (
+                          PARTITION BY COALESCE(r.user_id, -r.id)
+                          ORDER BY r.priority DESC, r.created_at ASC, r.id ASC
+                      ) - 1) AS user_slot
+               FROM music_requests r
+               WHERE r.status = 'approved'
+           )
+           SELECT title, artist, dedication
+           FROM ranked
+           ORDER BY priority DESC, (vote_count - (user_slot * 2)) DESC, created_at ASC, id ASC
+           LIMIT 3"#,
+    )
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?
+    .into_iter()
+    .map(|mut item: PublicUpNextItem| {
+        item.dedication = item.dedication.filter(|d| !d.is_empty());
+        item
+    })
+    .collect();
+
+    Ok(Json(PublicNowPlayingResponse {
+        is_playing: status.is_playing || track.is_some(),
+        is_paused: status.is_paused,
+        is_live: status.is_live,
+        elapsed: status.elapsed,
+        duration: status.duration,
+        track,
+        up_next,
+    }))
+}
+
+async fn get_public_playing_cover(
+    State(state): State<Arc<AppState>>,
+    Path(request_id): Path<i64>,
+) -> Result<Response, ApiError> {
+    let mp3_path: Option<String> = sqlx::query_scalar(
+        "SELECT mp3_path FROM music_requests WHERE id = ? AND status = 'playing'",
+    )
+    .bind(request_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?
+    .flatten();
+
+    let Some(path) = mp3_path.filter(|p| StdPath::new(p).exists()) else {
+        return Err(ApiError::not_found("Cover art not found"));
+    };
+
+    let ffmpeg_bin = if state.config.ffmpeg_path.is_empty() {
+        "ffmpeg"
+    } else {
+        &state.config.ffmpeg_path
+    };
+
+    let mut cmd = Command::new(ffmpeg_bin);
+    cmd.args([
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        &path,
+        "-an",
+        "-vcodec",
+        "mjpeg",
+        "-frames:v",
+        "1",
+        "-f",
+        "image2pipe",
+        "-",
+    ])
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .kill_on_drop(true);
+
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output())
+        .await
+        .map_err(|_| ApiError::not_found("Cover art not found"))?
+        .map_err(|_| ApiError::not_found("Cover art not found"))?;
+
+    if !output.status.success() || output.stdout.is_empty() {
+        return Err(ApiError::not_found("Cover art not found"));
+    }
+
+    Ok(([(header::CONTENT_TYPE, "image/jpeg")], output.stdout).into_response())
 }
 
 async fn search_requests_preview(
@@ -3572,5 +3740,100 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(rejected_count, 2);
+    }
+
+    #[tokio::test]
+    async fn public_tv_and_obs_displays_expose_only_playing_and_approved_tracks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::load();
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        cfg.static_dir = manifest_dir.join("static");
+        cfg.templates_dir = manifest_dir.join("templates");
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+
+        let playing_id = sqlx::query(
+            "INSERT INTO music_requests (title, artist, status, source_type, dedication, thumbnail_url) \
+             VALUES ('Live Anthem', 'DJ Room', 'playing', 'upload', 'Cheers!', '/admin/api/requests/1/cover')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        let pending_id = sqlx::query(
+            "INSERT INTO music_requests (title, artist, status, source_type) VALUES ('Secret Pending', 'X', 'pending', 'text_request')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        sqlx::query(
+            "INSERT INTO music_requests (title, artist, status, source_type) VALUES ('Next Approved', 'Band', 'approved', 'text_request')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let vban = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        let player = AudioPlayer::new(
+            Arc::clone(&vban),
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            6980,
+            vec![],
+        );
+        let state = Arc::new(AppState::new(cfg, pool, vban, player));
+        let app = create_application(state);
+
+        // Public JSON works without session cookie, rewrites cover URL, hides pending tracks
+        let api_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/public/now-playing")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(api_res.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&axum::body::to_bytes(api_res.into_body(), 16 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(body["track"]["title"], "Live Anthem");
+        assert_eq!(body["track"]["dedication"], "Cheers!");
+        assert_eq!(
+            body["track"]["thumbnail_url"],
+            format!("/api/public/cover/{playing_id}")
+        );
+        let up_next = body["up_next"].as_array().unwrap();
+        assert_eq!(up_next.len(), 1);
+        assert_eq!(up_next[0]["title"], "Next Approved");
+
+        // Public cover endpoint refuses non-playing tracks
+        let non_playing_cover = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/public/cover/{pending_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(non_playing_cover.status(), StatusCode::NOT_FOUND);
+
+        // TV and OBS pages render 200 OK without cookies
+        for page in ["/now-playing", "/overlay/obs"] {
+            let res = app
+                .clone()
+                .oneshot(Request::builder().uri(page).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK, "expected 200 for {page}");
+        }
     }
 }

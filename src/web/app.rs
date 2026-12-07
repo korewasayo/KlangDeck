@@ -736,6 +736,16 @@ mod tests {
                 ),
                 "&lt;script&gt;alert(1)&lt;",
             ),
+            (
+                "now_playing.html",
+                minijinja::context!(),
+                "KLANGDECK",
+            ),
+            (
+                "obs_overlay.html",
+                minijinja::context!(),
+                "data-mode=\"obs\"",
+            ),
         ] {
             // Raw template source must contain no inline <script> blocks or inline event handlers
             let raw_source =
@@ -778,6 +788,7 @@ mod tests {
             "/static/js/dj_pcm_processor.js",
             "/static/js/qr_poster.js",
             "/static/js/i18n_theme.js",
+            "/static/js/now_playing.js",
             "/static/manifest.webmanifest",
             "/static/icon.svg",
         ] {

@@ -1,0 +1,197 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>KlangDeck — Now Playing</title>
+    <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body {
+            min-height: 100vh;
+            background:
+                radial-gradient(circle at 20% 20%, rgba(29, 185, 84, 0.22), transparent 40%),
+                radial-gradient(circle at 80% 80%, rgba(45, 108, 223, 0.24), transparent 45%),
+                #08090d;
+            color: #f5f7fb;
+            font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+            display: flex;
+            flex-direction: column;
+            justify-content: space-between;
+            padding: 48px 56px;
+            overflow: hidden;
+        }
+        .tv-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+        }
+        .tv-brand {
+            font-size: 1.25rem;
+            font-weight: 800;
+            letter-spacing: 0.16em;
+            text-transform: uppercase;
+            color: #1db954;
+        }
+        .tv-badge {
+            padding: 8px 18px;
+            border-radius: 999px;
+            background: rgba(29, 185, 84, 0.16);
+            border: 1px solid rgba(29, 185, 84, 0.45);
+            color: #1db954;
+            font-weight: 700;
+            letter-spacing: 0.1em;
+            text-transform: uppercase;
+            font-size: 0.9rem;
+        }
+        .tv-stage {
+            display: flex;
+            align-items: center;
+            gap: 56px;
+            margin: auto 0;
+            max-width: 1400px;
+            width: 100%;
+        }
+        .tv-art {
+            width: 340px;
+            height: 340px;
+            min-width: 340px;
+            border-radius: 26px;
+            background: rgba(255, 255, 255, 0.06);
+            border: 1px solid rgba(255, 255, 255, 0.12);
+            box-shadow: 0 32px 80px rgba(0, 0, 0, 0.55);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            overflow: hidden;
+            color: #8b93a7;
+        }
+        .tv-art img {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            display: block;
+        }
+        .tv-meta {
+            flex: 1;
+            min-width: 0;
+        }
+        .tv-title {
+            font-size: clamp(2.4rem, 4.5vw, 4.4rem);
+            font-weight: 800;
+            letter-spacing: -0.03em;
+            line-height: 1.1;
+            margin-bottom: 14px;
+            word-break: break-word;
+        }
+        .tv-artist {
+            font-size: clamp(1.4rem, 2.4vw, 2.2rem);
+            color: #a3a9b8;
+            font-weight: 500;
+            margin-bottom: 22px;
+        }
+        .tv-dedication {
+            display: inline-block;
+            background: rgba(247, 183, 49, 0.14);
+            border: 1px solid rgba(247, 183, 49, 0.35);
+            color: #ffd166;
+            padding: 10px 18px;
+            border-radius: 12px;
+            font-size: 1.25rem;
+            font-style: italic;
+            margin-bottom: 26px;
+        }
+        .tv-progress-track {
+            width: 100%;
+            height: 10px;
+            background: rgba(255, 255, 255, 0.12);
+            border-radius: 999px;
+            overflow: hidden;
+        }
+        .tv-progress-fill {
+            height: 100%;
+            width: 0%;
+            background: linear-gradient(90deg, #1db954, #2d6cdf);
+            transition: width 0.5s linear;
+        }
+        .tv-times {
+            display: flex;
+            justify-content: space-between;
+            margin-top: 10px;
+            font-size: 1.05rem;
+            color: #a3a9b8;
+            font-variant-numeric: tabular-nums;
+        }
+        .tv-upnext {
+            border-top: 1px solid rgba(255, 255, 255, 0.1);
+            padding-top: 22px;
+            display: flex;
+            align-items: center;
+            gap: 24px;
+            flex-wrap: wrap;
+        }
+        .tv-upnext-label {
+            font-size: 0.95rem;
+            font-weight: 700;
+            letter-spacing: 0.12em;
+            text-transform: uppercase;
+            color: #8b93a7;
+        }
+        .tv-upnext-list {
+            display: flex;
+            gap: 16px;
+            flex-wrap: wrap;
+            flex: 1;
+        }
+        .tv-upnext-chip {
+            background: rgba(255, 255, 255, 0.06);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            border-radius: 12px;
+            padding: 10px 16px;
+            font-size: 1.05rem;
+        }
+        .tv-upnext-chip strong {
+            color: #f5f7fb;
+        }
+        .tv-upnext-chip span {
+            color: #a3a9b8;
+        }
+        @media (max-width: 900px) {
+            body { padding: 24px; }
+            .tv-stage { flex-direction: column; text-align: center; gap: 28px; }
+            .tv-art { width: 220px; height: 220px; min-width: 220px; }
+        }
+    </style>
+</head>
+<body data-mode="tv">
+    <header class="tv-header">
+        <div class="tv-brand">KLANGDECK</div>
+        <div class="tv-badge" id="np-display-badge">Standby</div>
+    </header>
+
+    <main class="tv-stage" aria-live="polite">
+        <div class="tv-art" id="np-display-art" aria-hidden="true"></div>
+        <div class="tv-meta">
+            <h1 class="tv-title" id="np-display-title">Waiting for music...</h1>
+            <p class="tv-artist" id="np-display-artist">Submit a request to get the room started</p>
+            <div class="tv-dedication" id="np-display-dedication" style="display:none;"></div>
+            <div class="tv-progress-track">
+                <div class="tv-progress-fill" id="np-display-fill"></div>
+            </div>
+            <div class="tv-times">
+                <span id="np-display-elapsed">0:00</span>
+                <span id="np-display-duration">0:00</span>
+            </div>
+        </div>
+    </main>
+
+    <footer class="tv-upnext">
+        <div class="tv-upnext-label">Up Next</div>
+        <div class="tv-upnext-list" id="np-display-upnext">
+            <span style="color:#8b93a7;">Queue is empty</span>
+        </div>
+    </footer>
+
+    <script src="/static/js/now_playing.js" defer></script>
+</body>
+</html>
