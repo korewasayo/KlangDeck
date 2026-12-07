@@ -3,102 +3,149 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>VBAN Bridge 🎵 Music Requests</title>
+    <title>KlangDeck 🎵 Music Requests</title>
     <link rel="icon" type="image/x-icon" href="/favicon.ico">
-    <link rel="stylesheet" href="/static/css/style.css?v=12">
+    <link rel="stylesheet" href="/static/css/style.css?v=14">
 </head>
 <body>
     <div class="page-shell">
         <header class="topbar">
             <div class="brand-wrap">
-                <div class="brand-mark">V</div>
+                <div class="brand-mark" aria-hidden="true">K</div>
                 <div>
-                    <div class="brand-title">VBAN Bridge</div>
-                    <div class="brand-subtitle">Music Requests</div>
+                    <div class="brand-title">KlangDeck</div>
+                    <div class="brand-subtitle" data-i18n="subtitle">Music Requests</div>
                 </div>
             </div>
 
             <div class="user-panel">
                 {% if user %}
                     {% if user.role in ['admin', 'super_admin', 'moderator'] %}
-                        <a href="/admin/dashboard" class="btn btn-primary btn-sm" style="margin-right: 8px;">Admin Page</a>
+                        <a href="/admin/dashboard" class="btn btn-primary btn-sm" data-i18n="admin_page">Admin Page</a>
                     {% endif %}
-                    <span class="user-badge">Logged in as {{ user.username }}</span>
+                    <span class="user-badge">{{ user.username }}</span>
                     <form action="/logout" method="POST" style="display: inline; margin: 0;">
-                        <button type="submit" class="btn btn-secondary btn-sm">Logout</button>
+                        <button type="submit" class="btn btn-secondary btn-sm" data-i18n="logout">Logout</button>
                     </form>
                 {% else %}
-                    <a href="/login" class="btn btn-primary btn-sm">Login</a>
+                    <a href="/login" class="btn btn-primary btn-sm" data-i18n="login">Login</a>
                 {% endif %}
             </div>
         </header>
 
         <main class="container">
+            <!-- Live Now Playing Banner -->
+            <section id="now-playing-card" class="card now-playing-card" style="display:none;" aria-live="polite">
+                <div class="np-layout">
+                    <div class="np-art" id="np-art" aria-hidden="true"></div>
+                    <div class="np-info">
+                        <div class="np-top-row">
+                            <span class="pill" id="np-status-pill" data-i18n="now_playing">Now Playing</span>
+                            <span class="np-time" id="np-time">0:00 / 0:00</span>
+                        </div>
+                        <h3 class="np-title" id="np-title">-</h3>
+                        <p class="np-artist" id="np-artist">-</p>
+                        <p class="np-dedication" id="np-dedication" style="display:none;"></p>
+                        <div class="np-progress-track" aria-hidden="true">
+                            <div class="np-progress-fill" id="np-progress-fill"></div>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
             <section class="card hero-card">
                 <div class="hero-copy">
-                    <p class="eyebrow">Request Library</p>
-                    <h2>Pick a track for the room</h2>
+                    <p class="eyebrow" data-i18n="eyebrow">Request Library</p>
+                    <h2 data-i18n="hero_heading">Pick a track for the room</h2>
                 </div>
-                <div class="tabs-nav mt-2">
-                    <button type="button" class="tab-btn active" data-tab="text">Text Request</button>
-                    <button type="button" class="tab-btn" data-tab="upload">Upload MP3</button>
+                <div class="tabs-nav mt-2" role="tablist" aria-label="Request options">
+                    <button type="button" class="tab-btn active" role="tab" aria-selected="true" aria-controls="tab-text" data-tab="text" data-i18n="tab_request">Search &amp; Request</button>
+                    <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-upload" data-tab="upload" data-i18n="tab_upload">Upload MP3</button>
+                    <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-mine" data-tab="mine" data-i18n="tab_mine">My Requests</button>
                 </div>
             </section>
 
             <section class="card request-card">
-                <!-- Text Request Form -->
-                <div id="tab-text" class="tab-pane active">
+                <!-- Text / Search Request Form -->
+                <div id="tab-text" class="tab-pane active" role="tabpanel">
                     <form id="text-request-form" class="request-form">
                         <div class="form-group">
-                            <label for="title">Song Title, Search Query, or Link</label>
-                            <input type="text" id="title" class="form-control" placeholder="e.g. Darude Sandstorm, or YouTube/Spotify/SoundCloud URL" required>
+                            <label for="title" data-i18n="label_song_query">Song Title, Search Query, or Link</label>
+                            <div class="search-input-row">
+                                <input type="text" id="title" class="form-control" placeholder="e.g. Darude Sandstorm, or YouTube/Spotify/SoundCloud URL" data-i18n-placeholder="placeholder_song_query" required>
+                                <button type="button" id="btn-search-preview" class="btn btn-secondary" data-i18n="btn_search">🔍 Search</button>
+                            </div>
                         </div>
+
+                        <div id="search-results" class="search-results" style="display:none;" aria-live="polite"></div>
+
                         <div class="form-group">
-                            <label for="artist">Artist (Optional)</label>
-                            <input type="text" id="artist" class="form-control" placeholder="Artist name">
+                            <label for="artist" data-i18n="label_artist">Artist (Optional)</label>
+                            <input type="text" id="artist" class="form-control" placeholder="Artist name" data-i18n-placeholder="placeholder_artist">
                         </div>
-                        <button type="submit" class="btn btn-primary">Submit Request</button>
+
+                        <div class="form-group">
+                            <label for="dedication" data-i18n="label_dedication">Dedication / Shout-out (Optional)</label>
+                            <input type="text" id="dedication" class="form-control" maxlength="160" placeholder="e.g. Happy Birthday Alex!" data-i18n-placeholder="placeholder_dedication">
+                        </div>
+
+                        <button type="submit" class="btn btn-primary" data-i18n="btn_submit">Submit Request</button>
                     </form>
                 </div>
 
                 <!-- Upload Request Form -->
-                <div id="tab-upload" class="tab-pane">
+                <div id="tab-upload" class="tab-pane" role="tabpanel">
                     <form id="upload-request-form" class="request-form">
                         <div class="form-group">
-                            <label for="up_title">Song Title</label>
-                            <input type="text" id="up_title" class="form-control" required placeholder="Track title">
+                            <label for="up_title" data-i18n="label_track_title">Song Title</label>
+                            <input type="text" id="up_title" class="form-control" required placeholder="Track title" data-i18n-placeholder="placeholder_track_title">
                         </div>
                         <div class="form-group">
-                            <label for="up_artist">Artist (Optional)</label>
-                            <input type="text" id="up_artist" class="form-control" placeholder="Artist name">
+                            <label for="up_artist" data-i18n="label_artist">Artist (Optional)</label>
+                            <input type="text" id="up_artist" class="form-control" placeholder="Artist name" data-i18n-placeholder="placeholder_artist">
+                        </div>
+                        <div class="form-group">
+                            <label for="up_dedication" data-i18n="label_dedication">Dedication / Shout-out (Optional)</label>
+                            <input type="text" id="up_dedication" class="form-control" maxlength="160" placeholder="e.g. For the dancefloor!" data-i18n-placeholder="placeholder_dedication">
                         </div>
 
-                        <div class="drop-zone" id="drop-zone">
-                            <div class="drop-icon">📁</div>
-                            <p>Drag & Drop an MP3 file here or click to browse</p>
-                            <p class="drop-hint">(Max 50MB)</p>
+                        <div class="drop-zone" id="drop-zone" tabindex="0" role="button" aria-label="Choose an MP3 file to upload">
+                            <div class="drop-icon" aria-hidden="true">📁</div>
+                            <p data-i18n="drop_hint_main">Drag &amp; Drop an MP3 file here or click to browse</p>
+                            <p class="drop-hint" data-i18n="drop_hint_size">(Max 50MB)</p>
                             <input type="file" id="file_input" accept="audio/mpeg,audio/mp3,.mp3">
                             <div id="file-name-display" class="file-name-display"></div>
                         </div>
 
-                        <button type="submit" class="btn btn-primary" id="upload-btn" disabled>Upload & Request</button>
+                        <button type="submit" class="btn btn-primary" id="upload-btn" disabled data-i18n="btn_upload">Upload &amp; Request</button>
                     </form>
+                </div>
+
+                <!-- My Requests Panel -->
+                <div id="tab-mine" class="tab-pane" role="tabpanel">
+                    <div class="queue-header">
+                        <h3 style="margin-bottom:0;" data-i18n="my_requests_heading">My Requests</h3>
+                        <button type="button" id="btn-refresh-mine" class="btn btn-secondary btn-sm" data-i18n="btn_refresh">Refresh</button>
+                    </div>
+                    <div class="queue-list mt-2" id="my-requests-list">
+                        <div class="queue-empty" data-i18n="loading_mine">Loading your requests...</div>
+                    </div>
                 </div>
             </section>
 
             <section class="card queue-card">
                 <div class="queue-header">
-                    <h3>Current Queue</h3>
-                    <span class="pill">Live</span>
+                    <h3 data-i18n="current_queue">Current Queue</h3>
+                    <span class="pill" data-i18n="live_badge">Live</span>
                 </div>
                 <div class="queue-list mt-2" id="queue-list">
-                    <div class="queue-empty">Loading queue...</div>
+                    <div class="queue-empty" data-i18n="loading_queue">Loading queue...</div>
                 </div>
             </section>
         </main>
     </div>
 
-    <div id="toast-container"></div>
+    <div id="toast-container" aria-live="polite" aria-atomic="true"></div>
 
     <script src="/static/js/request_page.js" defer></script>
 </body>

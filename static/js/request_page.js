@@ -1,17 +1,94 @@
 (function () {
     'use strict';
 
+    const t = (key, fallback) => {
+        if (window.KlangI18n && typeof window.KlangI18n.t === 'function') {
+            return window.KlangI18n.t(key, fallback);
+        }
+        return fallback;
+    };
+
+    function isSafeHttpUrl(raw) {
+        if (!raw || typeof raw !== 'string') return false;
+        try {
+            const parsed = new URL(raw, window.location.origin);
+            return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+        } catch (_) {
+            return false;
+        }
+    }
+
+    function createNoteSvg() {
+        const svgNS = 'http://www.w3.org/2000/svg';
+        const svg = document.createElementNS(svgNS, 'svg');
+        svg.setAttribute('width', '24');
+        svg.setAttribute('height', '24');
+        svg.setAttribute('viewBox', '0 0 24 24');
+        svg.setAttribute('fill', 'currentColor');
+        const path = document.createElementNS(svgNS, 'path');
+        path.setAttribute(
+            'd',
+            'M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z'
+        );
+        svg.appendChild(path);
+        return svg;
+    }
+
+    function buildThumbEl(url, className) {
+        const wrap = document.createElement('div');
+        wrap.className = className;
+        if (isSafeHttpUrl(url)) {
+            const img = document.createElement('img');
+            img.src = url;
+            img.alt = '';
+            img.loading = 'lazy';
+            img.referrerPolicy = 'no-referrer';
+            img.addEventListener('error', () => {
+                wrap.replaceChildren(createNoteSvg());
+            });
+            wrap.appendChild(img);
+        } else {
+            wrap.appendChild(createNoteSvg());
+        }
+        return wrap;
+    }
+
+    function formatDuration(secs) {
+        const total = Math.max(0, Math.floor(Number(secs) || 0));
+        const m = Math.floor(total / 60);
+        const s = total % 60;
+        return `${m}:${String(s).padStart(2, '0')}`;
+    }
+
+    function formatEta(waitSecs) {
+        if (waitSecs === null || waitSecs === undefined) return '';
+        const secs = Math.max(0, Math.round(Number(waitSecs) || 0));
+        if (secs < 45) return t('eta_up_next', 'Up next');
+        const mins = Math.round(secs / 60);
+        if (mins < 60) return `~${mins} min`;
+        const h = Math.floor(mins / 60);
+        const rem = mins % 60;
+        return `~${h}h ${rem}m`;
+    }
+
     // Tab Switching
     function switchTab(btn, tabId) {
-        document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+        document.querySelectorAll('.tab-btn').forEach(b => {
+            b.classList.remove('active');
+            b.setAttribute('aria-selected', 'false');
+        });
         document.querySelectorAll('.tab-pane').forEach(pane => pane.classList.remove('active'));
 
         if (btn) {
             btn.classList.add('active');
+            btn.setAttribute('aria-selected', 'true');
         }
         const target = document.getElementById(`tab-${tabId}`);
         if (target) {
             target.classList.add('active');
+        }
+        if (tabId === 'mine') {
+            fetchMyRequests();
         }
     }
 
@@ -25,7 +102,7 @@
         if (!container) return;
         const toast = document.createElement('div');
         toast.className = `toast ${type}`;
-        const prefix = type === 'success' ? '✅ ' : '❌ ';
+        const prefix = type === 'success' ? '✅ ' : (type === 'info' ? '🎵 ' : '❌ ');
         toast.textContent = prefix + String(message ?? '');
         container.appendChild(toast);
 
@@ -36,47 +113,268 @@
         }, 5000);
     }
 
-    // Text Request Submission
+    // ---- Live Now Playing ----
+    let npElapsed = 0;
+    let npDuration = 0;
+    let npIsPlaying = false;
+    let npIsPaused = false;
+    let npIsLive = false;
+    let npTrackId = null;
+
+    function renderNowPlayingTime() {
+        const timeEl = document.getElementById('np-time');
+        const fillEl = document.getElementById('np-progress-fill');
+        if (!timeEl || !fillEl) return;
+        if (npIsLive) {
+            timeEl.textContent = t('live_stream', 'LIVE STREAM');
+            fillEl.style.width = '100%';
+            return;
+        }
+        timeEl.textContent = `${formatDuration(npElapsed)} / ${formatDuration(npDuration)}`;
+        const pct = npDuration > 0 ? Math.min(100, (npElapsed / npDuration) * 100) : 0;
+        fillEl.style.width = `${pct}%`;
+    }
+
+    async function fetchNowPlaying() {
+        try {
+            const res = await fetch('/api/requests/now-playing');
+            if (!res.ok) return;
+            const data = await res.json();
+            const card = document.getElementById('now-playing-card');
+            if (!card) return;
+
+            if (!data.track) {
+                card.style.display = 'none';
+                npIsPlaying = false;
+                npTrackId = null;
+                return;
+            }
+
+            card.style.display = '';
+            npIsPlaying = Boolean(data.is_playing);
+            npIsPaused = Boolean(data.is_paused);
+            npIsLive = Boolean(data.is_live);
+            npElapsed = Number(data.elapsed) || 0;
+            npDuration = Number(data.duration) || 0;
+
+            const pill = document.getElementById('np-status-pill');
+            if (pill) {
+                if (npIsPaused) {
+                    pill.textContent = t('paused', 'Paused');
+                } else if (npIsLive) {
+                    pill.textContent = t('live_badge', 'Live');
+                } else {
+                    pill.textContent = t('now_playing', 'Now Playing');
+                }
+            }
+
+            const titleEl = document.getElementById('np-title');
+            const artistEl = document.getElementById('np-artist');
+            const dedEl = document.getElementById('np-dedication');
+            const artEl = document.getElementById('np-art');
+
+            if (titleEl) titleEl.textContent = data.track.title || 'Unknown Title';
+            if (artistEl) artistEl.textContent = data.track.artist || 'Unknown Artist';
+            if (dedEl) {
+                if (data.track.dedication) {
+                    dedEl.textContent = `💬 "${data.track.dedication}"`;
+                    dedEl.style.display = '';
+                } else {
+                    dedEl.style.display = 'none';
+                }
+            }
+            if (artEl && npTrackId !== data.track.id) {
+                npTrackId = data.track.id;
+                const thumb = buildThumbEl(data.track.thumbnail_url, 'np-art-inner');
+                artEl.replaceChildren(thumb);
+            }
+
+            renderNowPlayingTime();
+        } catch (err) {
+            console.error('Failed to fetch now playing', err);
+        }
+    }
+
+    setInterval(() => {
+        if (npIsPlaying && !npIsPaused && !npIsLive && npDuration > 0) {
+            npElapsed = Math.min(npDuration, npElapsed + 1);
+            renderNowPlayingTime();
+        }
+    }, 1000);
+
+    // ---- Search Preview ----
+    const searchBtn = document.getElementById('btn-search-preview');
+    const searchResultsEl = document.getElementById('search-results');
+
+    async function runSearchPreview() {
+        const titleInput = document.getElementById('title');
+        if (!titleInput || !searchResultsEl) return;
+        const query = titleInput.value.trim();
+        if (query.length < 2) {
+            showToast(t('search_too_short', 'Enter at least 2 characters to search.'), 'error');
+            return;
+        }
+
+        try {
+            if (searchBtn) {
+                searchBtn.disabled = true;
+                searchBtn.textContent = t('searching', 'Searching...');
+            }
+            const res = await fetch(`/api/requests/search?q=${encodeURIComponent(query)}&limit=5`);
+            if (!res.ok) {
+                const err = await res.json().catch(() => ({}));
+                showToast(err.detail || t('search_failed', 'Search failed'), 'error');
+                return;
+            }
+            const items = await res.json();
+            renderSearchResults(items);
+        } catch (_) {
+            showToast(t('network_error', 'Network error occurred'), 'error');
+        } finally {
+            if (searchBtn) {
+                searchBtn.disabled = false;
+                searchBtn.textContent = t('btn_search', '🔍 Search');
+            }
+        }
+    }
+
+    function renderSearchResults(items) {
+        if (!searchResultsEl) return;
+        searchResultsEl.style.display = 'block';
+        if (!items || items.length === 0) {
+            const empty = document.createElement('div');
+            empty.className = 'queue-empty';
+            empty.textContent = t('search_empty', 'No matching tracks found.');
+            searchResultsEl.replaceChildren(empty);
+            return;
+        }
+
+        const fragment = document.createDocumentFragment();
+        items.forEach(item => {
+            const row = document.createElement('div');
+            row.className = 'search-result-item';
+
+            row.appendChild(buildThumbEl(item.thumbnail_url, 'queue-thumb'));
+
+            const info = document.createElement('div');
+            info.className = 'queue-details';
+
+            const titleEl = document.createElement('div');
+            titleEl.className = 'queue-title';
+            titleEl.textContent = item.title || 'Unknown Title';
+
+            const subEl = document.createElement('div');
+            subEl.className = 'queue-artist';
+            const dur = item.duration_seconds > 0 ? ` · ${formatDuration(item.duration_seconds)}` : '';
+            subEl.textContent = `${item.artist || 'Unknown Artist'}${dur}`;
+
+            info.append(titleEl, subEl);
+
+            const actions = document.createElement('div');
+            actions.className = 'search-result-actions';
+
+            const pickBtn = document.createElement('button');
+            pickBtn.type = 'button';
+            pickBtn.className = 'btn btn-secondary btn-sm';
+            pickBtn.textContent = t('btn_select', 'Select');
+            pickBtn.dataset.pickUrl = item.url || '';
+            pickBtn.dataset.pickArtist = item.artist || '';
+            pickBtn.dataset.pickTitle = item.title || '';
+
+            const quickBtn = document.createElement('button');
+            quickBtn.type = 'button';
+            quickBtn.className = 'btn btn-primary btn-sm';
+            quickBtn.textContent = t('btn_quick_request', 'Request');
+            quickBtn.dataset.quickUrl = item.url || '';
+            quickBtn.dataset.quickArtist = item.artist || '';
+
+            actions.append(pickBtn, quickBtn);
+            row.append(info, actions);
+            fragment.appendChild(row);
+        });
+        searchResultsEl.replaceChildren(fragment);
+    }
+
+    if (searchBtn) {
+        searchBtn.addEventListener('click', runSearchPreview);
+    }
+
+    if (searchResultsEl) {
+        searchResultsEl.addEventListener('click', async (e) => {
+            const pick = e.target.closest('[data-pick-url]');
+            if (pick) {
+                const titleInput = document.getElementById('title');
+                const artistInput = document.getElementById('artist');
+                if (titleInput) titleInput.value = pick.dataset.pickUrl || '';
+                if (artistInput) artistInput.value = pick.dataset.pickArtist || '';
+                searchResultsEl.style.display = 'none';
+                showToast(`Selected: ${pick.dataset.pickTitle || 'track'}`, 'info');
+                return;
+            }
+            const quick = e.target.closest('[data-quick-url]');
+            if (quick) {
+                const ded = document.getElementById('dedication')?.value || '';
+                await submitTextTrack(quick.dataset.quickUrl || '', quick.dataset.quickArtist || '', ded);
+                searchResultsEl.style.display = 'none';
+            }
+        });
+    }
+
+    // ---- Text Request Submission ----
+    async function submitTextTrack(title, artist, dedication) {
+        const textForm = document.getElementById('text-request-form');
+        const btn = textForm ? textForm.querySelector('button[type="submit"]') : null;
+        try {
+            if (btn) {
+                btn.disabled = true;
+                btn.textContent = t('submitting', 'Submitting...');
+            }
+
+            const formData = new FormData();
+            formData.append('title', title);
+            formData.append('artist', artist);
+            if (dedication && dedication.trim()) {
+                formData.append('dedication', dedication.trim());
+            }
+            formData.append('type', 'text');
+
+            const response = await fetch('/api/requests/submit', {
+                method: 'POST',
+                body: formData
+            });
+
+            if (response.ok) {
+                showToast(t('toast_submitted', 'Request submitted successfully!'));
+                if (textForm) textForm.reset();
+                if (searchResultsEl) searchResultsEl.style.display = 'none';
+                fetchQueue();
+                fetchMyRequests();
+            } else {
+                const data = await response.json().catch(() => ({}));
+                showToast(data.detail || t('toast_submit_failed', 'Failed to submit request'), 'error');
+            }
+        } catch (_) {
+            showToast(t('network_error', 'Network error occurred'), 'error');
+        } finally {
+            if (btn) {
+                btn.disabled = false;
+                btn.textContent = t('btn_submit', 'Submit Request');
+            }
+        }
+    }
+
     const textForm = document.getElementById('text-request-form');
     if (textForm) {
         textForm.addEventListener('submit', async (e) => {
             e.preventDefault();
             const title = document.getElementById('title').value;
             const artist = document.getElementById('artist').value;
-            const btn = textForm.querySelector('button[type="submit"]');
-
-            try {
-                btn.disabled = true;
-                btn.textContent = 'Submitting...';
-
-                const formData = new FormData();
-                formData.append('title', title);
-                formData.append('artist', artist);
-                formData.append('type', 'text');
-
-                const response = await fetch('/api/requests/submit', {
-                    method: 'POST',
-                    body: formData
-                });
-
-                if (response.ok) {
-                    showToast('Request submitted successfully!');
-                    textForm.reset();
-                    fetchQueue();
-                } else {
-                    const data = await response.json().catch(() => ({}));
-                    showToast(data.detail || 'Failed to submit request', 'error');
-                }
-            } catch (err) {
-                showToast('Network error occurred', 'error');
-            } finally {
-                btn.disabled = false;
-                btn.textContent = 'Submit Request';
-            }
+            const dedication = document.getElementById('dedication')?.value || '';
+            await submitTextTrack(title, artist, dedication);
         });
     }
 
-    // File Upload Logic
+    // ---- File Upload Logic ----
     let selectedFile = null;
     const dropZone = document.getElementById('drop-zone');
     const fileInput = document.getElementById('file_input');
@@ -87,7 +385,7 @@
         if (files && files.length > 0) {
             selectedFile = files[0];
             if (selectedFile.size > 50 * 1024 * 1024) {
-                showToast('File is larger than 50MB limit', 'error');
+                showToast(t('file_too_large', 'File is larger than 50MB limit'), 'error');
                 if (fileInput) fileInput.value = '';
                 selectedFile = null;
                 if (uploadBtn) uploadBtn.disabled = true;
@@ -109,6 +407,13 @@
     if (dropZone && fileInput) {
         dropZone.addEventListener('click', (e) => {
             if (e.target !== fileInput) {
+                fileInput.click();
+            }
+        });
+
+        dropZone.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
                 fileInput.click();
             }
         });
@@ -144,14 +449,18 @@
 
             const title = document.getElementById('up_title').value;
             const artist = document.getElementById('up_artist').value;
+            const dedication = document.getElementById('up_dedication')?.value || '';
 
             try {
                 uploadBtn.disabled = true;
-                uploadBtn.textContent = 'Uploading...';
+                uploadBtn.textContent = t('uploading', 'Uploading...');
 
                 const formData = new FormData();
                 formData.append('title', title);
                 formData.append('artist', artist);
+                if (dedication.trim()) {
+                    formData.append('dedication', dedication.trim());
+                }
                 formData.append('file', selectedFile);
                 formData.append('type', 'upload');
 
@@ -161,25 +470,26 @@
                 });
 
                 if (response.ok) {
-                    showToast('File uploaded and requested successfully!');
+                    showToast(t('toast_uploaded', 'File uploaded and requested successfully!'));
                     uploadForm.reset();
                     if (fileNameDisplay) fileNameDisplay.textContent = '';
                     selectedFile = null;
                     fetchQueue();
+                    fetchMyRequests();
                 } else {
                     const data = await response.json().catch(() => ({}));
-                    showToast(data.detail || 'Failed to upload file', 'error');
+                    showToast(data.detail || t('toast_upload_failed', 'Failed to upload file'), 'error');
                 }
-            } catch (err) {
-                showToast('Network error occurred during upload', 'error');
+            } catch (_) {
+                showToast(t('network_error', 'Network error occurred during upload'), 'error');
             } finally {
-                uploadBtn.textContent = 'Upload & Request';
+                uploadBtn.textContent = t('btn_upload', 'Upload & Request');
                 uploadBtn.disabled = selectedFile == null;
             }
         });
     }
 
-    // Queue Fetching (XSS-safe DOM rendering)
+    // ---- Shared Queue Helpers ----
     function getBadgeClass(status) {
         switch (String(status || '').toLowerCase()) {
             case 'pending': return 'badge-pending';
@@ -188,6 +498,25 @@
             case 'played': return 'badge-played';
             case 'rejected': return 'badge-rejected';
             default: return 'badge-played';
+        }
+    }
+
+    // ---- Queue Fetching & Upvoting ----
+    const notifiedNextIds = new Set();
+
+    async function toggleVote(requestId) {
+        try {
+            const res = await fetch(`/api/requests/${encodeURIComponent(requestId)}/vote`, {
+                method: 'POST'
+            });
+            if (!res.ok) {
+                const data = await res.json().catch(() => ({}));
+                showToast(data.detail || 'Could not toggle vote', 'error');
+                return;
+            }
+            fetchQueue();
+        } catch (_) {
+            showToast(t('network_error', 'Network error occurred'), 'error');
         }
     }
 
@@ -202,51 +531,89 @@
 
             if (!queue || queue.length === 0) {
                 const empty = document.createElement('p');
-                empty.style.color = 'var(--text-secondary)';
-                empty.style.textAlign = 'center';
-                empty.style.padding = '20px';
-                empty.textContent = 'The queue is currently empty.';
+                empty.className = 'queue-empty';
+                empty.textContent = t('queue_empty', 'The queue is currently empty.');
                 queueList.replaceChildren(empty);
                 return;
             }
 
             const fragment = document.createDocumentFragment();
             queue.forEach((item, index) => {
-                const status = String(item.status || '');
+                const status = String(item.status || '').toLowerCase();
+
+                if (item.is_mine && item.queue_position === 1 && !notifiedNextIds.has(item.id)) {
+                    notifiedNextIds.add(item.id);
+                    showToast(
+                        `${t('your_song_next', 'Your song is up next!')} ${item.title || ''}`,
+                        'info'
+                    );
+                }
+
                 const row = document.createElement('div');
                 row.className = 'queue-item';
 
                 const num = document.createElement('div');
                 num.className = 'queue-number';
-                num.textContent = String(index + 1);
+                num.textContent = status === 'playing' ? '▶' : String(index + 1);
+
+                const thumb = buildThumbEl(item.thumbnail_url, 'queue-thumb');
 
                 const details = document.createElement('div');
                 details.className = 'queue-details';
 
                 const titleEl = document.createElement('div');
                 titleEl.className = 'queue-title';
-                titleEl.style.color = status.toLowerCase() === 'playing'
-                    ? 'var(--accent-green)'
-                    : 'inherit';
+                titleEl.style.color = status === 'playing' ? 'var(--accent-green)' : 'inherit';
                 titleEl.textContent = item.title || 'Unknown Title';
 
                 const artistEl = document.createElement('div');
                 artistEl.className = 'queue-artist';
                 artistEl.textContent = item.artist || 'Unknown Artist';
 
-                details.appendChild(titleEl);
-                details.appendChild(artistEl);
+                details.append(titleEl, artistEl);
+
+                if (item.dedication) {
+                    const dedEl = document.createElement('div');
+                    dedEl.className = 'queue-dedication';
+                    dedEl.textContent = `💬 "${item.dedication}"`;
+                    details.appendChild(dedEl);
+                }
 
                 const meta = document.createElement('div');
                 meta.className = 'queue-meta';
-                meta.style.display = 'flex';
-                meta.style.gap = '8px';
-                meta.style.alignItems = 'center';
+
+                if (item.is_mine) {
+                    const minePill = document.createElement('span');
+                    minePill.className = 'badge badge-approved';
+                    minePill.textContent = t('badge_yours', 'Yours');
+                    meta.appendChild(minePill);
+                }
+
+                if (status === 'approved' && item.estimated_wait_seconds !== null && item.estimated_wait_seconds !== undefined) {
+                    const etaSpan = document.createElement('span');
+                    etaSpan.className = 'eta-pill';
+                    etaSpan.textContent = formatEta(item.estimated_wait_seconds);
+                    meta.appendChild(etaSpan);
+                }
+
+                if (status === 'approved') {
+                    const voteBtn = document.createElement('button');
+                    voteBtn.type = 'button';
+                    voteBtn.className = `vote-btn${item.user_voted ? ' voted' : ''}`;
+                    voteBtn.dataset.voteId = String(item.id);
+                    voteBtn.setAttribute('aria-pressed', item.user_voted ? 'true' : 'false');
+                    voteBtn.setAttribute(
+                        'aria-label',
+                        `Upvote ${item.title || 'track'} (${item.vote_count || 0} votes)`
+                    );
+                    voteBtn.textContent = `▲ ${item.vote_count || 0}`;
+                    meta.appendChild(voteBtn);
+                }
 
                 if (item.is_looping) {
                     const loopSpan = document.createElement('span');
                     loopSpan.title = 'This track will repeat';
-                    loopSpan.style.fontSize = '1.1rem';
+                    loopSpan.style.fontSize = '1.05rem';
                     loopSpan.style.color = 'var(--accent-blue)';
                     loopSpan.textContent = '🔁';
                     meta.appendChild(loopSpan);
@@ -257,9 +624,7 @@
                 badge.textContent = status;
                 meta.appendChild(badge);
 
-                row.appendChild(num);
-                row.appendChild(details);
-                row.appendChild(meta);
+                row.append(num, thumb, details, meta);
                 fragment.appendChild(row);
             });
 
@@ -269,19 +634,155 @@
         }
     }
 
-    fetchQueue();
+    const queueListEl = document.getElementById('queue-list');
+    if (queueListEl) {
+        queueListEl.addEventListener('click', (e) => {
+            const btn = e.target.closest('[data-vote-id]');
+            if (!btn) return;
+            toggleVote(btn.dataset.voteId);
+        });
+    }
 
-    // Live updates via Server-Sent Events with a slow disconnected fallback
+    // ---- My Requests Panel ----
+    async function cancelMyRequest(requestId) {
+        try {
+            const res = await fetch(`/api/requests/${encodeURIComponent(requestId)}/cancel`, {
+                method: 'DELETE'
+            });
+            if (!res.ok) {
+                const data = await res.json().catch(() => ({}));
+                showToast(data.detail || 'Could not cancel request', 'error');
+                return;
+            }
+            showToast(t('toast_cancelled', 'Request cancelled.'));
+            fetchMyRequests();
+            fetchQueue();
+        } catch (_) {
+            showToast(t('network_error', 'Network error occurred'), 'error');
+        }
+    }
+
+    async function fetchMyRequests() {
+        const listEl = document.getElementById('my-requests-list');
+        if (!listEl) return;
+        try {
+            const res = await fetch('/api/requests/mine');
+            if (!res.ok) return;
+            const rows = await res.json();
+            if (!rows || rows.length === 0) {
+                const empty = document.createElement('p');
+                empty.className = 'queue-empty';
+                empty.textContent = t('mine_empty', 'You have not submitted any requests yet.');
+                listEl.replaceChildren(empty);
+                return;
+            }
+
+            const fragment = document.createDocumentFragment();
+            rows.forEach(item => {
+                const status = String(item.status || '').toLowerCase();
+                const row = document.createElement('div');
+                row.className = 'queue-item';
+
+                row.appendChild(buildThumbEl(item.thumbnail_url, 'queue-thumb'));
+
+                const details = document.createElement('div');
+                details.className = 'queue-details';
+
+                const titleEl = document.createElement('div');
+                titleEl.className = 'queue-title';
+                titleEl.textContent = item.title || 'Unknown Title';
+
+                const artistEl = document.createElement('div');
+                artistEl.className = 'queue-artist';
+                artistEl.textContent = item.artist || 'Unknown Artist';
+                details.append(titleEl, artistEl);
+
+                if (item.dedication) {
+                    const ded = document.createElement('div');
+                    ded.className = 'queue-dedication';
+                    ded.textContent = `💬 "${item.dedication}"`;
+                    details.appendChild(ded);
+                }
+
+                if (status === 'rejected' && item.reject_reason) {
+                    const rej = document.createElement('div');
+                    rej.className = 'queue-reject-reason';
+                    rej.textContent = `${t('reject_reason_label', 'Reason')}: ${item.reject_reason}`;
+                    details.appendChild(rej);
+                }
+
+                const meta = document.createElement('div');
+                meta.className = 'queue-meta';
+
+                if (status === 'approved' && item.queue_position) {
+                    const pos = document.createElement('span');
+                    pos.className = 'eta-pill';
+                    const eta = formatEta(item.estimated_wait_seconds);
+                    pos.textContent = `#${item.queue_position} · ${eta}`;
+                    meta.appendChild(pos);
+                }
+
+                const badge = document.createElement('span');
+                badge.className = `badge ${getBadgeClass(status)}`;
+                badge.textContent = status;
+                meta.appendChild(badge);
+
+                if (item.can_cancel) {
+                    const cancelBtn = document.createElement('button');
+                    cancelBtn.type = 'button';
+                    cancelBtn.className = 'btn btn-danger btn-sm';
+                    cancelBtn.dataset.cancelId = String(item.id);
+                    cancelBtn.textContent = t('btn_cancel', 'Cancel');
+                    meta.appendChild(cancelBtn);
+                }
+
+                row.append(details, meta);
+                fragment.appendChild(row);
+            });
+            listEl.replaceChildren(fragment);
+        } catch (err) {
+            console.error('Failed to load my requests', err);
+        }
+    }
+
+    const myRequestsEl = document.getElementById('my-requests-list');
+    if (myRequestsEl) {
+        myRequestsEl.addEventListener('click', (e) => {
+            const btn = e.target.closest('[data-cancel-id]');
+            if (!btn) return;
+            cancelMyRequest(btn.dataset.cancelId);
+        });
+    }
+
+    const refreshMineBtn = document.getElementById('btn-refresh-mine');
+    if (refreshMineBtn) {
+        refreshMineBtn.addEventListener('click', fetchMyRequests);
+    }
+
+    // ---- Initial Load & SSE Live Updates ----
+    fetchQueue();
+    fetchNowPlaying();
+
     let eventSource = null;
     if (typeof EventSource !== 'undefined') {
         eventSource = new EventSource('/api/events');
         eventSource.addEventListener('queue_updated', () => {
             fetchQueue();
+            fetchNowPlaying();
+            const minePane = document.getElementById('tab-mine');
+            if (minePane && minePane.classList.contains('active')) {
+                fetchMyRequests();
+            }
+        });
+        eventSource.addEventListener('player_updated', () => {
+            fetchNowPlaying();
         });
     }
+
     setInterval(() => {
         if (!eventSource || eventSource.readyState !== EventSource.OPEN) {
             fetchQueue();
+            fetchNowPlaying();
         }
     }, 30000);
 })();

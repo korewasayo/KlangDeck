@@ -160,7 +160,25 @@
                 tdTitle.title = 'Click to play';
                 tdTitle.dataset.action = 'play';
                 tdTitle.dataset.reqId = String(item.id);
-                tdTitle.textContent = item.title || '-';
+                const titleLine = document.createElement('div');
+                titleLine.textContent = item.title || '-';
+                tdTitle.appendChild(titleLine);
+                if (item.dedication) {
+                    const dedSub = document.createElement('div');
+                    dedSub.style.fontSize = '0.8em';
+                    dedSub.style.fontWeight = '400';
+                    dedSub.style.color = 'var(--accent-yellow)';
+                    dedSub.textContent = `💬 "${item.dedication}"`;
+                    tdTitle.appendChild(dedSub);
+                }
+                if (item.vote_count > 0) {
+                    const voteSub = document.createElement('div');
+                    voteSub.style.fontSize = '0.78em';
+                    voteSub.style.fontWeight = '500';
+                    voteSub.style.color = 'var(--accent-green)';
+                    voteSub.textContent = `▲ ${item.vote_count} vote${item.vote_count === 1 ? '' : 's'}`;
+                    tdTitle.appendChild(voteSub);
+                }
 
                 const tdArtist = document.createElement('td');
                 tdArtist.style.color = 'var(--text-secondary)';

@@ -758,3 +758,203 @@ a:hover {
 .sc-track-title:hover {
     color: #fff;
 }
+
+/* ---- Guest Now Playing, Search Preview, Votes & Dedications ---- */
+.now-playing-card {
+    border-color: rgba(29, 185, 84, 0.35);
+}
+
+.np-layout {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+}
+
+.np-art,
+.np-art-inner {
+    width: 72px;
+    height: 72px;
+    min-width: 72px;
+    border-radius: 12px;
+    background: var(--bg-element);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    color: var(--text-secondary);
+}
+
+.np-art-inner img,
+.queue-thumb img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+}
+
+.np-info {
+    flex: 1;
+    min-width: 0;
+}
+
+.np-top-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 6px;
+}
+
+.np-time {
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+}
+
+.np-title {
+    margin: 0;
+    font-size: 1.15rem;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.np-artist {
+    margin: 2px 0 0;
+    color: var(--text-secondary);
+    font-size: 0.92rem;
+}
+
+.np-dedication,
+.queue-dedication {
+    margin-top: 4px;
+    font-size: 0.86rem;
+    color: var(--accent-yellow);
+    font-style: italic;
+}
+
+.queue-reject-reason {
+    margin-top: 4px;
+    font-size: 0.84rem;
+    color: var(--accent-red);
+}
+
+.np-progress-track {
+    margin-top: 10px;
+    height: 6px;
+    background: var(--bg-hover);
+    border-radius: 999px;
+    overflow: hidden;
+}
+
+.np-progress-fill {
+    height: 100%;
+    width: 0%;
+    background: var(--accent-green);
+    transition: width 0.4s linear;
+}
+
+.search-input-row {
+    display: flex;
+    gap: 10px;
+    align-items: stretch;
+}
+
+.search-input-row .form-control {
+    flex: 1;
+}
+
+.search-results {
+    margin-bottom: 16px;
+    padding: 10px;
+    border-radius: 12px;
+    background: var(--bg-soft);
+    border: 1px solid var(--border-color);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.search-result-item {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: var(--bg-element);
+}
+
+.search-result-actions {
+    display: flex;
+    gap: 6px;
+    flex-shrink: 0;
+}
+
+.queue-thumb {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    border-radius: 8px;
+    background: var(--bg-element);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    color: var(--text-secondary);
+}
+
+.queue-meta {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+}
+
+.eta-pill {
+    font-size: 0.78rem;
+    color: var(--text-secondary);
+    background: var(--bg-element);
+    border: 1px solid var(--border-color);
+    border-radius: 999px;
+    padding: 3px 9px;
+    white-space: nowrap;
+}
+
+.vote-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border-color);
+    background: var(--bg-element);
+    color: var(--text-primary);
+    font-size: 0.84rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.15s, border-color 0.15s, color 0.15s;
+}
+
+.vote-btn:hover {
+    border-color: var(--accent-green);
+}
+
+.vote-btn.voted {
+    background: rgba(29, 185, 84, 0.2);
+    border-color: var(--accent-green);
+    color: var(--accent-green);
+}
+
+@media (max-width: 640px) {
+    .search-input-row {
+        flex-direction: column;
+    }
+    .search-result-item {
+        flex-wrap: wrap;
+    }
+    .np-layout {
+        flex-direction: column;
+        align-items: flex-start;
+    }
+}
