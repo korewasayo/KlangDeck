@@ -19,6 +19,7 @@ use tokio::sync::{broadcast, Mutex as AsyncMutex, Semaphore};
 use tower_http::services::{ServeDir, ServeFile};
 use tracing::{error, warn};
 
+use crate::audio::live_stream::LiveStreamHub;
 use crate::audio::player::AudioPlayer;
 use crate::config::AppConfig;
 use crate::database::models::add_audit_log;
@@ -76,6 +77,7 @@ pub struct AppState {
     pub db: SqlitePool,
     pub vban: Arc<VbanEngine>,
     pub player: AudioPlayer,
+    pub live_stream: Arc<LiveStreamHub>,
     pub rate_limiter: Arc<RateLimiter>,
     pub templates: Arc<Environment<'static>>,
     pub active_dj: Arc<Mutex<Option<AuthenticatedUser>>>,
@@ -103,12 +105,17 @@ impl AppState {
         ));
         let download_semaphore = Arc::new(Semaphore::new(config.max_concurrent_downloads.max(1)));
         let (events, _) = broadcast::channel(64);
+        let live_stream = Arc::new(LiveStreamHub::new(
+            config.ffmpeg_path.clone(),
+            player.clone(),
+        ));
 
         Self {
             config,
             db,
             vban,
             player,
+            live_stream,
             rate_limiter,
             templates: Arc::new(env),
             active_dj: Arc::new(Mutex::new(None)),

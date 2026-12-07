@@ -248,6 +248,7 @@ pub struct AudioPlayer {
     vban_text_counter: Arc<AtomicU32>,
     mixer: AudioMixer,
     events_tx: broadcast::Sender<PlaybackEvent>,
+    pcm_tap_tx: broadcast::Sender<Vec<u8>>,
 }
 
 impl AudioPlayer {
@@ -260,6 +261,7 @@ impl AudioPlayer {
         downloader_proxies: Vec<String>,
     ) -> Self {
         let (events_tx, _) = broadcast::channel(32);
+        let (pcm_tap_tx, _) = broadcast::channel(128);
         Self {
             inner: Arc::new(Mutex::new(PlayerInner::default())),
             vban_engine,
@@ -275,6 +277,20 @@ impl AudioPlayer {
             vban_text_counter: Arc::new(AtomicU32::new(0)),
             mixer: AudioMixer::default(),
             events_tx,
+            pcm_tap_tx,
+        }
+    }
+
+    /// Subscribe to real-time post-mixer stereo 48 kHz `s16le` PCM frames (for Listen-Along streaming).
+    pub fn subscribe_pcm_tap(&self) -> broadcast::Receiver<Vec<u8>> {
+        self.pcm_tap_tx.subscribe()
+    }
+
+    /// Publish a post-mixer stereo 48 kHz `s16le` PCM frame to active Listen-Along subscribers.
+    /// No-ops without allocation when no listener encoder is subscribed.
+    pub fn publish_pcm_tap(&self, pcm: &[u8]) {
+        if !pcm.is_empty() && self.pcm_tap_tx.receiver_count() > 0 {
+            let _ = self.pcm_tap_tx.send(pcm.to_vec());
         }
     }
 
@@ -1054,6 +1070,7 @@ impl AudioPlayer {
                 apply_linear_gain_s16le(&mut mix_pcm, master_gain);
             }
             self.mixer.process_music_frame(&mut mix_pcm, FRAME_DURATION_MS);
+            self.publish_pcm_tap(&mix_pcm);
 
             // 6. Pace & send VBAN packets
             let wait = pacer.next_wait(Instant::now());
@@ -1227,6 +1244,7 @@ impl AudioPlayer {
                 apply_linear_gain_s16le(&mut pcm_buf, master_gain);
             }
             self.mixer.process_music_frame(&mut pcm_buf, FRAME_DURATION_MS);
+            self.publish_pcm_tap(&pcm_buf);
 
             let wait = pacer.next_wait(Instant::now());
             if !wait.is_zero() {
@@ -1382,6 +1400,7 @@ impl AudioPlayer {
             1.0
         };
         let mixer_ref = self.mixer.clone();
+        let pcm_tap_tx = self.pcm_tap_tx.clone();
         std::thread::Builder::new()
             .name("soundboard-oneshot".to_string())
             .spawn(move || {
@@ -1396,6 +1415,9 @@ impl AudioPlayer {
                 while mixer_ref.active_overlay_count() > 0 {
                     buf.fill(0);
                     mixer_ref.process_music_frame(&mut buf, FRAME_DURATION_MS);
+                    if pcm_tap_tx.receiver_count() > 0 {
+                        let _ = pcm_tap_tx.send(buf.to_vec());
+                    }
                     let wait = pacer.next_wait(Instant::now());
                     if !wait.is_zero() {
                         std::thread::sleep(wait);

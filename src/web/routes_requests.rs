@@ -56,6 +56,8 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/overlay/obs", get(obs_overlay_page))
         .route("/api/public/now-playing", get(get_public_now_playing))
         .route("/api/public/cover/:request_id", get(get_public_playing_cover))
+        .route("/api/stream/live.mp3", get(stream_live_mp3))
+        .route("/api/stream/status", get(get_live_stream_status))
         .route("/api/events", get(sse_events))
         .route("/api/requests/search", get(search_requests_preview))
         .route("/api/requests/submit", post(submit_request))
@@ -550,6 +552,70 @@ async fn get_public_playing_cover(
     }
 
     Ok(([(header::CONTENT_TYPE, "image/jpeg")], output.stdout).into_response())
+}
+
+async fn get_live_stream_status(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "view_queue")
+        .await?;
+    Ok(Json(json!(state.live_stream.status())))
+}
+
+async fn stream_live_mp3(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "view_queue")
+        .await?;
+
+    let mut sub = state
+        .live_stream
+        .subscribe()
+        .map_err(ApiError::too_many_requests)?;
+
+    let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        loop {
+            match sub.rx.recv().await {
+                Ok(chunk) => {
+                    if writer.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                }
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => break,
+            }
+        }
+        // Dropping `sub` decrements the active listener count automatically.
+        drop(sub);
+    });
+
+    let stream = ReaderStream::new(reader);
+    let mut resp = Response::new(Body::from_stream(stream));
+    let resp_headers = resp.headers_mut();
+    resp_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("audio/mpeg"),
+    );
+    resp_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache"),
+    );
+    resp_headers.insert(
+        header::HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    resp_headers.insert(
+        header::HeaderName::from_static("icy-name"),
+        HeaderValue::from_static("KlangDeck Live"),
+    );
+    Ok(resp)
 }
 
 async fn search_requests_preview(
@@ -5562,5 +5628,74 @@ mod tests {
                 .unwrap();
             assert_eq!(res.status(), StatusCode::BAD_REQUEST, "expected 400 for {bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn live_stream_status_and_auth_enforce_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::load();
+        cfg.static_dir = dir.path().join("static");
+        cfg.templates_dir = dir.path().join("templates");
+        cfg.ffmpeg_path = "nonexistent-ffmpeg-bin".to_string();
+
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+
+        let guest_id: i64 = sqlx::query(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('listener', '', 'guest', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        let guest_tok = generate_session_token(&pool, guest_id, "unknown", 30)
+            .await
+            .unwrap();
+
+        let vban = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        let player = AudioPlayer::new(
+            Arc::clone(&vban),
+            cfg.ffmpeg_path.clone(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            6980,
+            vec![],
+        );
+        let state = Arc::new(AppState::new(cfg, pool, vban, player));
+        let app = create_application(state);
+
+        // Unauthenticated requests are rejected with 401
+        for uri in ["/api/stream/status", "/api/stream/live.mp3"] {
+            let res = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "expected 401 for {uri}");
+        }
+
+        // Authenticated guest can read Listen-Along status
+        let status_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/stream/status")
+                    .header(header::COOKIE, format!("session_token={guest_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status_res.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(
+            &axum::body::to_bytes(status_res.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["listeners"], 0);
+        assert_eq!(body["max_listeners"], 64);
+        assert_eq!(body["encoder_active"], false);
+        assert_eq!(body["stream_url"], "/api/stream/live.mp3");
     }
 }

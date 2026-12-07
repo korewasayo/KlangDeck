@@ -797,6 +797,74 @@
         refreshMineBtn.addEventListener('click', fetchMyRequests);
     }
 
+    // ---- Opt-in HTTP Listen-Along Stream ----
+    const listenToggleBtn = document.getElementById('btn-listen-along');
+    const listenBar = document.getElementById('listen-along-bar');
+    const listenAudio = document.getElementById('listen-along-audio');
+    const listenStatus = document.getElementById('listen-along-status');
+    const listenStopBtn = document.getElementById('btn-listen-stop');
+    let isListeningAlong = false;
+
+    function stopListenAlong() {
+        isListeningAlong = false;
+        if (listenAudio) {
+            listenAudio.pause();
+            listenAudio.removeAttribute('src');
+            listenAudio.load();
+        }
+        if (listenBar) {
+            listenBar.style.display = 'none';
+        }
+        if (listenToggleBtn) {
+            listenToggleBtn.textContent = '🎧 Listen Along';
+            listenToggleBtn.classList.remove('btn-primary');
+            listenToggleBtn.classList.add('btn-secondary');
+        }
+    }
+
+    function startListenAlong() {
+        if (!listenAudio || !listenBar) return;
+        isListeningAlong = true;
+        listenBar.style.display = '';
+        if (listenStatus) {
+            listenStatus.textContent = 'Streaming live station audio (192 kbps MP3)';
+        }
+        if (listenToggleBtn) {
+            listenToggleBtn.textContent = '🔇 Stop Listening';
+            listenToggleBtn.classList.remove('btn-secondary');
+            listenToggleBtn.classList.add('btn-primary');
+        }
+        listenAudio.src = `/api/stream/live.mp3?t=${Date.now()}`;
+        const playPromise = listenAudio.play();
+        if (playPromise && typeof playPromise.catch === 'function') {
+            playPromise.catch(() => {
+                if (listenStatus) {
+                    listenStatus.textContent = 'Press Play on the audio bar to start listening.';
+                }
+            });
+        }
+    }
+
+    if (listenToggleBtn) {
+        listenToggleBtn.addEventListener('click', () => {
+            if (isListeningAlong) {
+                stopListenAlong();
+            } else {
+                startListenAlong();
+            }
+        });
+    }
+    if (listenStopBtn) {
+        listenStopBtn.addEventListener('click', stopListenAlong);
+    }
+    if (listenAudio) {
+        listenAudio.addEventListener('error', () => {
+            if (isListeningAlong && listenStatus) {
+                listenStatus.textContent = 'Live stream unavailable (check FFmpeg / connection).';
+            }
+        });
+    }
+
     // ---- Initial Load & SSE Live Updates ----
     fetchQueue();
     fetchNowPlaying();

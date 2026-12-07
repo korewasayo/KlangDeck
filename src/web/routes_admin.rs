@@ -1374,6 +1374,7 @@ async fn get_prometheus_metrics(
             .await
             .unwrap_or(0);
     let active_sessions: i64 = count_active_sessions(&state.db).await.unwrap_or(0);
+    let listen_along_listeners = state.live_stream.listener_count();
 
     let body = format!(
         "# HELP klangdeck_db_ok Whether the SQLite database responded to a health probe (1=ok, 0=degraded).\n\
@@ -1399,7 +1400,10 @@ async fn get_prometheus_metrics(
          klangdeck_queue_pending {queue_pending}\n\
          # HELP klangdeck_active_sessions Number of non-expired user sessions.\n\
          # TYPE klangdeck_active_sessions gauge\n\
-         klangdeck_active_sessions {active_sessions}\n"
+         klangdeck_active_sessions {active_sessions}\n\
+         # HELP klangdeck_listen_along_listeners Number of active HTTP Listen-Along MP3 stream listeners.\n\
+         # TYPE klangdeck_listen_along_listeners gauge\n\
+         klangdeck_listen_along_listeners {listen_along_listeners}\n"
     );
 
     let mut resp = body.into_response();

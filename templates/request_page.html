@@ -23,6 +23,9 @@
             </div>
 
             <div class="user-panel">
+                {% if user %}
+                    <button type="button" id="btn-listen-along" class="btn btn-secondary btn-sm">🎧 Listen Along</button>
+                {% endif %}
                 <button type="button" id="btn-lang-toggle" class="btn btn-secondary btn-sm">EN / DE</button>
                 <button type="button" id="btn-theme-toggle" class="btn btn-secondary btn-sm">☀️ Light</button>
                 {% if user %}
@@ -40,6 +43,18 @@
         </header>
 
         <main id="main-content" class="container">
+            <!-- Opt-in HTTP Listen-Along Stream Bar -->
+            <section id="listen-along-bar" class="card" style="display:none; padding: 12px 16px;" aria-live="polite">
+                <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin-bottom:8px;">
+                    <div style="display:flex; align-items:center; gap:8px;">
+                        <span class="pill">🎧 Live Stream</span>
+                        <span id="listen-along-status" style="font-size:0.85rem; color:var(--text-muted);">Connecting to station audio...</span>
+                    </div>
+                    <button type="button" id="btn-listen-stop" class="btn btn-secondary btn-sm">Stop</button>
+                </div>
+                <audio id="listen-along-audio" controls preload="none" style="width:100%; height:36px;"></audio>
+            </section>
+
             <!-- Live Now Playing Banner -->
             <section id="now-playing-card" class="card now-playing-card" style="display:none;" aria-live="polite">
                 <div class="np-layout">

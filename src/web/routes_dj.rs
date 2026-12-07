@@ -142,6 +142,11 @@ impl DjVbanEmitter {
             return;
         }
 
+        if !music_actively_streaming && self.sr_byte == 3 && pcm.len() >= 4 {
+            let aligned_len = pcm.len() - (pcm.len() % 4);
+            state.player.publish_pcm_tap(&pcm[..aligned_len]);
+        }
+
         let packets =
             build_dj_vban_packets(pcm, self.sr_byte, &self.stream_name, &mut self.frame_counter);
         if packets.is_empty() {
