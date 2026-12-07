@@ -337,6 +337,8 @@ pub struct StationRules {
     pub max_duration_secs: i64,
     pub duplicate_window_minutes: i64,
     pub blocked_keywords: Vec<String>,
+    #[serde(default)]
+    pub library_max_mb: i64,
 }
 
 impl Default for StationRules {
@@ -347,6 +349,7 @@ impl Default for StationRules {
             max_duration_secs: 600,
             duplicate_window_minutes: 60,
             blocked_keywords: Vec::new(),
+            library_max_mb: 0,
         }
     }
 }
@@ -355,6 +358,7 @@ impl StationRules {
     pub fn normalized(mut self) -> Self {
         self.max_duration_secs = self.max_duration_secs.clamp(0, 7200);
         self.duplicate_window_minutes = self.duplicate_window_minutes.clamp(0, 1440);
+        self.library_max_mb = self.library_max_mb.clamp(0, 1_048_576);
         let mut seen = std::collections::HashSet::new();
         self.blocked_keywords = self
             .blocked_keywords
@@ -418,6 +422,11 @@ pub async fn load_station_rules(pool: &SqlitePool) -> StationRules {
                     rules.blocked_keywords = list;
                 }
             }
+            "library_max_mb" => {
+                if let Ok(n) = v.parse::<i64>() {
+                    rules.library_max_mb = n;
+                }
+            }
             _ => {}
         }
     }
@@ -430,12 +439,13 @@ pub async fn save_station_rules(
 ) -> Result<StationRules, sqlx::Error> {
     let clean = rules.clone().normalized();
     let blocked_json = serde_json::to_string(&clean.blocked_keywords).unwrap_or_else(|_| "[]".to_string());
-    let pairs: [(&str, String); 5] = [
+    let pairs: [(&str, String); 6] = [
         ("auto_approve", if clean.auto_approve { "1" } else { "0" }.to_string()),
         ("auto_dj_enabled", if clean.auto_dj_enabled { "1" } else { "0" }.to_string()),
         ("max_duration_secs", clean.max_duration_secs.to_string()),
         ("duplicate_window_minutes", clean.duplicate_window_minutes.to_string()),
         ("blocked_keywords", blocked_json),
+        ("library_max_mb", clean.library_max_mb.to_string()),
     ];
     for (key, val) in pairs {
         sqlx::query(

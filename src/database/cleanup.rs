@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use tracing::{info, warn};
 
+use crate::database::library::enforce_library_disk_quota;
+use crate::database::models::load_station_rules;
 use crate::security::tokens::cleanup_expired_sessions;
 
 /// How frequently the background cleanup task runs.
@@ -117,8 +119,15 @@ pub async fn run_cleanup_once(
     .await?
     .rows_affected();
 
+    let rules = load_station_rules(pool).await;
+    if rules.library_max_mb > 0 {
+        let _ = enforce_library_disk_quota(pool, rules.library_max_mb).await;
+    }
+
     let referenced_paths: Vec<String> = sqlx::query_scalar(
-        "SELECT mp3_path FROM music_requests WHERE mp3_path IS NOT NULL AND mp3_path != ''",
+        "SELECT mp3_path FROM music_requests WHERE mp3_path IS NOT NULL AND mp3_path != '' \
+         UNION \
+         SELECT mp3_path FROM media_library WHERE mp3_path IS NOT NULL AND mp3_path != ''",
     )
     .fetch_all(pool)
     .await?;

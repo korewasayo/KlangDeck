@@ -42,6 +42,7 @@ pub enum DownloadOutcome {
         thumbnail_url: String,
         duration_seconds: f64,
         has_embedded_cover: bool,
+        webpage_url: String,
     },
     LiveStream {
         title: String,
@@ -720,6 +721,7 @@ pub async fn download_audio_async(
                             thumbnail_url: String::new(),
                             duration_seconds,
                             has_embedded_cover,
+                            webpage_url: query.to_string(),
                         });
                     }
                     last_error = "spotdl finished but file not found.".to_string();
@@ -825,6 +827,7 @@ pub async fn download_audio_async(
                     thumbnail_url: meta.thumbnail,
                     duration_seconds,
                     has_embedded_cover: false,
+                    webpage_url: meta.webpage_url,
                 });
             }
             Ok(out) => {
@@ -1021,6 +1024,7 @@ pub async fn download_audio_task(
             thumbnail_url,
             duration_seconds,
             has_embedded_cover,
+            webpage_url,
         } => {
             let rules = load_station_rules(&pool).await;
             let filter_rejection = if rules.matching_blocked_keyword(&[&title, &artist]).is_some() {
@@ -1046,7 +1050,6 @@ pub async fn download_audio_task(
                 return;
             }
 
-            let path_str = mp3_path.to_string_lossy().into_owned();
             let loudness_lufs =
                 crate::audio::loudness::measure_loudness_lufs_async(&cfg.ffmpeg_path, &mp3_path)
                     .await;
@@ -1055,26 +1058,67 @@ pub async fn download_audio_task(
             } else {
                 thumbnail_url
             };
+
+            let source_hint = if !webpage_url.is_empty() {
+                Some(webpage_url.as_str())
+            } else {
+                Some(query.as_str())
+            };
+
+            let (final_path_str, final_lufs, library_id) =
+                match crate::database::library::register_or_dedup_media(
+                    &pool,
+                    &title,
+                    &artist,
+                    &mp3_path,
+                    source_hint,
+                    duration_seconds,
+                    loudness_lufs,
+                    &resolved_thumb,
+                    "download",
+                )
+                .await
+                {
+                    Ok(reg) => (reg.mp3_path, reg.loudness_lufs, Some(reg.library_id)),
+                    Err(err) => {
+                        warn!("Media library registration failed for request {request_id}: {err}");
+                        (mp3_path.to_string_lossy().into_owned(), loudness_lufs, None)
+                    }
+                };
+
             match sqlx::query(
-                "UPDATE music_requests SET mp3_path = ?, title = ?, artist = ?, thumbnail_url = ?, duration_seconds = ?, loudness_lufs = ? WHERE id = ? AND status != 'rejected'",
+                "UPDATE music_requests SET mp3_path = ?, title = ?, artist = ?, thumbnail_url = ?, duration_seconds = ?, loudness_lufs = ?, library_id = ? WHERE id = ? AND status != 'rejected'",
             )
-            .bind(&path_str)
+            .bind(&final_path_str)
             .bind(&title)
             .bind(&artist)
             .bind(&resolved_thumb)
             .bind(duration_seconds)
-            .bind(loudness_lufs)
+            .bind(final_lufs)
+            .bind(library_id)
             .bind(request_id)
             .execute(&pool)
             .await
             {
                 Ok(res) if res.rows_affected() == 0 => {
-                    // Request was deleted or rejected while downloading — remove orphaned MP3.
-                    let _ = fs::remove_file(&mp3_path);
-                    info!("Removed downloaded MP3 for already-rejected/deleted request {request_id}.");
+                    // Request was deleted or rejected while downloading — remove MP3 only if unreferenced.
+                    crate::database::library::remove_mp3_if_unreferenced(
+                        &pool,
+                        &final_path_str,
+                        Some(request_id),
+                    )
+                    .await;
+                    info!("Cleaned up download for already-rejected/deleted request {request_id}.");
                 }
                 Ok(_) => {
-                    info!("Successfully downloaded request {request_id} to {path_str}");
+                    if rules.library_max_mb > 0 {
+                        let _ = crate::database::library::enforce_library_disk_quota(
+                            &pool,
+                            rules.library_max_mb,
+                        )
+                        .await;
+                    }
+                    info!("Successfully prepared request {request_id} at {final_path_str}");
                     let _ = events.send(AppEvent::QueueUpdated);
                 }
                 Err(err) => {

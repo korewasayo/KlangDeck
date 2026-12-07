@@ -32,6 +32,10 @@ use crate::audio::downloader::{
 use crate::audio::loudness::measure_loudness_lufs_async;
 use crate::audio::mixer::MixerConfig;
 use crate::audio::station::{advance_queue, StationAdvanceError};
+use crate::database::library::{
+    enforce_library_disk_quota, find_library_by_source_url, get_library_usage,
+    register_or_dedup_media, remove_mp3_if_unreferenced, MediaLibraryRow,
+};
 use crate::database::models::{
     add_audit_log, load_station_rules, save_station_rules, StationRules,
 };
@@ -93,6 +97,15 @@ pub fn router() -> Router<Arc<AppState>> {
             post(toggle_loop),
         )
         .route("/admin/api/requests/:request_id", delete(delete_request))
+        .route("/admin/api/library", get(admin_list_library))
+        .route(
+            "/admin/api/library/:library_id/queue",
+            post(admin_queue_library_item),
+        )
+        .route(
+            "/admin/api/library/:library_id",
+            delete(admin_delete_library_item),
+        )
 }
 
 #[derive(Deserialize)]
@@ -136,6 +149,20 @@ struct StationRulesPatch {
     max_duration_secs: Option<i64>,
     duplicate_window_minutes: Option<i64>,
     blocked_keywords: Option<Vec<String>>,
+    library_max_mb: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct AdminLibraryQuery {
+    q: Option<String>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+#[derive(Deserialize, Default)]
+struct QueueLibraryPayload {
+    #[serde(default)]
+    play_next: bool,
 }
 
 #[derive(Deserialize)]
@@ -602,12 +629,6 @@ async fn submit_request(
     }
     validate_download_query(&raw_title).map_err(ApiError::bad_request)?;
 
-    let Some(queue_guard) = state.try_reserve_download_slot() else {
-        return Err(ApiError::too_many_requests(
-            "Download queue is busy. Please try again shortly.",
-        ));
-    };
-
     let mut safe_title = sanitize_metadata_value(Some(&raw_title), 200);
     if safe_title.is_empty() {
         safe_title = "Untitled Song".to_string();
@@ -619,6 +640,98 @@ async fn submit_request(
     let safe_dedication = sanitize_metadata_value(Some(&raw_dedication), 160);
 
     let rules = load_station_rules(&state.db).await;
+
+    // Fast path: reuse an already-downloaded Media Library MP3 when the URL matches.
+    if let Ok(Some(cached)) = find_library_by_source_url(&state.db, &raw_title).await {
+        if rules
+            .matching_blocked_keyword(&[&cached.title, &cached.artist, &safe_dedication])
+            .is_some()
+        {
+            return Err(ApiError::bad_request(
+                "Request blocked by the station's content filter.",
+            ));
+        }
+        if rules.exceeds_max_duration(cached.duration_seconds) {
+            return Err(ApiError::bad_request(format!(
+                "Track exceeds maximum allowed duration of {} seconds.",
+                rules.max_duration_secs
+            )));
+        }
+        if rules.duplicate_window_minutes > 0 {
+            let dup_window = format!("-{} minutes", rules.duplicate_window_minutes);
+            let dup_count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM music_requests \
+                 WHERE status != 'rejected' \
+                   AND (LOWER(TRIM(title)) = LOWER(TRIM(?)) OR library_id = ?) \
+                   AND (status IN ('pending', 'approved', 'playing') \
+                        OR datetime(created_at) >= datetime('now', ?))",
+            )
+            .bind(&cached.title)
+            .bind(cached.id)
+            .bind(&dup_window)
+            .fetch_one(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+            if dup_count > 0 {
+                return Err(ApiError::conflict(
+                    "This track is already in the queue or was played recently.",
+                ));
+            }
+        }
+
+        let initial_status = if rules.auto_approve { "approved" } else { "pending" };
+        let res = sqlx::query(
+            "INSERT INTO music_requests \
+             (user_id, title, artist, mp3_path, duration_seconds, status, source_type, \
+              thumbnail_url, loudness_lufs, dedication, library_id) \
+             VALUES (?, ?, ?, ?, ?, ?, 'text_request', ?, ?, ?, ?)",
+        )
+        .bind(user.id)
+        .bind(&cached.title)
+        .bind(&cached.artist)
+        .bind(&cached.mp3_path)
+        .bind(cached.duration_seconds)
+        .bind(initial_status)
+        .bind(&cached.thumbnail_url)
+        .bind(cached.loudness_lufs)
+        .bind(&safe_dedication)
+        .bind(cached.id)
+        .execute(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+        let request_id = res.last_insert_rowid();
+        let detail = format!(
+            "Submitted request {} reusing Media Library track {} ({})",
+            request_id, cached.id, cached.title
+        );
+        let _ = add_audit_log(
+            &state.db,
+            Some(user.id),
+            "submit_request_library_hit",
+            Some(&detail),
+            Some(&ip),
+            Some("media"),
+            Some("POST"),
+            Some("/api/requests/submit"),
+            None,
+        )
+        .await;
+        state.emit_event(AppEvent::QueueUpdated);
+
+        return Ok(Json(json!({
+            "status": "success",
+            "request_id": request_id,
+            "reused_from_library": true,
+        })));
+    }
+
+    let Some(queue_guard) = state.try_reserve_download_slot() else {
+        return Err(ApiError::too_many_requests(
+            "Download queue is busy. Please try again shortly.",
+        ));
+    };
+
     if rules
         .matching_blocked_keyword(&[&safe_title, &safe_artist, &safe_dedication])
         .is_some()
@@ -927,17 +1040,46 @@ async fn upload_request(
     }
 
     let initial_status = if rules.auto_approve { "approved" } else { "pending" };
-    let saved_path_str = saved_path.to_string_lossy().into_owned();
+    let (final_path_str, cached_lufs, library_id, reused_from_library) =
+        match register_or_dedup_media(
+            &state.db,
+            &safe_title,
+            &safe_artist,
+            &saved_path,
+            None,
+            metadata.duration,
+            None,
+            "",
+            "upload",
+        )
+        .await
+        {
+            Ok(reg) => (
+                reg.mp3_path,
+                reg.loudness_lufs,
+                Some(reg.library_id),
+                reg.reused_existing,
+            ),
+            Err(err) => {
+                warn!("Media library registration failed for upload: {err}");
+                (saved_path.to_string_lossy().into_owned(), None, None, false)
+            }
+        };
+
     let res = sqlx::query(
-        "INSERT INTO music_requests (user_id, title, artist, status, source_type, mp3_path, duration_seconds, dedication) VALUES (?, ?, ?, ?, 'upload', ?, ?, ?)",
+        "INSERT INTO music_requests \
+         (user_id, title, artist, status, source_type, mp3_path, duration_seconds, loudness_lufs, dedication, library_id) \
+         VALUES (?, ?, ?, ?, 'upload', ?, ?, ?, ?, ?)",
     )
     .bind(user.id)
     .bind(&safe_title)
     .bind(&safe_artist)
     .bind(initial_status)
-    .bind(&saved_path_str)
+    .bind(&final_path_str)
     .bind(metadata.duration)
+    .bind(cached_lufs)
     .bind(&safe_dedication)
+    .bind(library_id)
     .execute(&state.db)
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -950,6 +1092,18 @@ async fn upload_request(
             .bind(request_id)
             .execute(&state.db)
             .await;
+        if let Some(lib_id) = library_id {
+            let _ = sqlx::query(
+                "UPDATE media_library SET thumbnail_url = ? WHERE id = ? AND thumbnail_url = ''",
+            )
+            .bind(&cover_url)
+            .bind(lib_id)
+            .execute(&state.db)
+            .await;
+        }
+    }
+    if rules.library_max_mb > 0 {
+        let _ = enforce_library_disk_quota(&state.db, rules.library_max_mb).await;
     }
     let detail = format!("Uploaded mp3 request: {safe_title} by {safe_artist}");
     let _ = add_audit_log(
@@ -967,29 +1121,42 @@ async fn upload_request(
 
     state.emit_event(AppEvent::QueueUpdated);
 
-    // Analyze EBU R128 loudness asynchronously so the HTTP upload returns immediately.
-    let db_loudness = state.db.clone();
-    let ffmpeg_loudness = state.config.ffmpeg_path.clone();
-    let events_loudness = state.events.clone();
-    tokio::spawn(async move {
-        if let Some(lufs) = measure_loudness_lufs_async(&ffmpeg_loudness, &saved_path).await {
-            if sqlx::query(
-                "UPDATE music_requests SET loudness_lufs = ? WHERE id = ? AND status != 'rejected'",
-            )
-            .bind(lufs)
-            .bind(request_id)
-            .execute(&db_loudness)
-            .await
-            .is_ok()
-            {
-                let _ = events_loudness.send(AppEvent::QueueUpdated);
+    // Analyze EBU R128 loudness asynchronously if not already cached in Media Library.
+    if cached_lufs.is_none() {
+        let db_loudness = state.db.clone();
+        let ffmpeg_loudness = state.config.ffmpeg_path.clone();
+        let events_loudness = state.events.clone();
+        let loudness_path = std::path::PathBuf::from(&final_path_str);
+        tokio::spawn(async move {
+            if let Some(lufs) = measure_loudness_lufs_async(&ffmpeg_loudness, &loudness_path).await {
+                if sqlx::query(
+                    "UPDATE music_requests SET loudness_lufs = ? WHERE id = ? AND status != 'rejected'",
+                )
+                .bind(lufs)
+                .bind(request_id)
+                .execute(&db_loudness)
+                .await
+                .is_ok()
+                {
+                    if let Some(lib_id) = library_id {
+                        let _ = sqlx::query(
+                            "UPDATE media_library SET loudness_lufs = ? WHERE id = ?",
+                        )
+                        .bind(lufs)
+                        .bind(lib_id)
+                        .execute(&db_loudness)
+                        .await;
+                    }
+                    let _ = events_loudness.send(AppEvent::QueueUpdated);
+                }
             }
-        }
-    });
+        });
+    }
 
     Ok(Json(json!({
         "status": "success",
         "request_id": request_id,
+        "reused_from_library": reused_from_library,
     })))
 }
 
@@ -1371,18 +1538,16 @@ async fn cancel_own_request(
         ));
     }
 
-    if let Some(path) = mp3_path.filter(|p| !p.is_empty()) {
-        if StdPath::new(&path).exists() {
-            let _ = fs::remove_file(&path);
-        }
-    }
-
     sqlx::query("DELETE FROM music_requests WHERE id = ? AND user_id = ?")
         .bind(request_id)
         .bind(user.id)
         .execute(&state.db)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    if let Some(path) = mp3_path.filter(|p| !p.is_empty()) {
+        remove_mp3_if_unreferenced(&state.db, &path, None).await;
+    }
 
     let detail = format!("Guest cancelled own request {request_id}");
     let _ = add_audit_log(
@@ -1690,11 +1855,6 @@ async fn bulk_moderate_requests(
             .await
             .map_err(|e| ApiError::internal(e.to_string()))?
             .flatten();
-            if let Some(path) = mp3_path.filter(|p| !p.is_empty()) {
-                if StdPath::new(&path).exists() {
-                    let _ = fs::remove_file(&path);
-                }
-            }
             let res = sqlx::query(
                 "UPDATE music_requests SET status = 'rejected', mp3_path = NULL, priority = 0, \
                  reviewed_by = ?, reviewed_at = datetime('now'), reject_reason = ? \
@@ -1706,6 +1866,11 @@ async fn bulk_moderate_requests(
             .execute(&state.db)
             .await
             .map_err(|e| ApiError::internal(e.to_string()))?;
+            if res.rows_affected() > 0 {
+                if let Some(path) = mp3_path.filter(|p| !p.is_empty()) {
+                    remove_mp3_if_unreferenced(&state.db, &path, None).await;
+                }
+            }
             updated += res.rows_affected();
         }
     }
@@ -1767,10 +1932,17 @@ async fn update_station_rules(
     if let Some(v) = patch.blocked_keywords {
         rules.blocked_keywords = v;
     }
+    if let Some(v) = patch.library_max_mb {
+        rules.library_max_mb = v;
+    }
 
     let saved = save_station_rules(&state.db, &rules)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    if saved.library_max_mb > 0 {
+        let _ = enforce_library_disk_quota(&state.db, saved.library_max_mb).await;
+    }
 
     let ip = get_client_ip(peer, &headers);
     let detail = format!(
@@ -1817,12 +1989,6 @@ async fn reject_request(
             .map_err(|e| ApiError::internal(e.to_string()))?
             .flatten();
 
-    if let Some(path) = mp3_path {
-        if StdPath::new(&path).exists() {
-            let _ = fs::remove_file(&path);
-        }
-    }
-
     let reason = data.reason.unwrap_or_default();
     sqlx::query(
         "UPDATE music_requests SET status = 'rejected', mp3_path = NULL, reviewed_by = ?, reviewed_at = datetime('now'), reject_reason = ? WHERE id = ?",
@@ -1833,6 +1999,10 @@ async fn reject_request(
     .execute(&state.db)
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    if let Some(path) = mp3_path {
+        remove_mp3_if_unreferenced(&state.db, &path, None).await;
+    }
 
     let ip = get_client_ip(peer, &headers);
     let detail = format!("Rejected request {request_id}");
@@ -2437,17 +2607,15 @@ async fn delete_request(
             .map_err(|e| ApiError::internal(e.to_string()))?
             .flatten();
 
-    if let Some(path) = mp3_path {
-        if StdPath::new(&path).exists() {
-            let _ = fs::remove_file(&path);
-        }
-    }
-
     sqlx::query("DELETE FROM music_requests WHERE id = ?")
         .bind(request_id)
         .execute(&state.db)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    if let Some(path) = mp3_path {
+        remove_mp3_if_unreferenced(&state.db, &path, None).await;
+    }
 
     let ip = get_client_ip(peer, &headers);
     let detail = format!("Deleted request {request_id}");
@@ -2466,6 +2634,228 @@ async fn delete_request(
 
     state.emit_event(AppEvent::QueueUpdated);
     Ok(Json(json!({"status": "success"})))
+}
+
+async fn admin_list_library(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Query(params): Query<AdminLibraryQuery>,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "view_dashboard")
+        .await?;
+
+    let limit = params.limit.unwrap_or(100).clamp(1, 500);
+    let offset = params.offset.unwrap_or(0).max(0);
+    let query_text = params.q.unwrap_or_default().trim().to_string();
+
+    let (items, filtered_total): (Vec<MediaLibraryRow>, i64) = if query_text.is_empty() {
+        let rows: Vec<MediaLibraryRow> = sqlx::query_as(
+            "SELECT id, title, artist, mp3_path, file_sha256, canonical_source_url, \
+                    file_size_bytes, duration_seconds, loudness_lufs, thumbnail_url, \
+                    source_type, play_count, last_played_at, created_at \
+             FROM media_library \
+             ORDER BY play_count DESC, id DESC LIMIT ? OFFSET ?",
+        )
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media_library")
+            .fetch_one(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        (rows, total)
+    } else {
+        let pattern = format!("%{}%", query_text.to_lowercase());
+        let rows: Vec<MediaLibraryRow> = sqlx::query_as(
+            "SELECT id, title, artist, mp3_path, file_sha256, canonical_source_url, \
+                    file_size_bytes, duration_seconds, loudness_lufs, thumbnail_url, \
+                    source_type, play_count, last_played_at, created_at \
+             FROM media_library \
+             WHERE LOWER(title) LIKE ? OR LOWER(artist) LIKE ? \
+             ORDER BY play_count DESC, id DESC LIMIT ? OFFSET ?",
+        )
+        .bind(&pattern)
+        .bind(&pattern)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM media_library WHERE LOWER(title) LIKE ? OR LOWER(artist) LIKE ?",
+        )
+        .bind(&pattern)
+        .bind(&pattern)
+        .fetch_one(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+        (rows, total)
+    };
+
+    let (total_tracks, total_bytes) = get_library_usage(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let rules = load_station_rules(&state.db).await;
+
+    Ok(Json(json!({
+        "items": items,
+        "total": filtered_total,
+        "total_tracks": total_tracks,
+        "total_bytes": total_bytes,
+        "quota_mb": rules.library_max_mb,
+    })))
+}
+
+async fn admin_queue_library_item(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Path(library_id): Path<i64>,
+    payload: Option<Json<QueueLibraryPayload>>,
+) -> Result<Json<Value>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let user = state
+        .require_permission(&headers, peer, "manage_requests")
+        .await?;
+
+    let item: Option<MediaLibraryRow> = sqlx::query_as(
+        "SELECT id, title, artist, mp3_path, file_sha256, canonical_source_url, \
+                file_size_bytes, duration_seconds, loudness_lufs, thumbnail_url, \
+                source_type, play_count, last_played_at, created_at \
+         FROM media_library WHERE id = ?",
+    )
+    .bind(library_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let item = item.ok_or_else(|| ApiError::not_found("Library track not found"))?;
+    if !StdPath::new(&item.mp3_path).is_file() {
+        return Err(ApiError::not_found(
+            "Library audio file is missing on disk",
+        ));
+    }
+
+    let play_next = payload.map(|Json(p)| p.play_next).unwrap_or(false);
+    let priority: i64 = if play_next {
+        let max_prio: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(priority), 0) FROM music_requests WHERE status = 'approved'",
+        )
+        .fetch_one(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+        max_prio + 1
+    } else {
+        0
+    };
+
+    let res = sqlx::query(
+        "INSERT INTO music_requests \
+         (user_id, title, artist, status, mp3_path, duration_seconds, source_type, \
+          reviewed_by, reviewed_at, thumbnail_url, loudness_lufs, priority, library_id) \
+         VALUES (?, ?, ?, 'approved', ?, ?, 'text_request', ?, datetime('now'), ?, ?, ?, ?)",
+    )
+    .bind(user.id)
+    .bind(&item.title)
+    .bind(&item.artist)
+    .bind(&item.mp3_path)
+    .bind(item.duration_seconds)
+    .bind(user.id)
+    .bind(&item.thumbnail_url)
+    .bind(item.loudness_lufs)
+    .bind(priority)
+    .bind(item.id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let request_id = res.last_insert_rowid();
+    let ip = get_client_ip(peer, &headers);
+    let detail = format!(
+        "Queued Media Library track {} ('{}') as request {} (play_next={})",
+        item.id, item.title, request_id, play_next
+    );
+    let _ = add_audit_log(
+        &state.db,
+        Some(user.id),
+        "queue_library_track",
+        Some(&detail),
+        Some(&ip),
+        Some("media"),
+        Some("POST"),
+        Some("/admin/api/library/queue"),
+        None,
+    )
+    .await;
+
+    state.emit_event(AppEvent::QueueUpdated);
+    Ok(Json(json!({
+        "status": "success",
+        "request_id": request_id,
+        "priority": priority,
+    })))
+}
+
+async fn admin_delete_library_item(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Path(library_id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let user = state
+        .require_permission(&headers, peer, "manage_requests")
+        .await?;
+
+    let row: Option<(String, String)> =
+        sqlx::query_as("SELECT title, mp3_path FROM media_library WHERE id = ?")
+            .bind(library_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+    let Some((title, mp3_path)) = row else {
+        return Err(ApiError::not_found("Library track not found"));
+    };
+
+    sqlx::query("DELETE FROM media_library WHERE id = ?")
+        .bind(library_id)
+        .execute(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let _ = sqlx::query(
+        "UPDATE music_requests SET mp3_path = NULL, library_id = NULL \
+         WHERE mp3_path = ? AND status IN ('played', 'rejected')",
+    )
+    .bind(&mp3_path)
+    .execute(&state.db)
+    .await;
+
+    let file_removed = remove_mp3_if_unreferenced(&state.db, &mp3_path, None).await;
+
+    let ip = get_client_ip(peer, &headers);
+    let detail = format!("Deleted Media Library track {library_id} ('{title}')");
+    let _ = add_audit_log(
+        &state.db,
+        Some(user.id),
+        "delete_library_track",
+        Some(&detail),
+        Some(&ip),
+        Some("media"),
+        Some("DELETE"),
+        Some("/admin/api/library"),
+        None,
+    )
+    .await;
+
+    Ok(Json(json!({
+        "status": "success",
+        "file_removed": file_removed,
+    })))
 }
 
 #[cfg(test)]
@@ -3994,5 +4384,223 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[tokio::test]
+    async fn media_library_reuses_cached_url_preserves_shared_mp3_and_supports_admin_crud() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::load();
+        cfg.static_dir = dir.path().join("static");
+        cfg.templates_dir = dir.path().join("templates");
+        cfg.upload_dir = dir.path().join("mp3");
+        fs::create_dir_all(&cfg.upload_dir).unwrap();
+
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+        seed_super_admin(&pool, "admin", "hash").await.unwrap();
+
+        let admin_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let guest_id: i64 = sqlx::query(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('guest_lib', '', 'guest', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        let admin_tok = generate_session_token(&pool, admin_id, "unknown", 30)
+            .await
+            .unwrap();
+        let guest_tok = generate_session_token(&pool, guest_id, "unknown", 30)
+            .await
+            .unwrap();
+
+        let vban = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        let player = AudioPlayer::new(
+            Arc::clone(&vban),
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            6980,
+            vec![],
+        );
+        let state = Arc::new(AppState::new(cfg, pool.clone(), vban, player));
+        let app = create_application(state);
+
+        // Seed a real MP3 file in media_library for a canonical YouTube URL
+        let cached_file = dir.path().join("mp3").join("cached_song.mp3");
+        fs::write(&cached_file, b"ID3fake-mp3-audio-payload").unwrap();
+        let reg = register_or_dedup_media(
+            &pool,
+            "Cached Hit",
+            "Cached Artist",
+            &cached_file,
+            Some("https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+            212.0,
+            Some(-13.5),
+            "https://img.example.com/thumb.jpg",
+            "download",
+        )
+        .await
+        .unwrap();
+
+        // 1. Guest submitting a variant URL hits Media Library cache immediately without downloading
+        let submit_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/requests/submit")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(header::COOKIE, format!("session_token={guest_tok}"))
+                    .body(Body::from(
+                        "title=https%3A%2F%2Fyoutu.be%2FdQw4w9WgXcQ%3Fsi%3Dshare123&dedication=Party",
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(submit_res.status(), StatusCode::OK);
+        let submit_body = axum::body::to_bytes(submit_res.into_body(), 4096)
+            .await
+            .unwrap();
+        let submit_json: Value = serde_json::from_slice(&submit_body).unwrap();
+        assert_eq!(submit_json["reused_from_library"], true);
+        let req_id = submit_json["request_id"].as_i64().unwrap();
+
+        let (stored_title, stored_lib_id): (String, Option<i64>) =
+            sqlx::query_as("SELECT title, library_id FROM music_requests WHERE id = ?")
+                .bind(req_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored_title, "Cached Hit");
+        assert_eq!(stored_lib_id, Some(reg.library_id));
+
+        // 2. Rejecting that request must NOT delete the shared library MP3 from disk
+        let reject_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/admin/api/requests/{req_id}/reject"))
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={admin_tok}"))
+                    .body(Body::from(r#"{"reason":"Not now"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reject_res.status(), StatusCode::OK);
+        assert!(
+            cached_file.exists(),
+            "shared Media Library MP3 must survive rejecting an individual request"
+        );
+
+        // 3. Guest cannot access /admin/api/library
+        let guest_lib = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/api/library")
+                    .header(header::COOKIE, format!("session_token={guest_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(guest_lib.status(), StatusCode::FORBIDDEN);
+
+        // 4. Admin lists/searches library and queues with play_next=true
+        let list_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/api/library?q=Cached")
+                    .header(header::COOKIE, format!("session_token={admin_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_res.status(), StatusCode::OK);
+        let list_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(list_res.into_body(), 16384)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(list_json["total"], 1);
+        assert_eq!(list_json["items"][0]["title"], "Cached Hit");
+
+        let queue_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/admin/api/library/{}/queue", reg.library_id))
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={admin_tok}"))
+                    .body(Body::from(r#"{"play_next":true}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(queue_res.status(), StatusCode::OK);
+        let queue_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(queue_res.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(queue_json["priority"].as_i64().unwrap() >= 1);
+
+        // 5. Deleting library entry while an approved request still points to it keeps the file,
+        //    then deleting that request cleans up the unreferenced MP3.
+        let del_lib = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/admin/api/library/{}", reg.library_id))
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::COOKIE, format!("session_token={admin_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_lib.status(), StatusCode::OK);
+        assert!(cached_file.exists(), "still referenced by queued request");
+
+        let queued_req_id = queue_json["request_id"].as_i64().unwrap();
+        let del_req = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/admin/api/requests/{queued_req_id}"))
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::COOKIE, format!("session_token={admin_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_req.status(), StatusCode::OK);
+        assert!(
+            !cached_file.exists(),
+            "unreferenced MP3 should be deleted once no library or request rows reference it"
+        );
     }
 }

@@ -12,6 +12,7 @@ use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
 use crate::audio::player::{AudioPlayer, PlaybackEvent};
+use crate::database::library::{record_library_play_by_path, MediaLibraryRow};
 use crate::database::models::load_station_rules;
 use crate::web::app::AppEvent;
 
@@ -127,9 +128,9 @@ pub async fn advance_queue(
             return Ok(None);
         };
 
-        let started = if let Some(ref url) = next.source_url.filter(|s| !s.is_empty()) {
+        let started = if let Some(url) = next.source_url.as_deref().filter(|s| !s.is_empty()) {
             player.play_live(url)
-        } else if let Some(ref path) = next.mp3_path.filter(|s| !s.is_empty()) {
+        } else if let Some(path) = next.mp3_path.as_deref().filter(|s| !s.is_empty()) {
             player.play_with_loudness(path, 0.0, next.loudness_lufs)
         } else {
             false
@@ -141,6 +142,9 @@ pub async fn advance_queue(
                 .execute(db)
                 .await
                 .map_err(StationAdvanceError::Db)?;
+            if let Some(ref path) = next.mp3_path {
+                record_library_play_by_path(db, path).await;
+            }
             player.send_now_playing_text(&next.title, next.artist.as_deref().unwrap_or(""));
             let _ = events.send(AppEvent::QueueUpdated);
             let _ = events.send(AppEvent::PlayerUpdated);
@@ -181,6 +185,82 @@ async fn try_start_auto_dj(
     events: &broadcast::Sender<AppEvent>,
     avoid_id: i64,
 ) -> Result<Option<i64>, StationAdvanceError> {
+    // 1. Prefer playing a track from the curated Media Library (avoiding the just-finished path).
+    let avoid_path: Option<String> = if avoid_id >= 0 {
+        sqlx::query_scalar("SELECT mp3_path FROM music_requests WHERE id = ?")
+            .bind(avoid_id)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten()
+            .flatten()
+    } else {
+        None
+    };
+
+    let mut lib_candidates: Vec<MediaLibraryRow> = sqlx::query_as(
+        "SELECT id, title, artist, mp3_path, file_sha256, canonical_source_url, \
+                file_size_bytes, duration_seconds, loudness_lufs, thumbnail_url, \
+                source_type, play_count, last_played_at, created_at \
+         FROM media_library \
+         WHERE mp3_path != '' AND (? IS NULL OR mp3_path != ?) \
+         ORDER BY COALESCE(last_played_at, '') ASC, RANDOM() LIMIT 5",
+    )
+    .bind(avoid_path.as_deref())
+    .bind(avoid_path.as_deref())
+    .fetch_all(db)
+    .await
+    .map_err(StationAdvanceError::Db)?;
+
+    if lib_candidates.is_empty() && avoid_path.is_some() {
+        lib_candidates = sqlx::query_as(
+            "SELECT id, title, artist, mp3_path, file_sha256, canonical_source_url, \
+                    file_size_bytes, duration_seconds, loudness_lufs, thumbnail_url, \
+                    source_type, play_count, last_played_at, created_at \
+             FROM media_library \
+             WHERE mp3_path != '' \
+             ORDER BY RANDOM() LIMIT 3",
+        )
+        .fetch_all(db)
+        .await
+        .map_err(StationAdvanceError::Db)?;
+    }
+
+    for lib in lib_candidates {
+        if !std::path::Path::new(&lib.mp3_path).is_file() {
+            continue;
+        }
+        if player.play_with_loudness(&lib.mp3_path, 0.0, lib.loudness_lufs) {
+            let inserted = sqlx::query(
+                "INSERT INTO music_requests \
+                 (user_id, title, artist, status, mp3_path, duration_seconds, source_type, \
+                  thumbnail_url, loudness_lufs, dedication, library_id) \
+                 VALUES (NULL, ?, ?, 'playing', ?, ?, 'text_request', ?, ?, 'Auto-DJ', ?)",
+            )
+            .bind(&lib.title)
+            .bind(&lib.artist)
+            .bind(&lib.mp3_path)
+            .bind(lib.duration_seconds)
+            .bind(&lib.thumbnail_url)
+            .bind(lib.loudness_lufs)
+            .bind(lib.id)
+            .execute(db)
+            .await
+            .map_err(StationAdvanceError::Db)?;
+            let req_id = inserted.last_insert_rowid();
+            record_library_play_by_path(db, &lib.mp3_path).await;
+            player.send_now_playing_text(&lib.title, &lib.artist);
+            let _ = events.send(AppEvent::QueueUpdated);
+            let _ = events.send(AppEvent::PlayerUpdated);
+            info!(
+                "🤖 Auto-DJ playing Media Library track {} ('{}') as request {}.",
+                lib.id, lib.title, req_id
+            );
+            return Ok(Some(req_id));
+        }
+    }
+
+    // 2. Fallback to historical played rows if Media Library has no eligible tracks yet.
     let mut candidates: Vec<AdvanceCandidateRow> = sqlx::query_as(
         "SELECT id, title, artist, mp3_path, source_url, loudness_lufs \
          FROM music_requests \
@@ -222,10 +302,11 @@ async fn try_start_auto_dj(
                 .execute(db)
                 .await
                 .map_err(StationAdvanceError::Db)?;
+            record_library_play_by_path(db, path).await;
             player.send_now_playing_text(&cand.title, cand.artist.as_deref().unwrap_or(""));
             let _ = events.send(AppEvent::QueueUpdated);
             let _ = events.send(AppEvent::PlayerUpdated);
-            info!("🤖 Auto-DJ replaying library track {} ('{}').", cand.id, cand.title);
+            info!("🤖 Auto-DJ replaying history track {} ('{}').", cand.id, cand.title);
             return Ok(Some(cand.id));
         }
     }
@@ -275,13 +356,17 @@ pub async fn record_auto_transition(
         .execute(db)
         .await?;
 
-    if let Ok(Some((title, artist))) = sqlx::query_as::<_, (String, Option<String>)>(
-        "SELECT title, artist FROM music_requests WHERE id = ?",
-    )
-    .bind(to_request_id)
-    .fetch_optional(db)
-    .await
+    if let Ok(Some((title, artist, mp3_path))) =
+        sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
+            "SELECT title, artist, mp3_path FROM music_requests WHERE id = ?",
+        )
+        .bind(to_request_id)
+        .fetch_optional(db)
+        .await
     {
+        if let Some(path) = mp3_path {
+            record_library_play_by_path(db, &path).await;
+        }
         player.send_now_playing_text(&title, artist.as_deref().unwrap_or(""));
     }
 

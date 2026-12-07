@@ -113,6 +113,7 @@
             fetchQueue();
             fetchStationRules();
         }
+        if (tabId === 'library') fetchLibrary();
         if (tabId === 'channels') fetchChannels();
         if (tabId === 'links') fetchLinks();
         if (tabId === 'invite') fetchInviteCodes();
@@ -480,12 +481,14 @@
             const autoDjEl = document.getElementById('rule-auto-dj');
             const maxDurEl = document.getElementById('rule-max-duration');
             const dupWinEl = document.getElementById('rule-dup-window');
+            const libQuotaEl = document.getElementById('rule-library-max-mb');
             const kwEl = document.getElementById('rule-blocked-keywords');
 
             if (autoApproveEl) autoApproveEl.checked = Boolean(rules.auto_approve);
             if (autoDjEl) autoDjEl.checked = Boolean(rules.auto_dj_enabled);
             if (maxDurEl) maxDurEl.value = String(rules.max_duration_secs ?? 0);
             if (dupWinEl) dupWinEl.value = String(rules.duplicate_window_minutes ?? 0);
+            if (libQuotaEl) libQuotaEl.value = String(rules.library_max_mb ?? 0);
             if (kwEl) kwEl.value = Array.isArray(rules.blocked_keywords) ? rules.blocked_keywords.join(', ') : '';
         } catch (e) {
             console.error('Failed to load station rules', e);
@@ -507,6 +510,7 @@
                     auto_dj_enabled: document.getElementById('rule-auto-dj').checked,
                     max_duration_secs: parseInt(document.getElementById('rule-max-duration').value || '0', 10),
                     duplicate_window_minutes: parseInt(document.getElementById('rule-dup-window').value || '0', 10),
+                    library_max_mb: parseInt((document.getElementById('rule-library-max-mb') || {}).value || '0', 10),
                     blocked_keywords: blockedKeywords
                 };
                 const saved = await fetchAPI('/admin/api/station/rules', 'PATCH', payload);
@@ -515,6 +519,139 @@
                     kwEl.value = saved.blocked_keywords.join(', ');
                 }
                 showToast('Station rules saved');
+            } catch (err) {
+                showToast(err.message, 'error');
+            }
+        });
+    }
+
+    // ---- Media Library ----
+    function formatLibraryDuration(secs) {
+        const s = Math.max(0, Math.floor(Number(secs) || 0));
+        if (s === 0) return '-';
+        const m = Math.floor(s / 60);
+        const rem = s % 60;
+        return `${m}:${String(rem).padStart(2, '0')}`;
+    }
+
+    function formatFileSize(bytes) {
+        const b = Number(bytes) || 0;
+        if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+        if (b >= 1024) return `${(b / 1024).toFixed(0)} KB`;
+        return `${b} B`;
+    }
+
+    async function fetchLibrary() {
+        try {
+            const searchEl = document.getElementById('library-search-input');
+            const q = searchEl ? searchEl.value.trim() : '';
+            const url = q
+                ? `/admin/api/library?q=${encodeURIComponent(q)}&limit=200`
+                : '/admin/api/library?limit=200';
+            const data = await fetchAPI(url);
+
+            const badge = document.getElementById('library-usage-badge');
+            if (badge) {
+                const usedMb = ((Number(data.total_bytes) || 0) / (1024 * 1024)).toFixed(1);
+                const quotaText = Number(data.quota_mb) > 0 ? ` / ${data.quota_mb} MB` : '';
+                badge.textContent = `${data.total_tracks || 0} tracks · ${usedMb} MB${quotaText}`;
+            }
+
+            const tbody = document.getElementById('library-tbody');
+            if (!tbody) return;
+            const items = Array.isArray(data.items) ? data.items : [];
+            if (items.length === 0) {
+                tbody.replaceChildren(createEmptyRow(7, 'No tracks in Media Library yet.'));
+                return;
+            }
+
+            const frag = document.createDocumentFragment();
+            items.forEach(item => {
+                const tr = document.createElement('tr');
+
+                const tdTitle = document.createElement('td');
+                tdTitle.style.fontWeight = '600';
+                tdTitle.textContent = item.title || '-';
+
+                const tdArtist = document.createElement('td');
+                tdArtist.style.color = 'var(--text-secondary)';
+                tdArtist.textContent = item.artist || '-';
+
+                const tdDur = document.createElement('td');
+                tdDur.textContent = formatLibraryDuration(item.duration_seconds);
+
+                const tdSize = document.createElement('td');
+                tdSize.textContent = formatFileSize(item.file_size_bytes);
+
+                const tdPlays = document.createElement('td');
+                tdPlays.textContent = String(item.play_count || 0);
+
+                const tdSrc = document.createElement('td');
+                const badgeEl = document.createElement('span');
+                badgeEl.className = 'badge badge-played';
+                badgeEl.textContent = item.source_type || 'download';
+                tdSrc.appendChild(badgeEl);
+
+                const tdActions = document.createElement('td');
+                tdActions.style.display = 'flex';
+                tdActions.style.gap = '6px';
+                tdActions.style.flexWrap = 'wrap';
+                tdActions.appendChild(createButton('btn btn-success btn-sm', '➕ Queue', {
+                    libAction: 'queue',
+                    libId: item.id
+                }));
+                tdActions.appendChild(createButton('btn btn-primary btn-sm', '⚡ Play Next', {
+                    libAction: 'play-next',
+                    libId: item.id
+                }));
+                tdActions.appendChild(createButton('btn btn-danger btn-sm', '🗑️ Delete', {
+                    libAction: 'delete',
+                    libId: item.id
+                }));
+
+                tr.append(tdTitle, tdArtist, tdDur, tdSize, tdPlays, tdSrc, tdActions);
+                frag.appendChild(tr);
+            });
+            tbody.replaceChildren(frag);
+        } catch (err) {
+            console.error('Failed to fetch media library', err);
+        }
+    }
+
+    const libraryRefreshBtn = document.getElementById('btn-refresh-library');
+    if (libraryRefreshBtn) {
+        libraryRefreshBtn.addEventListener('click', fetchLibrary);
+    }
+
+    const librarySearchInput = document.getElementById('library-search-input');
+    if (librarySearchInput) {
+        let libSearchTimer = null;
+        librarySearchInput.addEventListener('input', () => {
+            clearTimeout(libSearchTimer);
+            libSearchTimer = setTimeout(fetchLibrary, 250);
+        });
+    }
+
+    const libraryTbody = document.getElementById('library-tbody');
+    if (libraryTbody) {
+        libraryTbody.addEventListener('click', async (e) => {
+            const btn = e.target.closest('button[data-lib-action]');
+            if (!btn) return;
+            const id = btn.dataset.libId;
+            const action = btn.dataset.libAction;
+            try {
+                if (action === 'queue' || action === 'play-next') {
+                    await fetchAPI(`/admin/api/library/${id}/queue`, 'POST', {
+                        play_next: action === 'play-next'
+                    });
+                    showToast(action === 'play-next' ? 'Queued as Play Next' : 'Added to queue from library');
+                    fetchQueue();
+                } else if (action === 'delete') {
+                    if (!confirm('Delete this track from the Media Library?')) return;
+                    await fetchAPI(`/admin/api/library/${id}`, 'DELETE');
+                    showToast('Deleted from Media Library');
+                    fetchLibrary();
+                }
             } catch (err) {
                 showToast(err.message, 'error');
             }
