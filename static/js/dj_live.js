@@ -15,6 +15,9 @@
     let analyser = null;
     let gainNode = null;
     let monitorGainNode = null;
+    let opusRecorder = null;
+    let opusDestNode = null;
+    let activeCodec = 'pcm';
     let isStreaming = false;
     let isLiveOnAir = false;
     let isQueued = false;
@@ -32,6 +35,8 @@
     const monitorDisplay = document.getElementById('monitor-display');
     const djOnAirLine = document.getElementById('dj-on-air-line');
     const djQueueLine = document.getElementById('dj-queue-line');
+    const codecSelect = document.getElementById('codec-select');
+    const formatDisplay = document.getElementById('format-display');
     const statusPill = document.getElementById('status-pill');
     const levelFill = document.getElementById('level-fill');
     const levelDb = document.getElementById('level-db');
@@ -41,6 +46,31 @@
     const errorBox = document.getElementById('error-box');
     const canvas = document.getElementById('visualizer');
     const canvasCtx = canvas ? canvas.getContext('2d') : null;
+
+    function browserSupportsOpusRecorder() {
+        return typeof MediaRecorder !== 'undefined'
+            && typeof MediaRecorder.isTypeSupported === 'function'
+            && MediaRecorder.isTypeSupported('audio/webm;codecs=opus');
+    }
+
+    function refreshFormatLabel() {
+        const chosen = codecSelect ? codecSelect.value : 'pcm';
+        if (formatDisplay) {
+            formatDisplay.textContent = chosen === 'opus'
+                ? 'Opus WebM · ~96 kbps'
+                : 'PCM s16le · Stereo';
+        }
+    }
+
+    if (codecSelect) {
+        if (!browserSupportsOpusRecorder()) {
+            codecSelect.value = 'pcm';
+            const opusOpt = codecSelect.querySelector('option[value="opus"]');
+            if (opusOpt) opusOpt.disabled = true;
+        }
+        refreshFormatLabel();
+        codecSelect.addEventListener('change', refreshFormatLabel);
+    }
 
     if (btnGoLive) {
         btnGoLive.addEventListener('click', toggleStream);
@@ -149,39 +179,64 @@
         monitorGainNode.connect(audioCtx.destination);
 
         if (enableCapture) {
-            if (audioCtx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
-                await audioCtx.audioWorklet.addModule('/static/js/dj_pcm_processor.js');
-                captureNode = new AudioWorkletNode(audioCtx, 'pcm-capture-processor', {
-                    numberOfInputs: 1,
-                    numberOfOutputs: 1,
-                    channelCount: 2,
-                    channelCountMode: 'explicit',
-                });
-                captureNode.port.onmessage = (event) => {
-                    const payload = event.data;
-                    if (payload && typeof payload.rms === 'number') {
-                        updateLevelMeterFromRms(payload.rms);
-                    }
-                    if (!isLiveOnAir || !ws || ws.readyState !== WebSocket.OPEN) return;
-                    if (payload && payload.buffer) {
-                        ws.send(payload.buffer);
-                    }
-                };
+            if (activeCodec === 'opus' && browserSupportsOpusRecorder()) {
+                opusDestNode = audioCtx.createMediaStreamDestination();
+                analyser.connect(opusDestNode);
             } else {
-                const createScriptProcessor = audioCtx.createScriptProcessor || audioCtx.createJavaScriptNode;
-                if (!createScriptProcessor) {
-                    throw new Error('Neither AudioWorklet nor ScriptProcessor is supported in this browser.');
+                activeCodec = 'pcm';
+                if (audioCtx.audioWorklet && typeof AudioWorkletNode !== 'undefined') {
+                    await audioCtx.audioWorklet.addModule('/static/js/dj_pcm_processor.js');
+                    captureNode = new AudioWorkletNode(audioCtx, 'pcm-capture-processor', {
+                        numberOfInputs: 1,
+                        numberOfOutputs: 1,
+                        channelCount: 2,
+                        channelCountMode: 'explicit',
+                    });
+                    captureNode.port.onmessage = (event) => {
+                        const payload = event.data;
+                        if (payload && typeof payload.rms === 'number') {
+                            updateLevelMeterFromRms(payload.rms);
+                        }
+                        if (!isLiveOnAir || !ws || ws.readyState !== WebSocket.OPEN) return;
+                        if (payload && payload.buffer) {
+                            ws.send(payload.buffer);
+                        }
+                    };
+                } else {
+                    const createScriptProcessor = audioCtx.createScriptProcessor || audioCtx.createJavaScriptNode;
+                    if (!createScriptProcessor) {
+                        throw new Error('Neither AudioWorklet nor ScriptProcessor is supported in this browser.');
+                    }
+                    captureNode = createScriptProcessor.call(audioCtx, 256, 2, 2);
+                    captureNode.onaudioprocess = onAudioProcess;
                 }
-                captureNode = createScriptProcessor.call(audioCtx, 256, 2, 2);
-                captureNode.onaudioprocess = onAudioProcess;
-            }
 
-            const muteNode = audioCtx.createGain();
-            muteNode.gain.value = 0;
-            analyser.connect(captureNode);
-            captureNode.connect(muteNode);
-            muteNode.connect(audioCtx.destination);
+                const muteNode = audioCtx.createGain();
+                muteNode.gain.value = 0;
+                analyser.connect(captureNode);
+                captureNode.connect(muteNode);
+                muteNode.connect(audioCtx.destination);
+            }
         }
+    }
+
+    function startOpusRecorderIfNeeded() {
+        if (activeCodec !== 'opus' || !opusDestNode || opusRecorder) return;
+        opusRecorder = new MediaRecorder(opusDestNode.stream, {
+            mimeType: 'audio/webm;codecs=opus',
+            audioBitsPerSecond: 96000,
+        });
+        opusRecorder.ondataavailable = (ev) => {
+            if (!isLiveOnAir || !ws || ws.readyState !== WebSocket.OPEN) return;
+            if (ev.data && ev.data.size > 0) {
+                ev.data.arrayBuffer().then((buf) => {
+                    if (isLiveOnAir && ws && ws.readyState === WebSocket.OPEN) {
+                        ws.send(buf);
+                    }
+                }).catch(() => {});
+            }
+        };
+        opusRecorder.start(40);
     }
 
     function handleMicError(err) {
@@ -221,9 +276,13 @@
     async function startStream() {
         hideError();
         try {
+            activeCodec = (codecSelect && codecSelect.value === 'opus' && browserSupportsOpusRecorder())
+                ? 'opus'
+                : 'pcm';
+            if (codecSelect) codecSelect.disabled = true;
             await initMicPipeline(true);
 
-            ws = new WebSocket(WS_PATH);
+            ws = new WebSocket(`${WS_PATH}?codec=${encodeURIComponent(activeCodec)}`);
             ws.binaryType = 'arraybuffer';
 
             ws.onopen = () => {
@@ -239,7 +298,15 @@
                 } catch (_) {
                     return;
                 }
-                if (!msg || msg.type !== 'dj_state') return;
+                if (!msg) return;
+                if (msg.type === 'codec_fallback') {
+                    showError(msg.reason || 'Server fell back to PCM; switch codec to Raw PCM and reconnect.');
+                    if (codecSelect) codecSelect.value = 'pcm';
+                    refreshFormatLabel();
+                    stopStream();
+                    return;
+                }
+                if (msg.type !== 'dj_state') return;
 
                 if (msg.state === 'live') {
                     const wasLive = isLiveOnAir;
@@ -248,6 +315,7 @@
                     if (!wasLive) {
                         startTime = Date.now();
                         startDurationTimer();
+                        startOpusRecorderIfNeeded();
                     }
                     setUI('live');
                 } else if (msg.state === 'queued') {
@@ -308,8 +376,18 @@
         isLiveOnAir = false;
         isQueued = false;
         isPreviewing = false;
+        if (codecSelect) codecSelect.disabled = false;
         if (btnMicPreview) btnMicPreview.textContent = '🎧 Test Mic (Off-Air)';
         if (btnPassMic) btnPassMic.style.display = 'none';
+
+        if (opusRecorder) {
+            opusRecorder.ondataavailable = null;
+            if (opusRecorder.state !== 'inactive') {
+                try { opusRecorder.stop(); } catch (_) {}
+            }
+            opusRecorder = null;
+        }
+        opusDestNode = null;
 
         if (ws) {
             ws.onclose = null;
@@ -432,6 +510,15 @@
             const bufferLength = analyser.frequencyBinCount;
             const dataArray = new Uint8Array(bufferLength);
             analyser.getByteTimeDomainData(dataArray);
+
+            if (activeCodec === 'opus' || isPreviewing) {
+                let sumSq = 0;
+                for (let i = 0; i < bufferLength; i++) {
+                    const norm = (dataArray[i] - 128) / 128;
+                    sumSq += norm * norm;
+                }
+                updateLevelMeterFromRms(Math.sqrt(sumSq / bufferLength));
+            }
 
             canvas.width = canvas.parentElement.clientWidth;
             canvas.height = 120;

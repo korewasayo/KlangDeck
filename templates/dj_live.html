@@ -58,7 +58,14 @@
                     </div>
                     <div class="dj-info-item">
                         <span class="dj-info-label">Format</span>
-                        <span class="dj-info-value">PCM s16le · Stereo</span>
+                        <span class="dj-info-value" id="format-display">PCM s16le · Stereo</span>
+                    </div>
+                    <div class="dj-info-item">
+                        <span class="dj-info-label">Codec</span>
+                        <select id="codec-select" class="form-control" style="padding:2px 6px; font-size:0.85rem;">
+                            <option value="opus">Opus (~96 kbps · Low Bandwidth)</option>
+                            <option value="pcm">Raw PCM (1.5 Mbps · LAN)</option>
+                        </select>
                     </div>
                     <div class="dj-info-item">
                         <span class="dj-info-label">Duration</span>

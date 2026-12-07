@@ -4,7 +4,7 @@ use axum::{
     body::Body,
     extract::{
         ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
-        ConnectInfo, Request, State,
+        ConnectInfo, Query, Request, State,
     },
     http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
@@ -17,7 +17,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command as TokioCommand;
 use tokio::sync::{broadcast, oneshot, watch};
 use tracing::{error, info, warn};
 
@@ -32,7 +35,148 @@ const STEREO_S16LE_FRAME_BYTES: usize = 4;
 const MAX_VBAN_SAMPLES_PER_PACKET: usize = 256;
 const MAX_VBAN_PCM_BYTES: usize = MAX_VBAN_SAMPLES_PER_PACKET * STEREO_S16LE_FRAME_BYTES;
 const MAX_WS_PCM_BYTES: usize = 64 * 1024;
+const MAX_WS_OPUS_BYTES: usize = 256 * 1024;
 const MAX_DJ_HANDOVER_QUEUE: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DjCodec {
+    Pcm,
+    Opus,
+}
+
+impl DjCodec {
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("opus") | Some("webm") | Some("webm-opus") => Self::Opus,
+            _ => Self::Pcm,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pcm => "pcm",
+            Self::Opus => "opus",
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct DjWsQuery {
+    codec: Option<String>,
+}
+
+fn build_opus_decoder_cmd(ffmpeg_path: &str, sample_rate: u32) -> TokioCommand {
+    let sr = sample_rate.to_string();
+    let mut cmd = TokioCommand::new(ffmpeg_path);
+    cmd.args([
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-fflags",
+        "nobuffer",
+        "-flags",
+        "low_delay",
+        "-f",
+        "webm",
+        "-i",
+        "pipe:0",
+        "-f",
+        "s16le",
+        "-acodec",
+        "pcm_s16le",
+        "-ar",
+        &sr,
+        "-ac",
+        "2",
+        "pipe:1",
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null())
+    .kill_on_drop(true);
+    cmd
+}
+
+struct DjVbanEmitter {
+    udp_sock: UdpSocket,
+    stream_name: String,
+    udp_port: u16,
+    sr_byte: u8,
+    frame_counter: u32,
+    cached_route_version: u64,
+    cached_destinations: Vec<IpAddr>,
+}
+
+impl DjVbanEmitter {
+    fn new(state: &AppState) -> std::io::Result<Self> {
+        let udp_sock = UdpSocket::bind("0.0.0.0:0")?;
+        let sr_byte: u8 = match sample_rate_to_vban_sr(state.config.dj_sample_rate) {
+            Some(sr) => sr,
+            None => {
+                warn!(
+                    "Unsupported DJ_SAMPLE_RATE={}, falling back to 48000 Hz (VBAN index 3)",
+                    state.config.dj_sample_rate
+                );
+                3
+            }
+        };
+        Ok(Self {
+            udp_sock,
+            stream_name: state.config.dj_stream_name.clone(),
+            udp_port: state.config.vban_dest_port,
+            sr_byte,
+            frame_counter: 0,
+            cached_route_version: 0,
+            cached_destinations: Vec::new(),
+        })
+    }
+
+    fn emit_pcm(&mut self, state: &AppState, pcm: &[u8]) {
+        let status = state.player.get_status();
+        let music_actively_streaming = status.is_playing && !status.is_paused;
+        if state
+            .player
+            .mixer()
+            .feed_dj_pcm(pcm, music_actively_streaming)
+        {
+            return;
+        }
+
+        let packets =
+            build_dj_vban_packets(pcm, self.sr_byte, &self.stream_name, &mut self.frame_counter);
+        if packets.is_empty() {
+            return;
+        }
+
+        let current_version = state.vban.routes_version();
+        if current_version != self.cached_route_version {
+            let routes = state.vban.get_routes();
+            let mut dest_set = HashSet::new();
+            for dest_list in routes.into_values() {
+                for dest in dest_list {
+                    if dest.active {
+                        if let Ok(ip) = dest.dest_ip.parse::<IpAddr>() {
+                            dest_set.insert(ip);
+                        }
+                    }
+                }
+            }
+            if dest_set.is_empty() {
+                dest_set.insert(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+            }
+            self.cached_destinations = dest_set.into_iter().collect();
+            self.cached_route_version = current_version;
+        }
+
+        for packet in &packets {
+            for ip in &self.cached_destinations {
+                let _ = self
+                    .udp_sock
+                    .send_to(packet, SocketAddr::new(*ip, self.udp_port));
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DjQueueEntryInfo {
@@ -439,6 +583,7 @@ async fn dj_websocket(
     State(state): State<Arc<AppState>>,
     connect_info: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
+    Query(query): Query<DjWsQuery>,
     ws: WebSocketUpgrade,
 ) -> Response {
     let user = match state
@@ -448,14 +593,16 @@ async fn dj_websocket(
         Ok(Some(u)) if has_permission(&u.role, "live_mic") => Some(u),
         _ => None,
     };
+    let codec = DjCodec::parse(query.codec.as_deref());
 
-    ws.on_upgrade(move |socket| handle_dj_socket(socket, state, user))
+    ws.on_upgrade(move |socket| handle_dj_socket(socket, state, user, codec))
 }
 
 async fn handle_dj_socket(
     mut socket: WebSocket,
     state: Arc<AppState>,
     maybe_user: Option<AuthenticatedUser>,
+    requested_codec: DjCodec,
 ) {
     let Some(user) = maybe_user else {
         let _ = socket
@@ -548,7 +695,11 @@ async fn handle_dj_socket(
         }
     };
 
-    info!("🎤 DJ '{}' started live mic stream.", user.username);
+    info!(
+        "🎤 DJ '{}' started live mic stream (codec={}).",
+        user.username,
+        requested_codec.as_str()
+    );
     spawn_webhook_dispatch(
         state.db.clone(),
         WebhookNotification::DjLive {
@@ -556,15 +707,8 @@ async fn handle_dj_socket(
         },
     );
 
-    let live_snap = state.dj_coordinator.snapshot();
-    let _ = socket
-        .send(Message::Text(format_dj_state_message(
-            &live_snap, user.id, true,
-        )))
-        .await;
-
-    let udp_sock = match UdpSocket::bind("0.0.0.0:0") {
-        Ok(s) => s,
+    let mut emitter = match DjVbanEmitter::new(&state) {
+        Ok(e) => e,
         Err(err) => {
             error!("DJ WebSocket failed to bind UDP socket: {err}");
             state.dj_coordinator.release_live(session_id, &state.active_dj);
@@ -572,22 +716,79 @@ async fn handle_dj_socket(
         }
     };
 
-    let mut frame_counter: u32 = 0;
-    let stream_name = &state.config.dj_stream_name;
-    let udp_port = state.config.vban_dest_port;
-    let sr_byte: u8 = match sample_rate_to_vban_sr(state.config.dj_sample_rate) {
-        Some(sr) => sr,
-        None => {
-            warn!(
-                "Unsupported DJ_SAMPLE_RATE={}, falling back to 48000 Hz (VBAN index 3)",
-                state.config.dj_sample_rate
-            );
-            3
-        }
-    };
+    // Optional streaming WebM/Opus -> PCM decoder backed by ffmpeg
+    let mut active_codec = requested_codec;
+    let mut opus_stdin: Option<tokio::process::ChildStdin> = None;
+    let mut _opus_child: Option<tokio::process::Child> = None;
+    let mut opus_reader_task: Option<tokio::task::JoinHandle<()>> = None;
 
-    let mut cached_route_version: u64 = 0;
-    let mut cached_destinations: Vec<IpAddr> = Vec::new();
+    if active_codec == DjCodec::Opus {
+        match build_opus_decoder_cmd(&state.config.ffmpeg_path, state.config.dj_sample_rate).spawn()
+        {
+            Ok(mut child) => {
+                let stdin = child.stdin.take();
+                let stdout = child.stdout.take();
+                if let (Some(stdin), Some(mut stdout)) = (stdin, stdout) {
+                    let state_bg = Arc::clone(&state);
+                    let mut bg_emitter = match DjVbanEmitter::new(&state) {
+                        Ok(e) => e,
+                        Err(err) => {
+                            error!("Failed creating Opus emitter socket: {err}");
+                            state.dj_coordinator.release_live(session_id, &state.active_dj);
+                            return;
+                        }
+                    };
+                    opus_stdin = Some(stdin);
+                    _opus_child = Some(child);
+                    opus_reader_task = Some(tokio::spawn(async move {
+                        let mut buf = [0u8; MAX_VBAN_PCM_BYTES];
+                        let mut leftover: Vec<u8> = Vec::with_capacity(MAX_VBAN_PCM_BYTES);
+                        loop {
+                            match stdout.read(&mut buf).await {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    leftover.extend_from_slice(&buf[..n]);
+                                    let emit_len =
+                                        (leftover.len() / STEREO_S16LE_FRAME_BYTES) * STEREO_S16LE_FRAME_BYTES;
+                                    if emit_len > 0 {
+                                        bg_emitter.emit_pcm(&state_bg, &leftover[..emit_len]);
+                                        leftover.drain(..emit_len);
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }));
+                } else {
+                    warn!("FFmpeg Opus decoder pipes unavailable; falling back to PCM");
+                    active_codec = DjCodec::Pcm;
+                }
+            }
+            Err(err) => {
+                warn!("Failed to spawn FFmpeg Opus decoder ({err}); falling back to PCM");
+                active_codec = DjCodec::Pcm;
+            }
+        }
+        if active_codec == DjCodec::Pcm {
+            let _ = socket
+                .send(Message::Text(
+                    json!({
+                        "type": "codec_fallback",
+                        "codec": "pcm",
+                        "reason": "Opus decoder unavailable on server; switched to raw PCM.",
+                    })
+                    .to_string(),
+                ))
+                .await;
+        }
+    }
+
+    let live_snap = state.dj_coordinator.snapshot();
+    let _ = socket
+        .send(Message::Text(format_dj_state_message(
+            &live_snap, user.id, true,
+        )))
+        .await;
 
     loop {
         tokio::select! {
@@ -635,6 +836,20 @@ async fn handle_dj_socket(
                         }
                     }
                     Ok(Message::Binary(data)) => {
+                        if active_codec == DjCodec::Opus {
+                            if data.len() > MAX_WS_OPUS_BYTES {
+                                warn!("Dropping oversized DJ Opus chunk ({} bytes)", data.len());
+                                continue;
+                            }
+                            if let Some(ref mut stdin) = opus_stdin {
+                                if stdin.write_all(&data).await.is_err() {
+                                    warn!("DJ Opus decoder stdin closed unexpectedly");
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+
                         if data.len() > MAX_WS_PCM_BYTES {
                             warn!(
                                 "Dropping oversized DJ WebSocket audio frame ({} bytes > max {})",
@@ -643,49 +858,7 @@ async fn handle_dj_socket(
                             );
                             continue;
                         }
-
-                        // Drive music auto-ducking and optionally mix DJ mic directly into the music bus.
-                        let status = state.player.get_status();
-                        let music_actively_streaming = status.is_playing && !status.is_paused;
-                        let mixed_into_music = state
-                            .player
-                            .mixer()
-                            .feed_dj_pcm(&data, music_actively_streaming);
-                        if mixed_into_music {
-                            continue;
-                        }
-
-                        let packets =
-                            build_dj_vban_packets(&data, sr_byte, stream_name, &mut frame_counter);
-                        if packets.is_empty() {
-                            continue;
-                        }
-
-                        let current_version = state.vban.routes_version();
-                        if current_version != cached_route_version {
-                            let routes = state.vban.get_routes();
-                            let mut dest_set = HashSet::new();
-                            for dest_list in routes.into_values() {
-                                for dest in dest_list {
-                                    if dest.active {
-                                        if let Ok(ip) = dest.dest_ip.parse::<IpAddr>() {
-                                            dest_set.insert(ip);
-                                        }
-                                    }
-                                }
-                            }
-                            if dest_set.is_empty() {
-                                dest_set.insert(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-                            }
-                            cached_destinations = dest_set.into_iter().collect();
-                            cached_route_version = current_version;
-                        }
-
-                        for packet in &packets {
-                            for ip in &cached_destinations {
-                                let _ = udp_sock.send_to(packet, SocketAddr::new(*ip, udp_port));
-                            }
-                        }
+                        emitter.emit_pcm(&state, &data);
                     }
                     Ok(Message::Close(_)) => break,
                     Ok(_) => {}
@@ -697,6 +870,12 @@ async fn handle_dj_socket(
             }
         }
     }
+
+    drop(opus_stdin);
+    if let Some(handle) = opus_reader_task {
+        handle.abort();
+    }
+    drop(_opus_child);
 
     state.player.mixer().on_dj_disconnect();
     let promoted = state.dj_coordinator.release_live(session_id, &state.active_dj);
@@ -950,5 +1129,24 @@ mod tests {
 
         assert!(coord.release_live(sid1, &active_dj).is_none());
         assert_eq!(active_dj.lock().unwrap().as_ref().unwrap().username, "dj_beta");
+    }
+
+    #[test]
+    fn dj_codec_parsing_and_opus_decoder_args_are_safe() {
+        assert_eq!(DjCodec::parse(Some("opus")), DjCodec::Opus);
+        assert_eq!(DjCodec::parse(Some("WebM-Opus")), DjCodec::Opus);
+        assert_eq!(DjCodec::parse(Some("pcm")), DjCodec::Pcm);
+        assert_eq!(DjCodec::parse(Some("anything")), DjCodec::Pcm);
+        assert_eq!(DjCodec::parse(None), DjCodec::Pcm);
+
+        let cmd = build_opus_decoder_cmd("ffmpeg", 48000);
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.contains(&"webm".to_string()));
+        assert!(args.contains(&"pcm_s16le".to_string()));
+        assert!(args.contains(&"48000".to_string()));
     }
 }
