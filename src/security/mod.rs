@@ -1,3 +1,4 @@
+pub mod api_keys;
 pub mod auth;
 pub mod client_ip;
 pub mod file_validator;

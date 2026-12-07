@@ -23,6 +23,7 @@ use crate::audio::live_stream::LiveStreamHub;
 use crate::audio::player::AudioPlayer;
 use crate::config::AppConfig;
 use crate::database::models::add_audit_log;
+use crate::security::api_keys::{authenticate_api_key, extract_api_key};
 use crate::security::auth::safe_log_field;
 use crate::security::client_ip::get_client_ip;
 use crate::security::rate_limiter::RateLimiter;
@@ -32,8 +33,8 @@ use crate::security::rbac::{
 use crate::security::tokens::get_session_user;
 use crate::vban_engine::VbanEngine;
 use crate::web::{
-    routes_admin, routes_auth, routes_dj, routes_links, routes_requests, routes_soundboard,
-    routes_vban,
+    openapi, routes_admin, routes_auth, routes_dj, routes_links, routes_requests,
+    routes_soundboard, routes_vban,
 };
 use crate::web::routes_dj::DjCoordinator;
 
@@ -176,6 +177,24 @@ impl AppState {
         headers: &HeaderMap,
         peer_ip: Option<IpAddr>,
     ) -> Result<Option<AuthenticatedUser>, ApiError> {
+        let has_bearer_or_api_key = headers.contains_key("x-api-key")
+            || headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| {
+                    let t = v.trim();
+                    t.len() >= 7 && t[..7].eq_ignore_ascii_case("bearer ")
+                });
+
+        if has_bearer_or_api_key {
+            let Some(raw_key) = extract_api_key(headers) else {
+                return Ok(None);
+            };
+            return authenticate_api_key(&self.db, &raw_key)
+                .await
+                .map_err(|e| ApiError::internal(format!("API key lookup error: {e}")));
+        }
+
         let Some(token) =
             extract_session_cookie(headers.get(header::COOKIE).and_then(|v| v.to_str().ok()))
         else {
@@ -369,7 +388,8 @@ pub fn create_application(state: Arc<AppState>) -> Router {
         .merge(routes_vban::router())
         .merge(routes_requests::router())
         .merge(routes_soundboard::router())
-        .merge(routes_dj::router());
+        .merge(routes_dj::router())
+        .merge(openapi::router());
 
     if favicon_path.is_file() {
         router = router.route_service("/favicon.ico", ServeFile::new(favicon_path));

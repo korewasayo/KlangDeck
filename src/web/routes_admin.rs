@@ -22,6 +22,9 @@ use crate::audio::mixer::MixerConfig;
 use crate::database::models::{
     add_audit_log, load_runtime_settings, save_runtime_settings, RuntimeSettings,
 };
+use crate::security::api_keys::{
+    create_api_key, list_api_keys, revoke_api_key, validate_api_key_role,
+};
 use crate::security::auth::{create_manual_ban, generate_invite_code, validate_invite_code};
 use crate::security::client_ip::get_client_ip;
 use crate::security::passwords::hash_password_async;
@@ -89,6 +92,11 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/admin/api/backup", get(export_backup_json))
         .route("/admin/api/backup/restore", post(restore_backup_json))
         .route("/admin/api/system/update-ytdlp", post(update_ytdlp_binary))
+        .route(
+            "/admin/api/api-keys",
+            get(admin_list_api_keys).post(admin_create_api_key),
+        )
+        .route("/admin/api/api-keys/:key_id", delete(admin_revoke_api_key))
         .route("/metrics", get(get_prometheus_metrics))
 }
 
@@ -2245,6 +2253,136 @@ async fn update_ytdlp_binary(
     })))
 }
 
+#[derive(Deserialize)]
+struct CreateApiKeyPayload {
+    name: String,
+    role: Option<String>,
+    expires_days: Option<i64>,
+}
+
+async fn admin_list_api_keys(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "manage_users")
+        .await?;
+    let keys = list_api_keys(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(Json(json!(keys)))
+}
+
+async fn admin_create_api_key(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Json(payload): Json<CreateApiKeyPayload>,
+) -> Result<Json<Value>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let actor = state
+        .require_permission(&headers, peer, "manage_users")
+        .await?;
+
+    let name: String = payload
+        .name
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    if name.is_empty() {
+        return Err(ApiError::bad_request("API key name is required"));
+    }
+
+    let role = payload
+        .role
+        .as_deref()
+        .unwrap_or("moderator")
+        .trim()
+        .to_ascii_lowercase();
+    if !validate_api_key_role(&role) {
+        return Err(ApiError::bad_request(
+            "API key role must be one of: admin, moderator, user, guest",
+        ));
+    }
+    if role_level(&role) > role_level(&actor.role) {
+        return Err(ApiError::forbidden(
+            "Cannot create an API key with higher privileges than your own role",
+        ));
+    }
+
+    let expires_days = match payload.expires_days {
+        Some(d) if d <= 0 => None,
+        Some(d) => Some(d.clamp(1, 3650)),
+        None => None,
+    };
+
+    let (summary, plaintext) = create_api_key(&state.db, &name, &role, actor.id, expires_days)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let ip = get_client_ip(peer, &headers);
+    let detail = format!(
+        "Created API key '{}' (id={}, prefix={}, role={})",
+        summary.name, summary.id, summary.key_prefix, summary.role
+    );
+    let _ = add_audit_log(
+        &state.db,
+        Some(actor.id),
+        "create_api_key",
+        Some(&detail),
+        Some(&ip),
+        Some("security"),
+        Some("POST"),
+        Some("/admin/api/api-keys"),
+        None,
+    )
+    .await;
+
+    Ok(Json(json!({
+        "key": summary,
+        "plaintext_key": plaintext,
+    })))
+}
+
+async fn admin_revoke_api_key(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Path(key_id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let actor = state
+        .require_permission(&headers, peer, "manage_users")
+        .await?;
+
+    let revoked = revoke_api_key(&state.db, key_id)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    if !revoked {
+        return Err(ApiError::not_found("Active API key not found"));
+    }
+
+    let ip = get_client_ip(peer, &headers);
+    let detail = format!("Revoked API key id={key_id}");
+    let _ = add_audit_log(
+        &state.db,
+        Some(actor.id),
+        "revoke_api_key",
+        Some(&detail),
+        Some(&ip),
+        Some("security"),
+        Some("DELETE"),
+        Some("/admin/api/api-keys"),
+        None,
+    )
+    .await;
+
+    Ok(Json(json!({ "status": "revoked", "id": key_id })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3211,5 +3349,157 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(stored_rl, "250");
+    }
+
+    #[tokio::test]
+    async fn api_keys_bearer_auth_and_openapi_endpoints_work() {
+        let (app, pool, admin_token, _dir) = build_admin_test_app().await;
+
+        // 1. OpenAPI 3.1 JSON & zero-JS docs HTML are accessible
+        let spec_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/openapi.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(spec_res.status(), StatusCode::OK);
+        let spec: Value = serde_json::from_slice(
+            &axum::body::to_bytes(spec_res.into_body(), 128 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(spec["openapi"], "3.1.0");
+        assert!(spec["paths"]["/admin/api/api-keys"].is_object());
+
+        let docs_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/docs")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(docs_res.status(), StatusCode::OK);
+        let docs_html = String::from_utf8(
+            axum::body::to_bytes(docs_res.into_body(), 128 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(docs_html.contains("KlangDeck REST API"));
+        assert!(!docs_html.contains("<script"));
+
+        // 2. Create a moderator-scoped API key via admin session
+        let create_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/api/api-keys")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::from(
+                        r#"{"name":"StreamDeck","role":"moderator","expires_days":90}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_res.status(), StatusCode::OK);
+        let created: Value = serde_json::from_slice(
+            &axum::body::to_bytes(create_res.into_body(), 8192)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let plaintext = created["plaintext_key"].as_str().unwrap().to_string();
+        let key_id = created["key"]["id"].as_i64().unwrap();
+        assert!(plaintext.starts_with("kd_"));
+
+        // 3. Headless Bearer auth works on moderator endpoints (no cookie or Origin required)
+        let me_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/auth/me")
+                    .header(header::AUTHORIZATION, format!("Bearer {plaintext}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(me_res.status(), StatusCode::OK);
+        let me_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(me_res.into_body(), 4096).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(me_json["role"], "moderator");
+
+        // Moderator key can list moderation requests but CANNOT manage API keys (403)
+        let reqs_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/api/requests")
+                    .header("x-api-key", &plaintext)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reqs_res.status(), StatusCode::OK);
+
+        let forbidden_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/api/api-keys")
+                    .header(header::AUTHORIZATION, format!("Bearer {plaintext}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forbidden_res.status(), StatusCode::FORBIDDEN);
+
+        // 4. Revoke key and verify immediate 401
+        let del_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/admin/api/api-keys/{key_id}"))
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_res.status(), StatusCode::OK);
+
+        let after_revoke = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/auth/me")
+                    .header(header::AUTHORIZATION, format!("Bearer {plaintext}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_revoke.status(), StatusCode::UNAUTHORIZED);
+        let _ = pool;
     }
 }

@@ -886,6 +886,65 @@
                 </div>
             </div>
 
+            <div class="card" style="background-color: var(--bg-element); margin-bottom: 18px;">
+                <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:10px;">
+                    <h4 style="margin:0;">API Keys &amp; OpenAPI 3.1</h4>
+                    <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                        <a href="/api/docs" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-sm">📘 API Docs</a>
+                        <a href="/api/openapi.json" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-sm">📄 openapi.json</a>
+                    </div>
+                </div>
+                <p style="font-size:0.86rem; color:var(--text-secondary); margin-bottom:12px;">
+                    Create scoped Bearer API keys (<code>Authorization: Bearer kd_...</code> or <code>X-API-Key</code>) for Stream Deck, Home Assistant, bots, and scripts. Plaintext tokens are shown once on creation.
+                </p>
+                <form id="create-api-key-form" class="flex-row" style="align-items: flex-end; flex-wrap: wrap; gap: 10px; margin-bottom: 12px;">
+                    <div class="form-group" style="margin-bottom:0; flex:1; min-width:160px;">
+                        <label for="api-key-name">Key Name</label>
+                        <input type="text" id="api-key-name" class="form-control" maxlength="64" placeholder="e.g. Stream Deck Studio" required>
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label for="api-key-role">Role</label>
+                        <select id="api-key-role" class="form-control">
+                            <option value="moderator">Moderator</option>
+                            <option value="admin">Admin</option>
+                            <option value="user">User</option>
+                            <option value="guest">Guest</option>
+                        </select>
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label for="api-key-expiry">Expiry (days, 0=never)</label>
+                        <input type="number" id="api-key-expiry" class="form-control" min="0" max="3650" value="90" style="width:140px;">
+                    </div>
+                    <button type="submit" class="btn btn-primary btn-sm">🔑 Generate Key</button>
+                </form>
+                <div id="api-key-reveal-box" style="display:none; margin-bottom:12px; padding:12px; border-radius:8px; background:rgba(34,197,94,0.12); border:1px solid rgba(34,197,94,0.35);">
+                    <div style="font-size:0.85rem; margin-bottom:6px;">Copy this API key now — it will not be shown again:</div>
+                    <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+                        <code id="api-key-plaintext" style="font-size:0.9rem; word-break:break-all;"></code>
+                        <button type="button" id="btn-copy-api-key" class="btn btn-secondary btn-sm">📋 Copy</button>
+                    </div>
+                </div>
+                <div class="table-responsive">
+                    <table class="table">
+                        <thead>
+                            <tr>
+                                <th>Name</th>
+                                <th>Prefix</th>
+                                <th>Role</th>
+                                <th>Owner</th>
+                                <th>Last Used</th>
+                                <th>Expires</th>
+                                <th>Status</th>
+                                <th>Action</th>
+                            </tr>
+                        </thead>
+                        <tbody id="api-keys-tbody">
+                            <tr><td colspan="8" class="text-center">Loading...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
             <div class="card" style="background-color: var(--bg-element);">
                 <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:10px;">
                     <h4 style="margin:0;">Active Sessions</h4>

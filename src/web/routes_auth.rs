@@ -5,11 +5,12 @@ use axum::{
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
-    Router,
+    Json, Router,
 };
 use minijinja::context;
 use rand::RngCore;
 use serde::Deserialize;
+use serde_json::{json, Value};
 use sqlx::FromRow;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -31,6 +32,22 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/login", get(login_page).post(legacy_login))
         .route("/admin/login", get(admin_login_page).post(admin_login))
         .route("/logout", post(logout))
+        .route("/api/auth/me", get(auth_me))
+}
+
+async fn auth_me(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let user = state
+        .require_auth(&headers, peer_ip_from_opt(connect_info))
+        .await?;
+    Ok(Json(json!({
+        "id": user.id,
+        "username": user.username,
+        "role": user.role,
+    })))
 }
 
 #[derive(Deserialize)]

@@ -2169,6 +2169,125 @@
         });
     }
 
+    // ---- Scoped Bearer API Keys ----
+    async function fetchApiKeys() {
+        const tbody = document.getElementById('api-keys-tbody');
+        if (!tbody) return;
+        try {
+            const keys = await fetchAPI('/admin/api/api-keys');
+            if (!Array.isArray(keys) || keys.length === 0) {
+                tbody.replaceChildren(createEmptyRow(8, 'No API keys created yet.'));
+                return;
+            }
+            const frag = document.createDocumentFragment();
+            keys.forEach((k) => {
+                const tr = document.createElement('tr');
+                const tdName = document.createElement('td');
+                tdName.textContent = k.name;
+
+                const tdPrefix = document.createElement('td');
+                const code = document.createElement('code');
+                code.textContent = `${k.key_prefix}…`;
+                tdPrefix.appendChild(code);
+
+                const tdRole = document.createElement('td');
+                const roleBadge = document.createElement('span');
+                roleBadge.className = 'badge badge-approved';
+                roleBadge.textContent = k.role;
+                tdRole.appendChild(roleBadge);
+
+                const tdOwner = document.createElement('td');
+                tdOwner.textContent = k.owner_username || `#${k.user_id}`;
+
+                const tdUsed = document.createElement('td');
+                tdUsed.textContent = k.last_used_at ? formatDate(k.last_used_at) : 'Never';
+
+                const tdExp = document.createElement('td');
+                tdExp.textContent = k.expires_at ? formatDate(k.expires_at) : 'Never';
+
+                const tdStatus = document.createElement('td');
+                const stBadge = document.createElement('span');
+                stBadge.className = k.is_active ? 'badge badge-approved' : 'badge badge-rejected';
+                stBadge.textContent = k.is_active ? 'Active' : 'Revoked';
+                tdStatus.appendChild(stBadge);
+
+                const tdAct = document.createElement('td');
+                if (k.is_active) {
+                    const revBtn = createButton('btn btn-danger btn-sm', 'Revoke', { revokeApiKey: k.id });
+                    tdAct.appendChild(revBtn);
+                } else {
+                    tdAct.textContent = '-';
+                }
+
+                tr.append(tdName, tdPrefix, tdRole, tdOwner, tdUsed, tdExp, tdStatus, tdAct);
+                frag.appendChild(tr);
+            });
+            tbody.replaceChildren(frag);
+        } catch (err) {
+            tbody.replaceChildren(createEmptyRow(8, 'API key management requires admin access.'));
+        }
+    }
+
+    const createApiKeyForm = document.getElementById('create-api-key-form');
+    if (createApiKeyForm) {
+        createApiKeyForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const nameEl = document.getElementById('api-key-name');
+            const roleEl = document.getElementById('api-key-role');
+            const expEl = document.getElementById('api-key-expiry');
+            const days = parseInt(expEl ? expEl.value : '0', 10);
+            try {
+                const res = await fetchAPI('/admin/api/api-keys', 'POST', {
+                    name: nameEl ? nameEl.value.trim() : '',
+                    role: roleEl ? roleEl.value : 'moderator',
+                    expires_days: Number.isFinite(days) && days > 0 ? days : null
+                });
+                if (nameEl) nameEl.value = '';
+                const revealBox = document.getElementById('api-key-reveal-box');
+                const plainEl = document.getElementById('api-key-plaintext');
+                if (revealBox && plainEl && res.plaintext_key) {
+                    plainEl.textContent = res.plaintext_key;
+                    revealBox.style.display = '';
+                }
+                showToast('API key created — copy it now');
+                fetchApiKeys();
+            } catch (err) {
+                showToast(err.message, 'error');
+            }
+        });
+    }
+
+    const copyApiKeyBtn = document.getElementById('btn-copy-api-key');
+    if (copyApiKeyBtn) {
+        copyApiKeyBtn.addEventListener('click', async () => {
+            const plainEl = document.getElementById('api-key-plaintext');
+            const text = plainEl ? plainEl.textContent : '';
+            if (!text) return;
+            try {
+                await navigator.clipboard.writeText(text);
+                showToast('API key copied to clipboard');
+            } catch (_) {
+                showToast('Could not access clipboard; copy manually', 'error');
+            }
+        });
+    }
+
+    const apiKeysTbody = document.getElementById('api-keys-tbody');
+    if (apiKeysTbody) {
+        apiKeysTbody.addEventListener('click', async (e) => {
+            const btn = e.target.closest('[data-revoke-api-key]');
+            if (!btn) return;
+            if (!confirm('Revoke this API key immediately?')) return;
+            try {
+                await fetchAPI(`/admin/api/api-keys/${encodeURIComponent(btn.dataset.revokeApiKey)}`, 'DELETE');
+                showToast('API key revoked');
+                fetchApiKeys();
+            } catch (err) {
+                showToast(err.message, 'error');
+            }
+        });
+    }
+
     async function fetchSystemInsights() {
         await Promise.all([
             fetchAdminStats(),
@@ -2176,6 +2295,7 @@
             fetchWebhooksConfig(),
             fetchRuntimeSettings(),
             fetch2faStatus(),
+            fetchApiKeys(),
             fetchActiveSessions()
         ]);
     }
