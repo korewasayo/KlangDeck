@@ -123,6 +123,7 @@ const TABLES_SQL: &[&str] = &[
         thumbnail_url TEXT,
         loudness_lufs REAL,
         dedication TEXT DEFAULT '',
+        priority INTEGER NOT NULL DEFAULT 0,
         FOREIGN KEY (user_id) REFERENCES users(id),
         FOREIGN KEY (reviewed_by) REFERENCES users(id)
     );
@@ -166,6 +167,13 @@ const TABLES_SQL: &[&str] = &[
         FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     );
     "#,
+    r#"
+    CREATE TABLE IF NOT EXISTS station_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    "#,
 ];
 
 const MIGRATION_ALTERS: &[&str] = &[
@@ -192,6 +200,7 @@ const MIGRATION_ALTERS: &[&str] = &[
     "ALTER TABLE music_requests ADD COLUMN duration_seconds REAL NOT NULL DEFAULT 0",
     "ALTER TABLE music_requests ADD COLUMN loudness_lufs REAL",
     "ALTER TABLE music_requests ADD COLUMN dedication TEXT DEFAULT ''",
+    "ALTER TABLE music_requests ADD COLUMN priority INTEGER NOT NULL DEFAULT 0",
 ];
 
 #[allow(dead_code)]
@@ -374,6 +383,127 @@ pub async fn add_audit_log(
     .await?;
 
     Ok(())
+}
+
+/// Persistent station moderation rules, content filters, and Auto-DJ settings.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StationRules {
+    pub auto_approve: bool,
+    pub auto_dj_enabled: bool,
+    pub max_duration_secs: i64,
+    pub duplicate_window_minutes: i64,
+    pub blocked_keywords: Vec<String>,
+}
+
+impl Default for StationRules {
+    fn default() -> Self {
+        Self {
+            auto_approve: false,
+            auto_dj_enabled: false,
+            max_duration_secs: 600,
+            duplicate_window_minutes: 60,
+            blocked_keywords: Vec::new(),
+        }
+    }
+}
+
+impl StationRules {
+    pub fn normalized(mut self) -> Self {
+        self.max_duration_secs = self.max_duration_secs.clamp(0, 7200);
+        self.duplicate_window_minutes = self.duplicate_window_minutes.clamp(0, 1440);
+        let mut seen = std::collections::HashSet::new();
+        self.blocked_keywords = self
+            .blocked_keywords
+            .into_iter()
+            .map(|k| k.trim().chars().take(64).collect::<String>())
+            .filter(|k| !k.is_empty())
+            .filter(|k| seen.insert(k.to_lowercase()))
+            .take(100)
+            .collect();
+        self
+    }
+
+    /// Return the first blocked keyword matched case-insensitively in any of `fields`.
+    pub fn matching_blocked_keyword(&self, fields: &[&str]) -> Option<&str> {
+        for kw in &self.blocked_keywords {
+            let needle = kw.to_lowercase();
+            if needle.is_empty() {
+                continue;
+            }
+            if fields
+                .iter()
+                .any(|f| !f.is_empty() && f.to_lowercase().contains(&needle))
+            {
+                return Some(kw.as_str());
+            }
+        }
+        None
+    }
+
+    pub fn exceeds_max_duration(&self, duration_seconds: f64) -> bool {
+        self.max_duration_secs > 0
+            && duration_seconds.is_finite()
+            && duration_seconds > self.max_duration_secs as f64
+    }
+}
+
+pub async fn load_station_rules(pool: &SqlitePool) -> StationRules {
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT key, value FROM station_settings")
+            .fetch_all(pool)
+            .await
+            .unwrap_or_default();
+
+    let mut rules = StationRules::default();
+    for (k, v) in rows {
+        match k.as_str() {
+            "auto_approve" => rules.auto_approve = v == "1" || v.eq_ignore_ascii_case("true"),
+            "auto_dj_enabled" => rules.auto_dj_enabled = v == "1" || v.eq_ignore_ascii_case("true"),
+            "max_duration_secs" => {
+                if let Ok(n) = v.parse::<i64>() {
+                    rules.max_duration_secs = n;
+                }
+            }
+            "duplicate_window_minutes" => {
+                if let Ok(n) = v.parse::<i64>() {
+                    rules.duplicate_window_minutes = n;
+                }
+            }
+            "blocked_keywords" => {
+                if let Ok(list) = serde_json::from_str::<Vec<String>>(&v) {
+                    rules.blocked_keywords = list;
+                }
+            }
+            _ => {}
+        }
+    }
+    rules.normalized()
+}
+
+pub async fn save_station_rules(
+    pool: &SqlitePool,
+    rules: &StationRules,
+) -> Result<StationRules, sqlx::Error> {
+    let clean = rules.clone().normalized();
+    let blocked_json = serde_json::to_string(&clean.blocked_keywords).unwrap_or_else(|_| "[]".to_string());
+    let pairs: [(&str, String); 5] = [
+        ("auto_approve", if clean.auto_approve { "1" } else { "0" }.to_string()),
+        ("auto_dj_enabled", if clean.auto_dj_enabled { "1" } else { "0" }.to_string()),
+        ("max_duration_secs", clean.max_duration_secs.to_string()),
+        ("duplicate_window_minutes", clean.duplicate_window_minutes.to_string()),
+        ("blocked_keywords", blocked_json),
+    ];
+    for (key, val) in pairs {
+        sqlx::query(
+            "INSERT INTO station_settings (key, value, updated_at) VALUES (?, ?, datetime('now')) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')",
+        )
+        .bind(key)
+        .bind(val)
+        .execute(pool)
+        .await?;
+    }
+    Ok(clean)
 }
 
 #[cfg(test)]

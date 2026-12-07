@@ -34,7 +34,9 @@ use crate::audio::downloader::{
 use crate::audio::loudness::measure_loudness_lufs_async;
 use crate::audio::mixer::MixerConfig;
 use crate::audio::station::{advance_queue, StationAdvanceError};
-use crate::database::models::add_audit_log;
+use crate::database::models::{
+    add_audit_log, load_station_rules, save_station_rules, StationRules,
+};
 use crate::security::auth::{check_user_link_quota, get_ban_status, LinkQuotaCheck};
 use crate::security::client_ip::get_client_ip;
 use crate::security::file_validator::{
@@ -56,10 +58,16 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/requests/:request_id/vote", post(toggle_vote))
         .route("/api/requests/:request_id/cancel", delete(cancel_own_request))
         .route("/admin/api/requests", get(admin_get_requests))
+        .route("/admin/api/requests/bulk", post(bulk_moderate_requests))
         .route("/admin/api/requests/:request_id/approve", post(approve_request))
         .route("/admin/api/requests/:request_id/reject", post(reject_request))
+        .route("/admin/api/requests/:request_id/play-next", post(play_next_request))
         .route("/admin/api/requests/:request_id/play", post(play_request))
         .route("/admin/api/requests/:request_id/stop", post(stop_request))
+        .route(
+            "/admin/api/station/rules",
+            get(get_station_rules).patch(update_station_rules),
+        )
         .route(
             "/admin/api/requests/:request_id/audio",
             get(stream_audio_request),
@@ -109,6 +117,22 @@ struct AdminRequestsQuery {
 #[derive(Deserialize)]
 struct RejectPayload {
     reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct BulkModeratePayload {
+    action: String,
+    ids: Vec<i64>,
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct StationRulesPatch {
+    auto_approve: Option<bool>,
+    auto_dj_enabled: Option<bool>,
+    max_duration_secs: Option<i64>,
+    duplicate_window_minutes: Option<i64>,
+    blocked_keywords: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -251,6 +275,7 @@ struct AdminRequestItem {
     requested_by: Option<String>,
     loudness_lufs: Option<f64>,
     dedication: Option<String>,
+    priority: i64,
     vote_count: i64,
 }
 
@@ -417,12 +442,44 @@ async fn submit_request(
     }
     let safe_dedication = sanitize_metadata_value(Some(&raw_dedication), 160);
 
+    let rules = load_station_rules(&state.db).await;
+    if rules
+        .matching_blocked_keyword(&[&safe_title, &safe_artist, &safe_dedication])
+        .is_some()
+    {
+        return Err(ApiError::bad_request(
+            "Request blocked by the station's content filter.",
+        ));
+    }
+    if rules.duplicate_window_minutes > 0 {
+        let dup_window = format!("-{} minutes", rules.duplicate_window_minutes);
+        let dup_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM music_requests \
+             WHERE status != 'rejected' \
+               AND LOWER(TRIM(title)) = LOWER(TRIM(?)) \
+               AND (status IN ('pending', 'approved', 'playing') \
+                    OR datetime(created_at) >= datetime('now', ?))",
+        )
+        .bind(&safe_title)
+        .bind(&dup_window)
+        .fetch_one(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+        if dup_count > 0 {
+            return Err(ApiError::conflict(
+                "This track is already in the queue or was played recently.",
+            ));
+        }
+    }
+
+    let initial_status = if rules.auto_approve { "approved" } else { "pending" };
     let res = sqlx::query(
-        "INSERT INTO music_requests (user_id, title, artist, duration_seconds, status, source_type, dedication) VALUES (?, ?, ?, 0, 'pending', 'text_request', ?)",
+        "INSERT INTO music_requests (user_id, title, artist, duration_seconds, status, source_type, dedication) VALUES (?, ?, ?, 0, ?, 'text_request', ?)",
     )
     .bind(user.id)
     .bind(&safe_title)
     .bind(&safe_artist)
+    .bind(initial_status)
     .bind(&safe_dedication)
     .execute(&state.db)
     .await
@@ -575,13 +632,55 @@ async fn upload_request(
     }
 
     let safe_dedication = sanitize_metadata_value(Some(&dedication), 160);
+
+    let rules = load_station_rules(&state.db).await;
+    if rules
+        .matching_blocked_keyword(&[&safe_title, &safe_artist, &safe_dedication])
+        .is_some()
+    {
+        let _ = fs::remove_file(&saved_path);
+        return Err(ApiError::bad_request(
+            "Upload blocked by the station's content filter.",
+        ));
+    }
+    if rules.exceeds_max_duration(metadata.duration) {
+        let _ = fs::remove_file(&saved_path);
+        return Err(ApiError::bad_request(format!(
+            "Track exceeds maximum allowed duration of {} seconds.",
+            rules.max_duration_secs
+        )));
+    }
+    if rules.duplicate_window_minutes > 0 {
+        let dup_window = format!("-{} minutes", rules.duplicate_window_minutes);
+        let dup_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM music_requests \
+             WHERE status != 'rejected' \
+               AND LOWER(TRIM(title)) = LOWER(TRIM(?)) \
+               AND (status IN ('pending', 'approved', 'playing') \
+                    OR datetime(created_at) >= datetime('now', ?))",
+        )
+        .bind(&safe_title)
+        .bind(&dup_window)
+        .fetch_one(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+        if dup_count > 0 {
+            let _ = fs::remove_file(&saved_path);
+            return Err(ApiError::conflict(
+                "This track is already in the queue or was played recently.",
+            ));
+        }
+    }
+
+    let initial_status = if rules.auto_approve { "approved" } else { "pending" };
     let saved_path_str = saved_path.to_string_lossy().into_owned();
     let res = sqlx::query(
-        "INSERT INTO music_requests (user_id, title, artist, status, source_type, mp3_path, duration_seconds, dedication) VALUES (?, ?, ?, 'pending', 'upload', ?, ?, ?)",
+        "INSERT INTO music_requests (user_id, title, artist, status, source_type, mp3_path, duration_seconds, dedication) VALUES (?, ?, ?, ?, 'upload', ?, ?, ?)",
     )
     .bind(user.id)
     .bind(&safe_title)
     .bind(&safe_artist)
+    .bind(initial_status)
     .bind(&saved_path_str)
     .bind(metadata.duration)
     .bind(&safe_dedication)
@@ -722,18 +821,18 @@ async fn compute_approved_eta_map(
 ) -> Result<HashMap<i64, (usize, f64)>, sqlx::Error> {
     let approved: Vec<(i64, f64)> = sqlx::query_as(
         r#"WITH ranked AS (
-               SELECT r.id, r.duration_seconds, r.created_at,
+               SELECT r.id, r.duration_seconds, r.priority, r.created_at,
                       (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id) AS vote_count,
                       (ROW_NUMBER() OVER (
                           PARTITION BY COALESCE(r.user_id, -r.id)
-                          ORDER BY r.created_at ASC, r.id ASC
+                          ORDER BY r.priority DESC, r.created_at ASC, r.id ASC
                       ) - 1) AS user_slot
                FROM music_requests r
                WHERE r.status = 'approved'
            )
            SELECT id, duration_seconds
            FROM ranked
-           ORDER BY (vote_count - (user_slot * 2)) DESC, created_at ASC, id ASC"#,
+           ORDER BY priority DESC, (vote_count - (user_slot * 2)) DESC, created_at ASC, id ASC"#,
     )
     .fetch_all(&state.db)
     .await?;
@@ -771,7 +870,7 @@ async fn get_queue(
         sqlx::query_as(
             r#"WITH ranked AS (
                    SELECT r.id, r.user_id, r.title, r.artist, r.duration_seconds, r.status, r.source_type,
-                          r.created_at, r.is_looping, r.thumbnail_url, r.dedication,
+                          r.created_at, r.is_looping, r.thumbnail_url, r.dedication, r.priority,
                           (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id) AS vote_count,
                           EXISTS(SELECT 1 FROM request_votes v WHERE v.request_id = r.id AND v.user_id = ?) AS user_voted,
                           CASE
@@ -783,7 +882,7 @@ async fn get_queue(
                               WHEN r.status = 'approved' THEN
                                   (ROW_NUMBER() OVER (
                                       PARTITION BY r.status, COALESCE(r.user_id, -r.id)
-                                      ORDER BY r.created_at ASC, r.id ASC
+                                      ORDER BY r.priority DESC, r.created_at ASC, r.id ASC
                                   ) - 1)
                               ELSE 0
                           END AS user_slot
@@ -795,6 +894,7 @@ async fn get_queue(
                FROM ranked
                ORDER BY
                    status_group ASC,
+                   CASE WHEN status_group = 1 THEN priority ELSE 0 END DESC,
                    CASE WHEN status_group = 1 THEN (vote_count - (user_slot * 2)) ELSE 0 END DESC,
                    created_at ASC,
                    id ASC"#,
@@ -807,7 +907,7 @@ async fn get_queue(
         sqlx::query_as(
             r#"WITH ranked AS (
                    SELECT r.id, r.user_id, r.title, r.artist, r.duration_seconds, r.status, r.source_type,
-                          r.created_at, r.is_looping, r.thumbnail_url, r.dedication,
+                          r.created_at, r.is_looping, r.thumbnail_url, r.dedication, r.priority,
                           (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id) AS vote_count,
                           EXISTS(SELECT 1 FROM request_votes v WHERE v.request_id = r.id AND v.user_id = ?) AS user_voted,
                           CASE
@@ -819,7 +919,7 @@ async fn get_queue(
                               WHEN r.status = 'approved' THEN
                                   (ROW_NUMBER() OVER (
                                       PARTITION BY r.status, COALESCE(r.user_id, -r.id)
-                                      ORDER BY r.created_at ASC, r.id ASC
+                                      ORDER BY r.priority DESC, r.created_at ASC, r.id ASC
                                   ) - 1)
                               ELSE 0
                           END AS user_slot
@@ -831,6 +931,7 @@ async fn get_queue(
                FROM ranked
                ORDER BY
                    status_group ASC,
+                   CASE WHEN status_group = 1 THEN priority ELSE 0 END DESC,
                    CASE WHEN status_group = 1 THEN (vote_count - (user_slot * 2)) ELSE 0 END DESC,
                    created_at ASC,
                    id ASC"#,
@@ -1144,10 +1245,10 @@ async fn admin_get_requests(
             let rows = sqlx::query_as(
                 "SELECT r.id, r.title, r.artist, r.status, r.source_type, r.created_at, r.mp3_path, \
                         r.duration_seconds, r.is_looping, r.thumbnail_url, r.source_url, \
-                        u.username as requested_by, r.loudness_lufs, r.dedication, \
+                        u.username as requested_by, r.loudness_lufs, r.dedication, r.priority, \
                         (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id) AS vote_count \
                  FROM music_requests r LEFT JOIN users u ON r.user_id = u.id \
-                 WHERE r.status = ? ORDER BY r.created_at ASC, r.id ASC LIMIT ? OFFSET ?",
+                 WHERE r.status = ? ORDER BY r.priority DESC, r.created_at ASC, r.id ASC LIMIT ? OFFSET ?",
             )
             .bind(&status)
             .bind(limit)
@@ -1165,10 +1266,10 @@ async fn admin_get_requests(
             let rows = sqlx::query_as(
                 "SELECT r.id, r.title, r.artist, r.status, r.source_type, r.created_at, r.mp3_path, \
                         r.duration_seconds, r.is_looping, r.thumbnail_url, r.source_url, \
-                        u.username as requested_by, r.loudness_lufs, r.dedication, \
+                        u.username as requested_by, r.loudness_lufs, r.dedication, r.priority, \
                         (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id) AS vote_count \
                  FROM music_requests r LEFT JOIN users u ON r.user_id = u.id \
-                 ORDER BY r.created_at ASC, r.id ASC LIMIT ? OFFSET ?",
+                 ORDER BY r.priority DESC, r.created_at ASC, r.id ASC LIMIT ? OFFSET ?",
             )
             .bind(limit)
             .bind(offset)
@@ -1224,6 +1325,222 @@ async fn approve_request(
 
     state.emit_event(AppEvent::QueueUpdated);
     Ok(Json(json!({"status": "success"})))
+}
+
+async fn play_next_request(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Path(request_id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let user = state
+        .require_permission(&headers, peer, "manage_requests")
+        .await?;
+
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM music_requests WHERE id = ?")
+            .bind(request_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let Some(status) = status else {
+        return Err(ApiError::not_found("Request not found"));
+    };
+    if status == "playing" {
+        return Err(ApiError::bad_request("Request is already playing"));
+    }
+
+    let max_priority: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(priority), 0) FROM music_requests WHERE status = 'approved'",
+    )
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+    let next_priority = max_priority.saturating_add(1);
+
+    sqlx::query(
+        "UPDATE music_requests SET status = 'approved', priority = ?, reviewed_by = ?, reviewed_at = datetime('now') WHERE id = ?",
+    )
+    .bind(next_priority)
+    .bind(user.id)
+    .bind(request_id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let ip = get_client_ip(peer, &headers);
+    let detail = format!("Prioritized request {request_id} as Play Next (priority={next_priority})");
+    let _ = add_audit_log(
+        &state.db,
+        Some(user.id),
+        "play_next_request",
+        Some(&detail),
+        Some(&ip),
+        Some("media"),
+        Some("POST"),
+        Some("/admin/api/requests/play-next"),
+        None,
+    )
+    .await;
+
+    state.emit_event(AppEvent::QueueUpdated);
+    Ok(Json(json!({"status": "success", "priority": next_priority})))
+}
+
+async fn bulk_moderate_requests(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Json(payload): Json<BulkModeratePayload>,
+) -> Result<Json<Value>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let user = state
+        .require_permission(&headers, peer, "manage_requests")
+        .await?;
+
+    let action = payload.action.trim().to_ascii_lowercase();
+    if action != "approve" && action != "reject" {
+        return Err(ApiError::bad_request(
+            "Invalid bulk action: expected 'approve' or 'reject'",
+        ));
+    }
+    if payload.ids.is_empty() || payload.ids.len() > 100 {
+        return Err(ApiError::bad_request(
+            "Provide between 1 and 100 request IDs",
+        ));
+    }
+
+    let reason = payload.reason.unwrap_or_default();
+    let mut updated = 0u64;
+
+    for id in &payload.ids {
+        if action == "approve" {
+            let res = sqlx::query(
+                "UPDATE music_requests SET status = 'approved', reviewed_by = ?, reviewed_at = datetime('now') \
+                 WHERE id = ? AND status IN ('pending', 'rejected')",
+            )
+            .bind(user.id)
+            .bind(id)
+            .execute(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+            updated += res.rows_affected();
+        } else {
+            let mp3_path: Option<String> = sqlx::query_scalar(
+                "SELECT mp3_path FROM music_requests WHERE id = ? AND status != 'playing'",
+            )
+            .bind(id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+            .flatten();
+            if let Some(path) = mp3_path.filter(|p| !p.is_empty()) {
+                if StdPath::new(&path).exists() {
+                    let _ = fs::remove_file(&path);
+                }
+            }
+            let res = sqlx::query(
+                "UPDATE music_requests SET status = 'rejected', mp3_path = NULL, priority = 0, \
+                 reviewed_by = ?, reviewed_at = datetime('now'), reject_reason = ? \
+                 WHERE id = ? AND status != 'playing'",
+            )
+            .bind(user.id)
+            .bind(&reason)
+            .bind(id)
+            .execute(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+            updated += res.rows_affected();
+        }
+    }
+
+    let ip = get_client_ip(peer, &headers);
+    let detail = format!("Bulk {action} applied to {updated} request(s)");
+    let _ = add_audit_log(
+        &state.db,
+        Some(user.id),
+        &format!("bulk_{action}_requests"),
+        Some(&detail),
+        Some(&ip),
+        Some("media"),
+        Some("POST"),
+        Some("/admin/api/requests/bulk"),
+        None,
+    )
+    .await;
+
+    state.emit_event(AppEvent::QueueUpdated);
+    Ok(Json(json!({"status": "success", "updated": updated})))
+}
+
+async fn get_station_rules(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Json<StationRules>, ApiError> {
+    state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "view_dashboard")
+        .await?;
+    Ok(Json(load_station_rules(&state.db).await))
+}
+
+async fn update_station_rules(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Json(patch): Json<StationRulesPatch>,
+) -> Result<Json<StationRules>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let user = state
+        .require_permission(&headers, peer, "manage_requests")
+        .await?;
+
+    let mut rules = load_station_rules(&state.db).await;
+    if let Some(v) = patch.auto_approve {
+        rules.auto_approve = v;
+    }
+    if let Some(v) = patch.auto_dj_enabled {
+        rules.auto_dj_enabled = v;
+    }
+    if let Some(v) = patch.max_duration_secs {
+        rules.max_duration_secs = v;
+    }
+    if let Some(v) = patch.duplicate_window_minutes {
+        rules.duplicate_window_minutes = v;
+    }
+    if let Some(v) = patch.blocked_keywords {
+        rules.blocked_keywords = v;
+    }
+
+    let saved = save_station_rules(&state.db, &rules)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let ip = get_client_ip(peer, &headers);
+    let detail = format!(
+        "Updated station rules (auto_approve={}, auto_dj={}, max_dur={}s, dup_win={}m, blocked={})",
+        saved.auto_approve,
+        saved.auto_dj_enabled,
+        saved.max_duration_secs,
+        saved.duplicate_window_minutes,
+        saved.blocked_keywords.len()
+    );
+    let _ = add_audit_log(
+        &state.db,
+        Some(user.id),
+        "update_station_rules",
+        Some(&detail),
+        Some(&ip),
+        Some("administration"),
+        Some("PATCH"),
+        Some("/admin/api/station/rules"),
+        None,
+    )
+    .await;
+
+    Ok(Json(saved))
 }
 
 async fn reject_request(
@@ -3073,5 +3390,187 @@ mod tests {
                 .await
                 .unwrap();
         assert!(exists.is_none());
+    }
+
+    #[tokio::test]
+    async fn play_next_bulk_moderation_content_filters_and_auto_approve_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::load();
+        cfg.static_dir = dir.path().join("static");
+        cfg.templates_dir = dir.path().join("templates");
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+        seed_super_admin(&pool, "admin", "hash").await.unwrap();
+
+        let admin_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let guest_id: i64 = sqlx::query_scalar(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('rules_guest', '', 'guest', 1) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let admin_tok = generate_session_token(&pool, admin_id, "unknown", 30)
+            .await
+            .unwrap();
+        let guest_tok = generate_session_token(&pool, guest_id, "unknown", 30)
+            .await
+            .unwrap();
+
+        let vban = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        let player = AudioPlayer::new(
+            Arc::clone(&vban),
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            6980,
+            vec![],
+        );
+        let state = Arc::new(AppState::new(cfg, pool.clone(), vban, player));
+        let app = create_application(state);
+
+        // 1. Update station rules via PATCH: enable auto_approve, block "bannedword", duplicate window 60m
+        let rules_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri("/admin/api/station/rules")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={admin_tok}"))
+                    .body(Body::from(
+                        r#"{"auto_approve":true,"auto_dj_enabled":true,"max_duration_secs":300,"duplicate_window_minutes":60,"blocked_keywords":["BannedWord"]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rules_res.status(), StatusCode::OK);
+
+        // 2. Submitting a track matching blocked keyword is rejected with 400
+        let blocked_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/requests/submit")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(header::COOKIE, format!("session_token={guest_tok}"))
+                    .body(Body::from("title=Some+bannedword+Remix&artist=DJ"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked_res.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Duplicate submission within window is rejected with 409
+        sqlx::query(
+            "INSERT INTO music_requests (user_id, title, artist, status, source_type) VALUES (?, 'Existing Hit', 'Band', 'approved', 'text_request')",
+        )
+        .bind(guest_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let dup_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/requests/submit")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .header(header::COOKIE, format!("session_token={guest_tok}"))
+                    .body(Body::from("title=existing+hit&artist=Band"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup_res.status(), StatusCode::CONFLICT);
+
+        // 4. Play Next bumps a later track to the very front of the queue
+        let t1 = sqlx::query("INSERT INTO music_requests (user_id, title, status, source_type) VALUES (?, 'First', 'approved', 'text_request')")
+            .bind(guest_id).execute(&pool).await.unwrap().last_insert_rowid();
+        let t2 = sqlx::query("INSERT INTO music_requests (user_id, title, status, source_type) VALUES (?, 'VIP Song', 'pending', 'text_request')")
+            .bind(guest_id).execute(&pool).await.unwrap().last_insert_rowid();
+
+        let pn = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/admin/api/requests/{t2}/play-next"))
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::COOKIE, format!("session_token={admin_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pn.status(), StatusCode::OK);
+
+        let q = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/requests/queue")
+                    .header(header::COOKIE, format!("session_token={guest_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let rows: Vec<Value> =
+            serde_json::from_slice(&axum::body::to_bytes(q.into_body(), 16 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(rows[0]["id"], t2);
+
+        // 5. Bulk reject removes MP3 from disk and updates all targeted IDs
+        let bulk_mp3 = dir.path().join("bulk_drop.mp3");
+        std::fs::write(&bulk_mp3, b"ID3bulk").unwrap();
+        let t3 = sqlx::query("INSERT INTO music_requests (user_id, title, status, source_type, mp3_path) VALUES (?, 'Spam', 'pending', 'upload', ?)")
+            .bind(guest_id)
+            .bind(bulk_mp3.to_string_lossy().as_ref())
+            .execute(&pool)
+            .await
+            .unwrap()
+            .last_insert_rowid();
+
+        let bulk_res = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/admin/api/requests/bulk")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={admin_tok}"))
+                    .body(Body::from(
+                        json!({"action": "reject", "ids": [t1, t3], "reason": "cleanup"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bulk_res.status(), StatusCode::OK);
+        assert!(!bulk_mp3.exists());
+        let rejected_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM music_requests WHERE id IN (?, ?) AND status = 'rejected'",
+        )
+        .bind(t1)
+        .bind(t3)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rejected_count, 2);
     }
 }

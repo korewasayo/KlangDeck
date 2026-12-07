@@ -12,6 +12,7 @@ use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
 use crate::audio::player::{AudioPlayer, PlaybackEvent};
+use crate::database::models::load_station_rules;
 use crate::web::app::AppEvent;
 
 const MAX_AUTO_SKIP_BROKEN: usize = 5;
@@ -91,18 +92,19 @@ pub async fn advance_queue(
     for _ in 0..max_attempts {
         let next_req: Option<AdvanceCandidateRow> = sqlx::query_as(
             r#"WITH ranked AS (
-                   SELECT r.id, r.title, r.artist, r.mp3_path, r.source_url, r.loudness_lufs, r.created_at,
+                   SELECT r.id, r.title, r.artist, r.mp3_path, r.source_url, r.loudness_lufs,
+                          r.priority, r.created_at,
                           (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id) AS vote_count,
                           (ROW_NUMBER() OVER (
                               PARTITION BY COALESCE(r.user_id, -r.id)
-                              ORDER BY r.created_at ASC, r.id ASC
+                              ORDER BY r.priority DESC, r.created_at ASC, r.id ASC
                           ) - 1) AS user_slot
                    FROM music_requests r
                    WHERE r.status = 'approved'
                )
                SELECT id, title, artist, mp3_path, source_url, loudness_lufs
                FROM ranked
-               ORDER BY (vote_count - (user_slot * 2)) DESC, created_at ASC, id ASC
+               ORDER BY priority DESC, (vote_count - (user_slot * 2)) DESC, created_at ASC, id ASC
                LIMIT 1"#,
         )
         .fetch_optional(db)
@@ -110,6 +112,14 @@ pub async fn advance_queue(
         .map_err(StationAdvanceError::Db)?;
 
         let Some(next) = next_req else {
+            // Optional Auto-DJ fallback: replay a random local track from history when queue empties
+            let rules = load_station_rules(db).await;
+            if rules.auto_dj_enabled {
+                let avoid_id = current_playing.as_ref().map_or(-1, |c| c.id);
+                if let Some(auto_id) = try_start_auto_dj(db, player, events, avoid_id).await? {
+                    return Ok(Some(auto_id));
+                }
+            }
             player.stop();
             player.send_now_playing_text("", "");
             let _ = events.send(AppEvent::QueueUpdated);
@@ -162,6 +172,64 @@ pub async fn advance_queue(
     player.send_now_playing_text("", "");
     let _ = events.send(AppEvent::QueueUpdated);
     let _ = events.send(AppEvent::PlayerUpdated);
+    Ok(None)
+}
+
+async fn try_start_auto_dj(
+    db: &SqlitePool,
+    player: &AudioPlayer,
+    events: &broadcast::Sender<AppEvent>,
+    avoid_id: i64,
+) -> Result<Option<i64>, StationAdvanceError> {
+    let mut candidates: Vec<AdvanceCandidateRow> = sqlx::query_as(
+        "SELECT id, title, artist, mp3_path, source_url, loudness_lufs \
+         FROM music_requests \
+         WHERE status = 'played' \
+           AND mp3_path IS NOT NULL AND mp3_path != '' \
+           AND (source_url IS NULL OR source_url = '') \
+           AND id != ? \
+         ORDER BY RANDOM() LIMIT 5",
+    )
+    .bind(avoid_id)
+    .fetch_all(db)
+    .await
+    .map_err(StationAdvanceError::Db)?;
+
+    if candidates.is_empty() && avoid_id >= 0 {
+        candidates = sqlx::query_as(
+            "SELECT id, title, artist, mp3_path, source_url, loudness_lufs \
+             FROM music_requests \
+             WHERE status = 'played' \
+               AND mp3_path IS NOT NULL AND mp3_path != '' \
+               AND (source_url IS NULL OR source_url = '') \
+             ORDER BY RANDOM() LIMIT 3",
+        )
+        .fetch_all(db)
+        .await
+        .map_err(StationAdvanceError::Db)?;
+    }
+
+    for cand in candidates {
+        let Some(ref path) = cand.mp3_path.filter(|p| !p.is_empty()) else {
+            continue;
+        };
+        if !std::path::Path::new(path).is_file() {
+            continue;
+        }
+        if player.play_with_loudness(path, 0.0, cand.loudness_lufs) {
+            sqlx::query("UPDATE music_requests SET status = 'playing', priority = 0 WHERE id = ?")
+                .bind(cand.id)
+                .execute(db)
+                .await
+                .map_err(StationAdvanceError::Db)?;
+            player.send_now_playing_text(&cand.title, cand.artist.as_deref().unwrap_or(""));
+            let _ = events.send(AppEvent::QueueUpdated);
+            let _ = events.send(AppEvent::PlayerUpdated);
+            info!("🤖 Auto-DJ replaying library track {} ('{}').", cand.id, cand.title);
+            return Ok(Some(cand.id));
+        }
+    }
+
     Ok(None)
 }
 
@@ -233,11 +301,11 @@ pub async fn refresh_preload(db: &SqlitePool, player: &AudioPlayer) {
 
     let next_local: Option<(i64, String, Option<f64>)> = sqlx::query_as(
         r#"WITH ranked AS (
-               SELECT r.id, r.mp3_path, r.loudness_lufs, r.created_at,
+               SELECT r.id, r.mp3_path, r.loudness_lufs, r.priority, r.created_at,
                       (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id) AS vote_count,
                       (ROW_NUMBER() OVER (
                           PARTITION BY COALESCE(r.user_id, -r.id)
-                          ORDER BY r.created_at ASC, r.id ASC
+                          ORDER BY r.priority DESC, r.created_at ASC, r.id ASC
                       ) - 1) AS user_slot
                FROM music_requests r
                WHERE r.status = 'approved'
@@ -246,7 +314,7 @@ pub async fn refresh_preload(db: &SqlitePool, player: &AudioPlayer) {
            )
            SELECT id, mp3_path, loudness_lufs
            FROM ranked
-           ORDER BY (vote_count - (user_slot * 2)) DESC, created_at ASC, id ASC
+           ORDER BY priority DESC, (vote_count - (user_slot * 2)) DESC, created_at ASC, id ASC
            LIMIT 1"#,
     )
     .fetch_optional(db)

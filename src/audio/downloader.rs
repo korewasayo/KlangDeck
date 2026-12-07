@@ -14,7 +14,7 @@ use tokio::sync::{broadcast, Semaphore};
 use tracing::{error, info, warn};
 
 use crate::config::AppConfig;
-use crate::database::models::add_audit_log;
+use crate::database::models::{add_audit_log, load_station_rules};
 use crate::security::file_validator::{extract_mp3_metadata, sanitize_metadata_value, Mp3Metadata};
 use crate::security::tokens::random_urlsafe_token;
 use crate::web::app::{AppEvent, DownloadQueueGuard};
@@ -1024,6 +1024,30 @@ pub async fn download_audio_task(
             duration_seconds,
             has_embedded_cover,
         } => {
+            let rules = load_station_rules(&pool).await;
+            let filter_rejection = if rules.matching_blocked_keyword(&[&title, &artist]).is_some() {
+                Some("Blocked by station content filter.".to_string())
+            } else if rules.exceeds_max_duration(duration_seconds) {
+                Some(format!(
+                    "Track duration ({:.0}s) exceeds station limit ({}s).",
+                    duration_seconds, rules.max_duration_secs
+                ))
+            } else {
+                None
+            };
+            if let Some(reason) = filter_rejection {
+                let _ = fs::remove_file(&mp3_path);
+                let _ = sqlx::query(
+                    "UPDATE music_requests SET status = 'rejected', mp3_path = NULL, reject_reason = ? WHERE id = ? AND status != 'playing'",
+                )
+                .bind(&reason)
+                .bind(request_id)
+                .execute(&pool)
+                .await;
+                let _ = events.send(AppEvent::QueueUpdated);
+                return;
+            }
+
             let path_str = mp3_path.to_string_lossy().into_owned();
             let loudness_lufs =
                 crate::audio::loudness::measure_loudness_lufs_async(&cfg.ffmpeg_path, &mp3_path)
