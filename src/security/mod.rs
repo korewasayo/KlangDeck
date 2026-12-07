@@ -5,3 +5,4 @@ pub mod passwords;
 pub mod rate_limiter;
 pub mod rbac;
 pub mod tokens;
+pub mod totp;

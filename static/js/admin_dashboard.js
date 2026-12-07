@@ -1977,11 +1977,83 @@
         });
     }
 
+    // ---- Two-Factor Authentication (TOTP 2FA) ----
+    async function fetch2faStatus() {
+        try {
+            const st = await fetchAPI('/admin/api/auth/2fa/status');
+            const badge = document.getElementById('totp-status-badge');
+            const disPanel = document.getElementById('totp-disabled-panel');
+            const enPanel = document.getElementById('totp-enabled-panel');
+            const setupBox = document.getElementById('totp-setup-box');
+
+            if (badge) {
+                badge.className = st.enabled ? 'badge badge-approved' : 'badge badge-played';
+                badge.textContent = st.enabled ? 'Enabled' : 'Disabled';
+            }
+            if (disPanel) disPanel.style.display = st.enabled ? 'none' : '';
+            if (enPanel) enPanel.style.display = st.enabled ? '' : 'none';
+            if (setupBox && st.enabled) setupBox.style.display = 'none';
+        } catch (err) {
+            console.error('Failed to fetch 2FA status', err);
+        }
+    }
+
+    const setup2faBtn = document.getElementById('btn-setup-2fa');
+    if (setup2faBtn) {
+        setup2faBtn.addEventListener('click', async () => {
+            try {
+                const res = await fetchAPI('/admin/api/auth/2fa/setup', 'POST');
+                const secretEl = document.getElementById('totp-secret-text');
+                const imgEl = document.getElementById('totp-qr-img');
+                const setupBox = document.getElementById('totp-setup-box');
+                if (secretEl) secretEl.textContent = res.secret || '';
+                if (imgEl) imgEl.src = `/admin/api/auth/2fa/qr.svg?t=${Date.now()}`;
+                if (setupBox) setupBox.style.display = '';
+                showToast('Scan QR code with your authenticator app and enter the 6-digit code');
+            } catch (err) {
+                showToast(err.message, 'error');
+            }
+        });
+    }
+
+    const enable2faForm = document.getElementById('totp-enable-form');
+    if (enable2faForm) {
+        enable2faForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const codeEl = document.getElementById('totp-enable-code');
+            try {
+                await fetchAPI('/admin/api/auth/2fa/enable', 'POST', { code: codeEl.value.trim() });
+                codeEl.value = '';
+                showToast('2FA enabled successfully!');
+                fetch2faStatus();
+            } catch (err) {
+                showToast(err.message, 'error');
+            }
+        });
+    }
+
+    const disable2faForm = document.getElementById('totp-disable-form');
+    if (disable2faForm) {
+        disable2faForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const codeEl = document.getElementById('totp-disable-code');
+            try {
+                await fetchAPI('/admin/api/auth/2fa/disable', 'POST', { code: codeEl.value.trim() });
+                codeEl.value = '';
+                showToast('2FA disabled');
+                fetch2faStatus();
+            } catch (err) {
+                showToast(err.message, 'error');
+            }
+        });
+    }
+
     async function fetchSystemInsights() {
         await Promise.all([
             fetchAdminStats(),
             fetchSystemHealth(),
             fetchWebhooksConfig(),
+            fetch2faStatus(),
             fetchActiveSessions()
         ]);
     }

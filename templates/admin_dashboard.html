@@ -792,6 +792,41 @@
                 </form>
             </div>
 
+            <div class="card" style="background-color: var(--bg-element); margin-bottom: 18px;">
+                <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:10px;">
+                    <h4 style="margin:0;">Two-Factor Authentication (TOTP 2FA)</h4>
+                    <span id="totp-status-badge" class="badge badge-played">Checking...</span>
+                </div>
+                <div id="totp-disabled-panel" style="display:none;">
+                    <p style="font-size:0.88rem; color:var(--text-secondary); margin-bottom:10px;">
+                        Protect your admin account with an authenticator app (Google Authenticator, Authy, 1Password, Bitwarden).
+                    </p>
+                    <button type="button" id="btn-setup-2fa" class="btn btn-primary btn-sm">🔐 Setup 2FA</button>
+                    <div id="totp-setup-box" style="display:none; margin-top:14px; padding:12px; border-radius:8px; background:rgba(255,255,255,0.04);">
+                        <div style="display:flex; gap:16px; flex-wrap:wrap; align-items:center;">
+                            <img id="totp-qr-img" alt="2FA QR Code" style="width:160px; height:160px; background:#fff; padding:8px; border-radius:8px;">
+                            <div style="flex:1; min-width:200px;">
+                                <div style="font-size:0.85rem; color:var(--text-secondary);">Manual Secret Key:</div>
+                                <code id="totp-secret-text" style="display:inline-block; margin:6px 0 12px; font-size:0.95rem;"></code>
+                                <form id="totp-enable-form" class="flex-row" style="gap:8px; flex-wrap:wrap; align-items:center;">
+                                    <input type="text" id="totp-enable-code" class="form-control" placeholder="6-digit code" maxlength="10" style="width:140px;" required>
+                                    <button type="submit" class="btn btn-success btn-sm">✅ Verify &amp; Enable</button>
+                                </form>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                <div id="totp-enabled-panel" style="display:none;">
+                    <p style="font-size:0.88rem; color:var(--accent-green); margin-bottom:10px;">
+                        ✅ TOTP 2FA is active on your account.
+                    </p>
+                    <form id="totp-disable-form" class="flex-row" style="gap:8px; flex-wrap:wrap; align-items:center;">
+                        <input type="text" id="totp-disable-code" class="form-control" placeholder="Current 6-digit code" maxlength="10" style="width:160px;" required>
+                        <button type="submit" class="btn btn-danger btn-sm">Disable 2FA</button>
+                    </form>
+                </div>
+            </div>
+
             <div class="card" style="background-color: var(--bg-element);">
                 <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:10px;">
                     <h4 style="margin:0;">Active Sessions</h4>

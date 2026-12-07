@@ -22,6 +22,7 @@ use crate::security::client_ip::get_client_ip;
 use crate::security::passwords::verify_password_constant_time;
 use crate::security::rbac::extract_session_cookie;
 use crate::security::tokens::{generate_session_token, invalidate_token};
+use crate::security::totp::verify_totp_code;
 use crate::web::app::{peer_ip_from_opt, ApiError, AppState};
 
 pub fn router() -> Router<Arc<AppState>> {
@@ -48,6 +49,8 @@ struct GuestLoginForm {
 struct AdminLoginForm {
     username: String,
     password: String,
+    #[serde(default)]
+    totp_code: String,
 }
 
 #[derive(FromRow)]
@@ -55,6 +58,9 @@ struct AdminUserRow {
     id: i64,
     password_hash: String,
     is_active: i64,
+    totp_secret: Option<String>,
+    totp_enabled: i64,
+    totp_last_step: Option<i64>,
 }
 
 fn user_agent(headers: &HeaderMap) -> &str {
@@ -355,7 +361,8 @@ async fn admin_login(
 
     let clean_username = form.username.trim();
     let user: Option<AdminUserRow> = sqlx::query_as(
-        "SELECT id, password_hash, is_active FROM users WHERE LOWER(username) = LOWER(?)",
+        "SELECT id, password_hash, is_active, totp_secret, totp_enabled, totp_last_step \
+         FROM users WHERE LOWER(username) = LOWER(?)",
     )
     .bind(clean_username)
     .fetch_optional(&state.db)
@@ -369,7 +376,75 @@ async fn admin_login(
     let is_valid = verify_password_constant_time(form.password, password_hash).await;
 
     if is_valid {
-        let user_id = user.expect("checked is_some").id;
+        let matched_user = user.expect("checked is_some");
+        let user_id = matched_user.id;
+        let used_2fa = matched_user.totp_enabled != 0;
+
+        if used_2fa {
+            let Some(ref secret) = matched_user.totp_secret.filter(|s| !s.is_empty()) else {
+                return Err(ApiError::internal("TOTP enabled without secret"));
+            };
+            let trimmed_code = form.totp_code.trim();
+            if trimmed_code.is_empty() {
+                let html = state.render_template(
+                    "admin_login.html",
+                    context!(
+                        error => "Enter your 6-digit authenticator (2FA) code to continue.",
+                        prefill_username => clean_username,
+                        needs_totp => true,
+                    ),
+                )?;
+                return Ok((StatusCode::UNAUTHORIZED, html).into_response());
+            }
+
+            let Some(matched_step) =
+                verify_totp_code(secret, trimmed_code, matched_user.totp_last_step)
+            else {
+                let _ = register_failed_access(
+                    &state.db,
+                    Some(user_id),
+                    Some(&ip),
+                    "admin_totp_failed",
+                    Some("POST"),
+                    Some("/admin/login"),
+                    Some(user_agent(&headers)),
+                    Some("Invalid or replayed TOTP 2FA code"),
+                )
+                .await;
+                let html = state.render_template(
+                    "admin_login.html",
+                    context!(
+                        error => "Invalid or expired 2FA code.",
+                        prefill_username => clean_username,
+                        needs_totp => true,
+                    ),
+                )?;
+                return Ok((StatusCode::UNAUTHORIZED, html).into_response());
+            };
+
+            let step_res = sqlx::query(
+                "UPDATE users SET totp_last_step = ? \
+                 WHERE id = ? AND (totp_last_step IS NULL OR totp_last_step < ?)",
+            )
+            .bind(matched_step)
+            .bind(user_id)
+            .bind(matched_step)
+            .execute(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+            if step_res.rows_affected() == 0 {
+                let html = state.render_template(
+                    "admin_login.html",
+                    context!(
+                        error => "This 2FA code was already used. Wait for the next code.",
+                        prefill_username => clean_username,
+                        needs_totp => true,
+                    ),
+                )?;
+                return Ok((StatusCode::UNAUTHORIZED, html).into_response());
+            }
+        }
+
         let session_token = generate_session_token(
             &state.db,
             user_id,
@@ -382,8 +457,16 @@ async fn admin_login(
         let _ = add_audit_log(
             &state.db,
             Some(user_id),
-            "admin_login",
-            Some("Admin login successful"),
+            if used_2fa {
+                "admin_login_2fa"
+            } else {
+                "admin_login"
+            },
+            Some(if used_2fa {
+                "Admin login successful (TOTP 2FA verified)"
+            } else {
+                "Admin login successful"
+            }),
             Some(&ip),
             None,
             None,

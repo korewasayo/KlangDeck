@@ -25,11 +25,15 @@
             <form action="/admin/login" method="POST">
                 <div class="form-group">
                     <label for="username">Username</label>
-                    <input type="text" id="username" name="username" class="form-control" required autofocus>
+                    <input type="text" id="username" name="username" class="form-control" value="{{ prefill_username if prefill_username else '' }}" required {% if not needs_totp %}autofocus{% endif %}>
                 </div>
                 <div class="form-group">
                     <label for="password">Password</label>
                     <input type="password" id="password" name="password" class="form-control" required>
+                </div>
+                <div class="form-group">
+                    <label for="totp_code">Authenticator Code (2FA{% if needs_totp %} — required{% else %}, if enabled{% endif %})</label>
+                    <input type="text" id="totp_code" name="totp_code" class="form-control" inputmode="numeric" pattern="[0-9\s\-]*" maxlength="10" autocomplete="one-time-code" placeholder="6-digit code" {% if needs_totp %}required autofocus{% endif %}>
                 </div>
                 <button type="submit" class="btn btn-primary" style="width: 100%;">Login</button>
             </form>

@@ -26,7 +26,9 @@ use crate::security::rbac::{extract_session_cookie, role_level};
 use crate::security::tokens::{
     hash_session_token, invalidate_all_user_sessions, parse_utc_timestamp,
 };
+use crate::security::totp::{build_otpauth_uri, generate_totp_secret, verify_totp_code};
 use crate::web::app::{peer_ip_from_opt, ApiError, AppState};
+use crate::web::qr::encode_qr_svg;
 use crate::webhooks::{
     deliver_webhook_notification, load_webhook_config, save_webhook_config,
     validate_discord_webhook_url, validate_telegram_bot_token, validate_telegram_chat_id,
@@ -70,6 +72,12 @@ pub fn router() -> Router<Arc<AppState>> {
             get(get_webhooks_config).patch(update_webhooks_config),
         )
         .route("/admin/api/webhooks/test", post(test_webhooks))
+        .route("/admin/api/auth/2fa/status", get(get_2fa_status))
+        .route("/admin/api/auth/2fa/setup", post(setup_2fa))
+        .route("/admin/api/auth/2fa/qr.svg", get(get_2fa_qr_svg))
+        .route("/admin/api/auth/2fa/enable", post(enable_2fa))
+        .route("/admin/api/auth/2fa/disable", post(disable_2fa))
+        .route("/admin/api/users/:user_id/reset-2fa", post(reset_user_2fa))
         .route("/metrics", get(get_prometheus_metrics))
 }
 
@@ -1540,6 +1548,278 @@ async fn test_webhooks(
     })))
 }
 
+#[derive(Deserialize)]
+struct TotpCodePayload {
+    code: String,
+}
+
+async fn get_2fa_status(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let user = state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "view_dashboard")
+        .await?;
+
+    let row: Option<(i64, Option<String>)> =
+        sqlx::query_as("SELECT totp_enabled, totp_secret FROM users WHERE id = ?")
+            .bind(user.id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let (enabled, has_pending) = match row {
+        Some((en, sec)) => (en != 0, en == 0 && sec.as_deref().is_some_and(|s| !s.is_empty())),
+        None => (false, false),
+    };
+
+    Ok(Json(json!({
+        "enabled": enabled,
+        "pending_setup": has_pending,
+        "username": user.username,
+    })))
+}
+
+async fn setup_2fa(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let user = state
+        .require_permission(&headers, peer, "view_dashboard")
+        .await?;
+
+    let enabled: i64 = sqlx::query_scalar("SELECT totp_enabled FROM users WHERE id = ?")
+        .bind(user.id)
+        .fetch_one(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    if enabled != 0 {
+        return Err(ApiError::conflict(
+            "2FA is already enabled on this account. Disable it first to rotate the secret.",
+        ));
+    }
+
+    let secret = generate_totp_secret();
+    let otpauth_uri = build_otpauth_uri("KlangDeck", &user.username, &secret);
+    sqlx::query(
+        "UPDATE users SET totp_secret = ?, totp_enabled = 0, totp_last_step = NULL WHERE id = ?",
+    )
+    .bind(&secret)
+    .bind(user.id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    Ok(Json(json!({
+        "status": "pending_verification",
+        "secret": secret,
+        "otpauth_uri": otpauth_uri,
+        "qr_url": "/admin/api/auth/2fa/qr.svg",
+    })))
+}
+
+async fn get_2fa_qr_svg(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let user = state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "view_dashboard")
+        .await?;
+
+    let row: Option<(i64, Option<String>)> =
+        sqlx::query_as("SELECT totp_enabled, totp_secret FROM users WHERE id = ?")
+            .bind(user.id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let Some((enabled, Some(secret))) = row.filter(|(_, s)| s.as_deref().is_some_and(|v| !v.is_empty())) else {
+        return Err(ApiError::not_found("No pending 2FA setup found"));
+    };
+    if enabled != 0 {
+        return Err(ApiError::conflict("2FA is already enabled"));
+    }
+
+    let uri = build_otpauth_uri("KlangDeck", &user.username, &secret);
+    let svg = encode_qr_svg(&uri).map_err(ApiError::internal)?;
+    let mut resp = svg.into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("image/svg+xml; charset=utf-8"),
+    );
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    Ok(resp)
+}
+
+async fn enable_2fa(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Json(payload): Json<TotpCodePayload>,
+) -> Result<Json<Value>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let user = state
+        .require_permission(&headers, peer, "view_dashboard")
+        .await?;
+
+    let secret: Option<String> =
+        sqlx::query_scalar("SELECT totp_secret FROM users WHERE id = ?")
+            .bind(user.id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+            .flatten();
+
+    let Some(secret) = secret.filter(|s| !s.is_empty()) else {
+        return Err(ApiError::bad_request(
+            "Start 2FA setup before verifying a code",
+        ));
+    };
+
+    let Some(step) = verify_totp_code(&secret, payload.code.trim(), None) else {
+        return Err(ApiError::bad_request(
+            "Invalid 6-digit authenticator code. Check your device clock and try again.",
+        ));
+    };
+
+    sqlx::query("UPDATE users SET totp_enabled = 1, totp_last_step = ? WHERE id = ?")
+        .bind(step)
+        .bind(user.id)
+        .execute(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let ip = get_client_ip(peer, &headers);
+    let _ = add_audit_log(
+        &state.db,
+        Some(user.id),
+        "enable_2fa",
+        Some("Enabled TOTP 2FA on own account"),
+        Some(&ip),
+        Some("security"),
+        Some("POST"),
+        Some("/admin/api/auth/2fa/enable"),
+        None,
+    )
+    .await;
+
+    Ok(Json(json!({ "status": "enabled" })))
+}
+
+async fn disable_2fa(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Json(payload): Json<TotpCodePayload>,
+) -> Result<Json<Value>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let user = state
+        .require_permission(&headers, peer, "view_dashboard")
+        .await?;
+
+    let row: Option<(i64, Option<String>, Option<i64>)> =
+        sqlx::query_as("SELECT totp_enabled, totp_secret, totp_last_step FROM users WHERE id = ?")
+            .bind(user.id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let Some((enabled, Some(secret), last_step)) = row else {
+        return Err(ApiError::bad_request("2FA is not enabled on this account"));
+    };
+    if enabled == 0 {
+        return Err(ApiError::bad_request("2FA is not enabled on this account"));
+    }
+
+    if verify_totp_code(&secret, payload.code.trim(), last_step).is_none() {
+        return Err(ApiError::bad_request("Invalid 6-digit authenticator code"));
+    }
+
+    sqlx::query(
+        "UPDATE users SET totp_enabled = 0, totp_secret = NULL, totp_last_step = NULL WHERE id = ?",
+    )
+    .bind(user.id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let ip = get_client_ip(peer, &headers);
+    let _ = add_audit_log(
+        &state.db,
+        Some(user.id),
+        "disable_2fa",
+        Some("Disabled TOTP 2FA on own account"),
+        Some(&ip),
+        Some("security"),
+        Some("POST"),
+        Some("/admin/api/auth/2fa/disable"),
+        None,
+    )
+    .await;
+
+    Ok(Json(json!({ "status": "disabled" })))
+}
+
+async fn reset_user_2fa(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Path(target_user_id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let actor = state
+        .require_permission(&headers, peer, "manage_users")
+        .await?;
+
+    let target: Option<(String, String)> =
+        sqlx::query_as("SELECT username, role FROM users WHERE id = ?")
+            .bind(target_user_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let Some((target_username, target_role)) = target else {
+        return Err(ApiError::not_found("User not found"));
+    };
+    if target_user_id != actor.id && role_level(&target_role) >= role_level(&actor.role) {
+        return Err(ApiError::forbidden(
+            "Cannot reset 2FA for a user with equal or higher role",
+        ));
+    }
+
+    sqlx::query(
+        "UPDATE users SET totp_enabled = 0, totp_secret = NULL, totp_last_step = NULL WHERE id = ?",
+    )
+    .bind(target_user_id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let ip = get_client_ip(peer, &headers);
+    let detail = format!("Reset TOTP 2FA for user '{target_username}' (id={target_user_id})");
+    let _ = add_audit_log(
+        &state.db,
+        Some(actor.id),
+        "reset_user_2fa",
+        Some(&detail),
+        Some(&ip),
+        Some("security"),
+        Some("POST"),
+        Some("/admin/api/users/reset-2fa"),
+        None,
+    )
+    .await;
+
+    Ok(Json(json!({ "status": "reset", "user_id": target_user_id })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1774,7 +2054,12 @@ mod tests {
 
     #[tokio::test]
     async fn admin_stats_csv_export_and_prometheus_metrics_enforce_rbac_and_accuracy() {
-        let (app, pool, admin_token, _dir) = build_admin_test_app().await;
+        let (app, pool, admin_token, dir) = build_admin_test_app().await;
+        std::fs::copy(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("templates/admin_login.html"),
+            dir.path().join("templates/admin_login.html"),
+        )
+        .unwrap();
 
         let guest_id: i64 = sqlx::query_scalar(
             "INSERT INTO users (username, password_hash, role, is_active) VALUES ('stats_guest', '', 'guest', 1) RETURNING id",
@@ -2140,7 +2425,12 @@ mod tests {
 
     #[tokio::test]
     async fn webhooks_admin_api_validates_urls_masks_secrets_and_enforces_rbac() {
-        let (app, pool, admin_token, _dir) = build_admin_test_app().await;
+        let (app, pool, admin_token, dir) = build_admin_test_app().await;
+        std::fs::copy(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("templates/admin_login.html"),
+            dir.path().join("templates/admin_login.html"),
+        )
+        .unwrap();
 
         let guest_id: i64 = sqlx::query(
             "INSERT INTO users (username, password_hash, role, is_active) VALUES ('guest_wh', '', 'guest', 1)",
@@ -2224,5 +2514,166 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("999999:"));
+    }
+
+    #[tokio::test]
+    async fn totp_2fa_setup_enable_login_enforcement_and_disable_work() {
+        use crate::security::passwords::hash_password;
+        use crate::security::totp::totp_code_at;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let (app, pool, admin_token, dir) = build_admin_test_app().await;
+        std::fs::copy(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("templates/admin_login.html"),
+            dir.path().join("templates/admin_login.html"),
+        )
+        .unwrap();
+
+        // Give admin a real bcrypt password for /admin/login test
+        let real_hash = hash_password("StrongTestPass123!").unwrap();
+        sqlx::query("UPDATE users SET password_hash = ? WHERE username = 'admin'")
+            .bind(&real_hash)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // 1. Setup 2FA generates secret and QR SVG
+        let setup_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/api/auth/2fa/setup")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(setup_res.status(), StatusCode::OK);
+        let setup_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(setup_res.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let secret = setup_json["secret"].as_str().unwrap().to_string();
+        assert_eq!(secret.len(), 32);
+
+        let qr_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/api/auth/2fa/qr.svg")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(qr_res.status(), StatusCode::OK);
+        let qr_bytes = axum::body::to_bytes(qr_res.into_body(), 65_536)
+            .await
+            .unwrap();
+        assert!(std::str::from_utf8(&qr_bytes).unwrap().starts_with("<svg"));
+
+        // 2. Wrong code rejected; valid current TOTP code enables 2FA
+        let bad_en = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/api/auth/2fa/enable")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::from(r#"{"code":"000000"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_en.status(), StatusCode::BAD_REQUEST);
+
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        // Use previous 30s step to enable so the current step remains unused for login!
+        let prev_code = totp_code_at(&secret, now_unix - 30).unwrap();
+        let ok_en = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/api/auth/2fa/enable")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::from(json!({ "code": prev_code }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_en.status(), StatusCode::OK);
+
+        // 3. Login without TOTP code is rejected with 401
+        let no_totp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/login")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from("username=admin&password=StrongTestPass123%21"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_totp.status(), StatusCode::UNAUTHORIZED);
+
+        // 4. Login with valid current-step TOTP code succeeds (303 redirect + session cookie)
+        let cur_code = totp_code_at(&secret, now_unix).unwrap();
+        let with_totp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/login")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "username=admin&password=StrongTestPass123%21&totp_code={cur_code}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(with_totp.status(), StatusCode::SEE_OTHER);
+        assert!(with_totp.headers().contains_key(header::SET_COOKIE));
+
+        // 5. Replaying the exact same TOTP code is blocked with 401
+        let replay = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/login")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+                    .body(Body::from(format!(
+                        "username=admin&password=StrongTestPass123%21&totp_code={cur_code}"
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
     }
 }
