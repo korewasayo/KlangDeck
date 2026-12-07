@@ -262,6 +262,54 @@ impl AudioMixer {
     }
 }
 
+/// Compute equal-power crossfade `(outgoing_gain, incoming_gain)` for normalized progress `p` in `0.0..=1.0`.
+///
+/// Satisfies `outgoing_gain^2 + incoming_gain^2 == 1.0` to maintain constant perceived loudness
+/// across the transition without a mid-fade volume dip.
+#[inline]
+pub fn equal_power_gains(progress: f32) -> (f32, f32) {
+    let p = progress.clamp(0.0, 1.0);
+    let angle = p * std::f32::consts::FRAC_PI_2;
+    (angle.cos(), angle.sin())
+}
+
+/// Blend stereo `s16le` `outgoing` and `incoming` PCM frames into `out` using smooth per-frame
+/// equal-power crossfade curves from `p_start` to `p_end` (both in `0.0..=1.0`) with soft limiting.
+pub fn blend_crossfade_s16le(
+    outgoing: &[u8],
+    incoming: &[u8],
+    p_start: f32,
+    p_end: f32,
+    out: &mut [u8],
+) {
+    let len = out.len().min(outgoing.len()).min(incoming.len());
+    let sample_count = len / 2;
+    let stereo_frames = sample_count / 2;
+    if stereo_frames == 0 {
+        return;
+    }
+
+    let inv_max = 1.0 / (i16::MAX as f32);
+    for frame_idx in 0..stereo_frames {
+        let frac = if stereo_frames <= 1 {
+            1.0
+        } else {
+            frame_idx as f32 / (stereo_frames - 1) as f32
+        };
+        let progress = p_start + (p_end - p_start) * frac;
+        let (out_gain, in_gain) = equal_power_gains(progress);
+
+        for ch in 0..2 {
+            let byte_idx = (frame_idx * 2 + ch) * 2;
+            let s_out = i16::from_le_bytes([outgoing[byte_idx], outgoing[byte_idx + 1]]) as f32 * inv_max;
+            let s_in = i16::from_le_bytes([incoming[byte_idx], incoming[byte_idx + 1]]) as f32 * inv_max;
+            let mixed = s_out * out_gain + s_in * in_gain;
+            let sample = soft_limit_to_i16(mixed);
+            out[byte_idx..byte_idx + 2].copy_from_slice(&sample.to_le_bytes());
+        }
+    }
+}
+
 /// Compute RMS level in dBFS for `s16le` PCM bytes (`-120.0` dBFS for silence).
 pub fn compute_pcm_rms_db(pcm_s16le: &[u8]) -> f32 {
     let mut sum_sq = 0.0f64;
@@ -393,5 +441,34 @@ mod tests {
         let mut after_disc = make_const_pcm(5_000, 256);
         mixer.process_music_frame_at(&mut after_disc, 5.333, t0);
         assert_eq!(i16::from_le_bytes([after_disc[0], after_disc[1]]), 5_000);
+    }
+
+    #[test]
+    fn equal_power_crossfade_preserves_constant_power_and_blends_smoothly() {
+        for i in 0..=10 {
+            let p = i as f32 / 10.0;
+            let (out_g, in_g) = equal_power_gains(p);
+            assert!(
+                ((out_g * out_g + in_g * in_g) - 1.0).abs() < 1e-5,
+                "constant power violated at p={p}: {out_g}^2 + {in_g}^2"
+            );
+        }
+
+        let outgoing = make_const_pcm(10_000, 256);
+        let incoming = make_const_pcm(20_000, 256);
+        let mut blended = vec![0u8; 256 * 4];
+
+        // At p=0 -> 100% outgoing; at p=1 -> 100% incoming
+        blend_crossfade_s16le(&outgoing, &incoming, 0.0, 1.0, &mut blended);
+        let first = i16::from_le_bytes([blended[0], blended[1]]);
+        let last_idx = blended.len() - 4;
+        let last = i16::from_le_bytes([blended[last_idx], blended[last_idx + 1]]);
+        assert!((first - 10_000).abs() <= 2, "expected ~10000 at start, got {first}");
+        assert!((last - 20_000).abs() <= 2, "expected ~20000 at end, got {last}");
+
+        // Midpoint blend (0.5 -> cos=sin=0.7071): (10000 + 20000) * 0.7071 ≈ 21213
+        blend_crossfade_s16le(&outgoing, &incoming, 0.5, 0.5, &mut blended);
+        let mid = i16::from_le_bytes([blended[0], blended[1]]);
+        assert!((mid - 21_213).abs() <= 5, "expected ~21213 at midpoint, got {mid}");
     }
 }

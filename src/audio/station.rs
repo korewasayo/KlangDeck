@@ -11,7 +11,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
-use crate::audio::player::AudioPlayer;
+use crate::audio::player::{AudioPlayer, PlaybackEvent};
 use crate::web::app::AppEvent;
 
 const MAX_AUTO_SKIP_BROKEN: usize = 5;
@@ -117,6 +117,7 @@ pub async fn advance_queue(
                 .map_err(StationAdvanceError::Db)?;
             let _ = events.send(AppEvent::QueueUpdated);
             let _ = events.send(AppEvent::PlayerUpdated);
+            refresh_preload(db, player).await;
             return Ok(Some(next.id));
         }
 
@@ -146,49 +147,164 @@ pub async fn advance_queue(
     Ok(None)
 }
 
-/// Spawn the background Tokio task that listens for natural track completions and
-/// updates SQLite / advances playback server-side.
+/// Reconcile SQLite when the audio emitter crossfades or transitions gaplessly into
+/// a preloaded track without pausing the VBAN packet stream.
+pub async fn record_auto_transition(
+    db: &SqlitePool,
+    player: &AudioPlayer,
+    advance_lock: &Mutex<()>,
+    events: &broadcast::Sender<AppEvent>,
+    to_request_id: i64,
+    new_generation: u64,
+) -> Result<bool, sqlx::Error> {
+    let _guard = advance_lock.lock().await;
+    if player.current_generation() != new_generation {
+        return Ok(false);
+    }
+
+    let previous_playing: Vec<CurrentPlayingRow> =
+        sqlx::query_as("SELECT id, is_looping FROM music_requests WHERE status = 'playing' AND id != ?")
+            .bind(to_request_id)
+            .fetch_all(db)
+            .await?;
+
+    for cur in previous_playing {
+        if cur.is_looping != 0 {
+            sqlx::query(
+                "UPDATE music_requests SET status = 'approved', created_at = datetime('now') WHERE id = ?",
+            )
+            .bind(cur.id)
+            .execute(db)
+            .await?;
+        } else {
+            sqlx::query("UPDATE music_requests SET status = 'played' WHERE id = ?")
+                .bind(cur.id)
+                .execute(db)
+                .await?;
+        }
+    }
+
+    sqlx::query("UPDATE music_requests SET status = 'playing' WHERE id = ?")
+        .bind(to_request_id)
+        .execute(db)
+        .await?;
+
+    let _ = events.send(AppEvent::QueueUpdated);
+    let _ = events.send(AppEvent::PlayerUpdated);
+    refresh_preload(db, player).await;
+    Ok(true)
+}
+
+/// Pre-decode the next approved local track in the background so track transitions
+/// and crossfades start with zero latency.
+pub async fn refresh_preload(db: &SqlitePool, player: &AudioPlayer) {
+    if !player.get_status().is_playing {
+        player.clear_preload();
+        return;
+    }
+
+    let next_local: Option<(i64, String, Option<f64>)> = sqlx::query_as(
+        "SELECT id, mp3_path, loudness_lufs FROM music_requests \
+         WHERE status = 'approved' AND mp3_path IS NOT NULL AND mp3_path != '' \
+           AND (source_url IS NULL OR source_url = '') \
+         ORDER BY created_at ASC LIMIT 1",
+    )
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten();
+
+    match next_local {
+        Some((id, path, lufs)) => {
+            let player_bg = player.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                player_bg.preload_next(id, &path, lufs);
+            })
+            .await;
+        }
+        None => {
+            player.clear_preload();
+        }
+    }
+}
+
+/// Spawn the background Tokio task that listens for playback events (completions and
+/// gapless/crossfade auto-transitions) plus queue updates to keep pre-decoding fresh.
 pub fn spawn_station_task(
     db: SqlitePool,
     player: AudioPlayer,
     advance_lock: Arc<Mutex<()>>,
     events: broadcast::Sender<AppEvent>,
 ) -> JoinHandle<()> {
-    let mut rx = player.subscribe_finished();
+    let mut playback_rx = player.subscribe_events();
+    let mut app_events_rx = events.subscribe();
 
     tokio::spawn(async move {
         loop {
-            match rx.recv().await {
-                Ok(finished) => {
-                    match advance_queue(
-                        &db,
-                        &player,
-                        &advance_lock,
-                        &events,
-                        Some(finished.generation),
-                        true,
-                    )
-                    .await
-                    {
-                        Ok(Some(next_id)) => {
-                            info!("🎵 Station auto-advanced to request {next_id}.");
-                        }
-                        Ok(None) => {
-                            info!("🎵 Station playback finished; no further approved tracks queued.");
-                        }
-                        Err(err) => {
-                            error!("Station auto-advance error: {err:?}");
+            tokio::select! {
+                ev = playback_rx.recv() => match ev {
+                    Ok(PlaybackEvent::Finished { generation }) => {
+                        match advance_queue(
+                            &db,
+                            &player,
+                            &advance_lock,
+                            &events,
+                            Some(generation),
+                            true,
+                        )
+                        .await
+                        {
+                            Ok(Some(next_id)) => {
+                                info!("🎵 Station auto-advanced to request {next_id}.");
+                            }
+                            Ok(None) => {
+                                info!("🎵 Station playback finished; no further approved tracks queued.");
+                            }
+                            Err(err) => {
+                                error!("Station auto-advance error: {err:?}");
+                            }
                         }
                     }
-                }
-                Err(RecvError::Lagged(skipped)) => {
-                    warn!("Station event listener lagged by {skipped} event(s); reconciling.");
-                    if !player.get_status().is_playing {
-                        let _ =
-                            advance_queue(&db, &player, &advance_lock, &events, None, true).await;
+                    Ok(PlaybackEvent::AutoTransitioned {
+                        from_generation: _,
+                        to_request_id,
+                        new_generation,
+                    }) => {
+                        match record_auto_transition(
+                            &db,
+                            &player,
+                            &advance_lock,
+                            &events,
+                            to_request_id,
+                            new_generation,
+                        )
+                        .await
+                        {
+                            Ok(true) => {
+                                info!("🎵 Station seamlessly transitioned to preloaded request {to_request_id}.");
+                            }
+                            Ok(false) => {}
+                            Err(err) => {
+                                error!("Station auto-transition DB update error: {err}");
+                            }
+                        }
                     }
+                    Err(RecvError::Lagged(skipped)) => {
+                        warn!("Station event listener lagged by {skipped} event(s); reconciling.");
+                        if !player.get_status().is_playing {
+                            let _ =
+                                advance_queue(&db, &player, &advance_lock, &events, None, true).await;
+                        }
+                    }
+                    Err(RecvError::Closed) => break,
+                },
+                app_ev = app_events_rx.recv() => match app_ev {
+                    Ok(AppEvent::QueueUpdated) => {
+                        refresh_preload(&db, &player).await;
+                    }
+                    Ok(_) | Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => break,
                 }
-                Err(RecvError::Closed) => break,
             }
         }
     })
@@ -332,5 +448,65 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status, "playing");
+    }
+
+    #[tokio::test]
+    async fn auto_transition_updates_outgoing_and_incoming_rows_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+        let player = make_player(&dir);
+        let lock = Arc::new(Mutex::new(()));
+        let (events_tx, _) = broadcast::channel(16);
+
+        let track_a = sqlx::query(
+            "INSERT INTO music_requests (title, artist, status, source_type) VALUES ('Track A', 'A', 'playing', 'upload')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        let track_b = sqlx::query(
+            "INSERT INTO music_requests (title, artist, status, source_type) VALUES ('Track B', 'B', 'approved', 'upload')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        let handle = spawn_station_task(pool.clone(), player.clone(), Arc::clone(&lock), events_tx);
+
+        player.trigger_auto_transition_for_test(track_b);
+
+        for _ in 0..40 {
+            let status_b: String =
+                sqlx::query_scalar("SELECT status FROM music_requests WHERE id = ?")
+                    .bind(track_b)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            if status_b == "playing" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let status_a: String =
+            sqlx::query_scalar("SELECT status FROM music_requests WHERE id = ?")
+                .bind(track_a)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let status_b: String =
+            sqlx::query_scalar("SELECT status FROM music_requests WHERE id = ?")
+                .bind(track_b)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status_a, "played");
+        assert_eq!(status_b, "playing");
+
+        handle.abort();
     }
 }

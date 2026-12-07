@@ -65,6 +65,7 @@ pub struct AppConfig {
     pub auto_duck_db: f32,
     pub auto_duck_threshold_db: f32,
     pub dj_mix_into_music: bool,
+    pub crossfade_secs: f32,
 }
 
 impl AppConfig {
@@ -171,6 +172,7 @@ impl AppConfig {
         let auto_duck_threshold_db =
             env_parse::<f32>("AUTO_DUCK_THRESHOLD_DB", -36.0).clamp(-60.0, -6.0);
         let dj_mix_into_music = env_bool("DJ_MIX_INTO_MUSIC", false);
+        let crossfade_secs = env_parse::<f32>("CROSSFADE_SECS", 2.0).clamp(0.0, 10.0);
 
         Self {
             udp_ip,
@@ -213,6 +215,7 @@ impl AppConfig {
             auto_duck_db,
             auto_duck_threshold_db,
             dj_mix_into_music,
+            crossfade_secs,
         }
     }
 

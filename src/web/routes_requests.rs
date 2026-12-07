@@ -112,6 +112,7 @@ struct AudioSettingsPatch {
     auto_duck_db: Option<f32>,
     auto_duck_threshold_db: Option<f32>,
     dj_mix_into_music: Option<bool>,
+    crossfade_secs: Option<f32>,
 }
 
 #[derive(Serialize)]
@@ -124,6 +125,7 @@ struct AudioSettingsResponse {
     dj_mix_into_music: bool,
     ducking_active: bool,
     duck_gain: f32,
+    crossfade_secs: f32,
 }
 
 #[derive(Serialize, FromRow)]
@@ -1162,6 +1164,7 @@ fn build_audio_settings_response(state: &AppState) -> AudioSettingsResponse {
         dj_mix_into_music: mixer.dj_mix_into_music,
         ducking_active: mixer.ducking_active,
         duck_gain: mixer.duck_gain,
+        crossfade_secs: state.player.crossfade_secs(),
     }
 }
 
@@ -1209,15 +1212,20 @@ async fn update_audio_settings(
     };
     state.player.mixer().set_config(next_mixer);
 
+    if let Some(xfade) = patch.crossfade_secs {
+        state.player.set_crossfade_secs(xfade);
+    }
+
     let resp = build_audio_settings_response(&state);
     let ip = get_client_ip(peer, &headers);
     let detail = format!(
-        "Updated audio settings (loudnorm={} {:.1} LUFS, duck={} {:.1} dB, mix_dj={})",
+        "Updated audio settings (loudnorm={} {:.1} LUFS, duck={} {:.1} dB, mix_dj={}, crossfade={:.1}s)",
         resp.loudness_normalize,
         resp.loudness_target_lufs,
         resp.auto_duck_enabled,
         resp.auto_duck_db,
-        resp.dj_mix_into_music
+        resp.dj_mix_into_music,
+        resp.crossfade_secs
     );
     let _ = add_audit_log(
         &state.db,
@@ -2083,7 +2091,7 @@ mod tests {
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::COOKIE, format!("session_token={admin_token}"))
                     .body(Body::from(
-                        r#"{"loudness_normalize":false,"loudness_target_lufs":-99.0,"auto_duck_db":-80.0,"dj_mix_into_music":true}"#,
+                        r#"{"loudness_normalize":false,"loudness_target_lufs":-99.0,"auto_duck_db":-80.0,"dj_mix_into_music":true,"crossfade_secs":42.0}"#,
                     ))
                     .unwrap(),
             )
@@ -2098,5 +2106,6 @@ mod tests {
         assert_eq!(updated["loudness_target_lufs"], -30.0);
         assert_eq!(updated["auto_duck_db"], -30.0);
         assert_eq!(updated["dj_mix_into_music"], true);
+        assert_eq!(updated["crossfade_secs"], 10.0);
     }
 }
