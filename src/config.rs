@@ -66,6 +66,8 @@ pub struct AppConfig {
     pub auto_duck_threshold_db: f32,
     pub dj_mix_into_music: bool,
     pub crossfade_secs: f32,
+    pub vban_text_enabled: bool,
+    pub vban_text_stream_name: String,
 }
 
 impl AppConfig {
@@ -173,6 +175,16 @@ impl AppConfig {
             env_parse::<f32>("AUTO_DUCK_THRESHOLD_DB", -36.0).clamp(-60.0, -6.0);
         let dj_mix_into_music = env_bool("DJ_MIX_INTO_MUSIC", false);
         let crossfade_secs = env_parse::<f32>("CROSSFADE_SECS", 2.0).clamp(0.0, 10.0);
+        let vban_text_enabled = env_bool("VBAN_TEXT_ENABLED", true);
+        let raw_vban_text_name = env_string("VBAN_TEXT_STREAM_NAME", "NowPlaying");
+        let vban_text_stream_name: String = {
+            let trimmed: String = raw_vban_text_name.trim().chars().take(16).collect();
+            if trimmed.is_empty() {
+                "NowPlaying".to_string()
+            } else {
+                trimmed
+            }
+        };
 
         Self {
             udp_ip,
@@ -216,6 +228,8 @@ impl AppConfig {
             auto_duck_threshold_db,
             dj_mix_into_music,
             crossfade_secs,
+            vban_text_enabled,
+            vban_text_stream_name,
         }
     }
 

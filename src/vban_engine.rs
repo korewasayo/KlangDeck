@@ -23,6 +23,14 @@ pub const VBAN_HEADER_LEN: usize = 28;
 pub const VBAN_MAGIC: &[u8; 4] = b"VBAN";
 pub const VBAN_PROTOCOL_MASK: u8 = 0xE0;
 pub const VBAN_PROTOCOL_AUDIO: u8 = 0x00;
+pub const VBAN_PROTOCOL_TXT: u8 = 0x40;
+pub const VBAN_PROTOCOL_SERVICE: u8 = 0x60;
+pub const VBAN_TXT_UTF8: u8 = 0x10;
+pub const VBAN_SERVICE_IDENTIFICATION: u8 = 0x00;
+pub const VBAN_SERVICE_FNCT_PING0: u8 = 0x00;
+pub const VBAN_SERVICE_FNCT_REPLY: u8 = 0x80;
+pub const VBAN_MAX_TEXT_PAYLOAD: usize = 1436;
+const VBAN_PING0_PAYLOAD_LEN: usize = 688;
 const VBAN_SR_MASK: u8 = 0x1F;
 const VBAN_DATATYPE_MASK: u8 = 0x07;
 const VBAN_DATATYPE_INT16: u8 = 0x01;
@@ -477,6 +485,19 @@ impl VbanEngine {
             return;
         }
 
+        // Answer VBAN Service PING0 discovery requests directly without routing them as audio
+        if is_vban_ping_request(raw_packet) {
+            let req_frame = u32::from_le_bytes([
+                raw_packet[24],
+                raw_packet[25],
+                raw_packet[26],
+                raw_packet[27],
+            ]);
+            let reply = build_vban_ping_reply(req_frame, "KlangDeck");
+            let _ = sock.send_to(&reply, src_addr);
+            return;
+        }
+
         let original_name = extract_stream_name(&raw_packet[8..24]);
         self.record_audio_telemetry(source_ip, &original_name, raw_packet);
         let route_key = make_route_key(&source_ip.to_string(), &original_name);
@@ -593,6 +614,88 @@ pub fn build_vban_header(
     header[8..24].copy_from_slice(&encode_stream_name(stream_name));
     header[24..28].copy_from_slice(&frame_counter.to_le_bytes());
     header
+}
+
+/// Build a complete VBAN-Text (UTF-8) UDP packet (`VBAN_PROTOCOL_TXT`, `VBAN_TXT_UTF8`).
+///
+/// Payload is safely truncated on a UTF-8 character boundary to at most `VBAN_MAX_TEXT_PAYLOAD` bytes.
+pub fn build_vban_text_packet(stream_name: &str, text: &str, frame_counter: u32) -> Vec<u8> {
+    let mut end = text.len().min(VBAN_MAX_TEXT_PAYLOAD);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let payload = &text.as_bytes()[..end];
+
+    let header = build_vban_header(
+        VBAN_PROTOCOL_TXT,
+        0,
+        0,
+        VBAN_TXT_UTF8,
+        stream_name,
+        frame_counter,
+    );
+    let mut packet = Vec::with_capacity(VBAN_HEADER_LEN + payload.len());
+    packet.extend_from_slice(&header);
+    packet.extend_from_slice(payload);
+    packet
+}
+
+/// Return `true` when `raw_packet` is a VBAN Service Identification PING0 request (not a reply).
+pub fn is_vban_ping_request(raw_packet: &[u8]) -> bool {
+    raw_packet.len() >= VBAN_HEADER_LEN
+        && &raw_packet[..4] == VBAN_MAGIC
+        && (raw_packet[4] & VBAN_PROTOCOL_MASK) == VBAN_PROTOCOL_SERVICE
+        && raw_packet[5] == VBAN_SERVICE_IDENTIFICATION
+        && (raw_packet[6] & VBAN_SERVICE_FNCT_REPLY) == 0
+        && (raw_packet[6] & 0x7F) == VBAN_SERVICE_FNCT_PING0
+}
+
+fn write_ascii_field(dst: &mut [u8], value: &str) {
+    let bytes: Vec<u8> = value
+        .bytes()
+        .filter(|b| b.is_ascii() && *b != 0)
+        .take(dst.len().saturating_sub(1))
+        .collect();
+    dst[..bytes.len()].copy_from_slice(&bytes);
+}
+
+/// Build a spec-compliant VBAN Service PING0 reply packet identifying this KlangDeck node.
+pub fn build_vban_ping_reply(frame_counter: u32, device_name: &str) -> Vec<u8> {
+    let header = build_vban_header(
+        VBAN_PROTOCOL_SERVICE,
+        VBAN_SERVICE_IDENTIFICATION,
+        VBAN_SERVICE_FNCT_REPLY | VBAN_SERVICE_FNCT_PING0,
+        0,
+        "VBAN Service",
+        frame_counter,
+    );
+
+    let mut payload = [0u8; VBAN_PING0_PAYLOAD_LEN];
+    // bitType: Receptor (1) | Transmitter (2) = 3
+    payload[0..4].copy_from_slice(&3u32.to_le_bytes());
+    // bitfeature: Audio (1) | Text (8) = 9
+    payload[4..8].copy_from_slice(&9u32.to_le_bytes());
+    // PreferedRate = 48000, MinRate = 6000, MaxRate = 192000
+    payload[12..16].copy_from_slice(&48_000u32.to_le_bytes());
+    payload[16..20].copy_from_slice(&6_000u32.to_le_bytes());
+    payload[20..24].copy_from_slice(&192_000u32.to_le_bytes());
+    // Accent color RGB (#1DB954)
+    payload[24..28].copy_from_slice(&0x001D_B954u32.to_le_bytes());
+    // Version bytes (0.1.0.0)
+    payload[28..32].copy_from_slice(&[0, 1, 0, 0]);
+    write_ascii_field(&mut payload[88..96], "en");
+    write_ascii_field(&mut payload[164..228], device_name);
+    write_ascii_field(&mut payload[228..292], "KlangDeck");
+    write_ascii_field(&mut payload[292..356], "KlangDeck VBAN Bridge");
+    write_ascii_field(
+        &mut payload[548..676],
+        "KlangDeck Music Request & VBAN Router",
+    );
+
+    let mut packet = Vec::with_capacity(VBAN_HEADER_LEN + VBAN_PING0_PAYLOAD_LEN);
+    packet.extend_from_slice(&header);
+    packet.extend_from_slice(&payload);
+    packet
 }
 
 fn save_config_nolock(path: &Path, routes: &RouteMap) {
@@ -875,5 +978,78 @@ mod tests {
         assert_eq!(discovered.len(), 1);
         assert_eq!(discovered[0].stream_name, "GuestMic");
         assert_eq!(discovered[0].sample_rate, 44_100);
+    }
+
+    #[test]
+    fn builds_vban_text_packets_and_replies_to_service_ping_without_looping() {
+        // 1. VBAN-Text UTF-8 wire format
+        let txt_pkt = build_vban_text_packet("NowPlaying", "NowPlaying=\"Artist - Café\"", 99);
+        assert_eq!(&txt_pkt[0..4], b"VBAN");
+        assert_eq!(txt_pkt[4], VBAN_PROTOCOL_TXT);
+        assert_eq!(txt_pkt[7], VBAN_TXT_UTF8);
+        assert_eq!(extract_stream_name(&txt_pkt[8..24]), "NowPlaying");
+        assert_eq!(u32::from_le_bytes(txt_pkt[24..28].try_into().unwrap()), 99);
+        assert_eq!(
+            std::str::from_utf8(&txt_pkt[VBAN_HEADER_LEN..]).unwrap(),
+            "NowPlaying=\"Artist - Café\""
+        );
+
+        // 2. VBAN Service PING0 detection and round-trip reply
+        let ping_req = build_vban_header(
+            VBAN_PROTOCOL_SERVICE,
+            VBAN_SERVICE_IDENTIFICATION,
+            VBAN_SERVICE_FNCT_PING0,
+            0,
+            "VBAN Service",
+            1234,
+        );
+        assert!(is_vban_ping_request(&ping_req));
+
+        let ping_reply = build_vban_ping_reply(1234, "KlangDeck");
+        // Replies MUST NOT match is_vban_ping_request (prevents reply storms)
+        assert!(!is_vban_ping_request(&ping_reply));
+        assert_eq!(ping_reply.len(), VBAN_HEADER_LEN + VBAN_PING0_PAYLOAD_LEN);
+        assert_eq!(ping_reply[4], VBAN_PROTOCOL_SERVICE);
+        assert_eq!(
+            ping_reply[6],
+            VBAN_SERVICE_FNCT_REPLY | VBAN_SERVICE_FNCT_PING0
+        );
+        assert_eq!(
+            u32::from_le_bytes(ping_reply[24..28].try_into().unwrap()),
+            1234
+        );
+
+        // 3. Router answers PING0 directly back to sender socket
+        let dir = tempdir().unwrap();
+        let engine = VbanEngine::new(dir.path().join("vban_config.json"));
+        let router_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let listen_port = router_sock.local_addr().unwrap().port();
+        let client_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client_sock
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let client_addr = client_sock.local_addr().unwrap();
+
+        let mut cache = HashMap::new();
+        engine.forward_datagram(
+            &router_sock,
+            &ping_req,
+            client_addr,
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            listen_port,
+            6980,
+            &mut cache,
+        );
+
+        let mut recv_buf = [0u8; 1024];
+        let (n, _) = client_sock.recv_from(&mut recv_buf).unwrap();
+        assert_eq!(n, VBAN_HEADER_LEN + VBAN_PING0_PAYLOAD_LEN);
+        assert_eq!(
+            u32::from_le_bytes(recv_buf[24..28].try_into().unwrap()),
+            1234
+        );
+        assert!(recv_buf[VBAN_HEADER_LEN + 164..VBAN_HEADER_LEN + 173] == *b"KlangDeck");
+        // Ping packets are never logged as audio streams
+        assert!(engine.get_discovered_streams().is_empty());
     }
 }

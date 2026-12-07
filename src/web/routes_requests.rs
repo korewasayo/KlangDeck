@@ -166,6 +166,8 @@ struct AudioSourceRow {
 
 #[derive(FromRow)]
 struct PlayableRequestRow {
+    title: String,
+    artist: Option<String>,
     mp3_path: Option<String>,
     source_url: Option<String>,
     loudness_lufs: Option<f64>,
@@ -769,12 +771,13 @@ async fn play_request(
         .await?;
 
     let _advance_guard = state.advance_lock.lock().await;
-    let req: Option<PlayableRequestRow> =
-        sqlx::query_as("SELECT mp3_path, source_url, loudness_lufs FROM music_requests WHERE id = ?")
-            .bind(request_id)
-            .fetch_optional(&state.db)
-            .await
-            .map_err(|e| ApiError::internal(e.to_string()))?;
+    let req: Option<PlayableRequestRow> = sqlx::query_as(
+        "SELECT title, artist, mp3_path, source_url, loudness_lufs FROM music_requests WHERE id = ?",
+    )
+    .bind(request_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
 
     let req = req.ok_or_else(|| ApiError::not_found("Request not found"))?;
     let started = if let Some(ref url) = req.source_url.filter(|s| !s.is_empty()) {
@@ -790,6 +793,9 @@ async fn play_request(
             "This request has no playable audio source",
         ));
     }
+    state
+        .player
+        .send_now_playing_text(&req.title, req.artist.as_deref().unwrap_or(""));
 
     sqlx::query("UPDATE music_requests SET status = 'played' WHERE status = 'playing' AND id != ?")
         .bind(request_id)
@@ -842,6 +848,7 @@ async fn stop_request(
         .map_err(|e| ApiError::internal(e.to_string()))?;
 
     state.player.stop();
+    state.player.send_now_playing_text("", "");
 
     let ip = get_client_ip(peer, &headers);
     let detail = format!("Stopped request {request_id}");

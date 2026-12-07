@@ -13,6 +13,7 @@ use std::io::Read;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
@@ -25,7 +26,7 @@ use crate::audio::loudness::{
 };
 use crate::audio::mixer::{blend_crossfade_s16le, AudioMixer, MixerConfig};
 use crate::security::file_validator::extract_mp3_metadata;
-use crate::vban_engine::{build_vban_header, VbanEngine};
+use crate::vban_engine::{build_vban_header, build_vban_text_packet, VbanEngine};
 
 pub const MAX_CROSSFADE_SECS: f32 = 10.0;
 const PCM_FRAME_BYTES: usize = 1024;
@@ -242,6 +243,9 @@ pub struct AudioPlayer {
     downloader_proxies: Vec<String>,
     music_stream_name: String,
     music_dest_ips: Vec<IpAddr>,
+    vban_text_enabled: bool,
+    vban_text_stream_name: String,
+    vban_text_counter: Arc<AtomicU32>,
     mixer: AudioMixer,
     events_tx: broadcast::Sender<PlaybackEvent>,
 }
@@ -266,6 +270,9 @@ impl AudioPlayer {
             downloader_proxies,
             music_stream_name: "CableAS1".to_string(),
             music_dest_ips: Vec::new(),
+            vban_text_enabled: true,
+            vban_text_stream_name: "NowPlaying".to_string(),
+            vban_text_counter: Arc::new(AtomicU32::new(0)),
             mixer: AudioMixer::default(),
             events_tx,
         }
@@ -311,6 +318,45 @@ impl AudioPlayer {
     pub fn with_crossfade_secs(self, secs: f32) -> Self {
         self.set_crossfade_secs(secs);
         self
+    }
+
+    /// Configure VBAN-Text "Now Playing" metadata emission.
+    pub fn with_vban_text(mut self, enabled: bool, stream_name: String) -> Self {
+        self.vban_text_enabled = enabled;
+        let trimmed: String = stream_name.trim().chars().take(16).collect();
+        if !trimmed.is_empty() {
+            self.vban_text_stream_name = trimmed;
+        }
+        self
+    }
+
+    /// Broadcast a VBAN-Text `NowPlaying="..."` metadata packet to active music destinations.
+    pub fn send_now_playing_text(&self, title: &str, artist: &str) {
+        if !self.vban_text_enabled {
+            return;
+        }
+        let clean_title = sanitize_vban_text_value(title);
+        let clean_artist = sanitize_vban_text_value(artist);
+        let body = if clean_title.is_empty() {
+            "NowPlaying=\"\"".to_string()
+        } else if clean_artist.is_empty() {
+            format!("NowPlaying=\"{clean_title}\"")
+        } else {
+            format!("NowPlaying=\"{clean_artist} - {clean_title}\"")
+        };
+
+        let frame = self.vban_text_counter.fetch_add(1, Ordering::Relaxed);
+        let packet = build_vban_text_packet(&self.vban_text_stream_name, &body, frame);
+        let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
+            return;
+        };
+
+        let mut sent_ips = HashSet::new();
+        for (ip, _) in self.collect_active_destinations() {
+            if sent_ips.insert(ip) {
+                let _ = sock.send_to(&packet, SocketAddr::new(ip, self.udp_port));
+            }
+        }
     }
 
     pub fn mixer(&self) -> &AudioMixer {
@@ -1278,6 +1324,15 @@ impl AudioPlayer {
     }
 }
 
+fn sanitize_vban_text_value(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control() && *c != '"')
+        .take(240)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 fn read_up_to<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
     let mut total = 0;
     while total < buf.len() {
@@ -1458,5 +1513,35 @@ mod tests {
                 "OtherBus".to_string()
             )]
         );
+    }
+
+    #[test]
+    fn send_now_playing_text_delivers_sanitized_vban_text_packet() {
+        let dir = tempdir().unwrap();
+        let engine = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let port = receiver.local_addr().unwrap().port();
+
+        let player = AudioPlayer::new(
+            engine,
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            port,
+            vec![],
+        )
+        .with_music_output("CableAS1".to_string(), vec!["127.0.0.1".to_string()])
+        .with_vban_text(true, "NowPlaying".to_string());
+
+        player.send_now_playing_text("Song \"Live\"\nTest", "DJ Klang");
+        let mut buf = [0u8; 512];
+        let (n, _) = receiver.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[0..4], b"VBAN");
+        assert_eq!(buf[4], crate::vban_engine::VBAN_PROTOCOL_TXT);
+        let text = std::str::from_utf8(&buf[28..n]).unwrap();
+        assert_eq!(text, "NowPlaying=\"DJ Klang - Song LiveTest\"");
     }
 }

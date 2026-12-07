@@ -102,7 +102,8 @@ async fn main() -> anyhow::Result<()> {
         auto_duck_threshold_db: cfg.auto_duck_threshold_db,
         dj_mix_into_music: cfg.dj_mix_into_music,
     })
-    .with_crossfade_secs(cfg.crossfade_secs);
+    .with_crossfade_secs(cfg.crossfade_secs)
+    .with_vban_text(cfg.vban_text_enabled, cfg.vban_text_stream_name.clone());
 
     // Optional Cloudflare Tunnel
     if args.tunnel {

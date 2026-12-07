@@ -25,6 +25,8 @@ struct CurrentPlayingRow {
 #[derive(FromRow)]
 struct AdvanceCandidateRow {
     id: i64,
+    title: String,
+    artist: Option<String>,
     mp3_path: Option<String>,
     source_url: Option<String>,
     loudness_lufs: Option<f64>,
@@ -88,7 +90,7 @@ pub async fn advance_queue(
     let max_attempts = if skip_broken { MAX_AUTO_SKIP_BROKEN } else { 1 };
     for _ in 0..max_attempts {
         let next_req: Option<AdvanceCandidateRow> = sqlx::query_as(
-            "SELECT id, mp3_path, source_url, loudness_lufs FROM music_requests WHERE status = 'approved' ORDER BY created_at ASC LIMIT 1",
+            "SELECT id, title, artist, mp3_path, source_url, loudness_lufs FROM music_requests WHERE status = 'approved' ORDER BY created_at ASC LIMIT 1",
         )
         .fetch_optional(db)
         .await
@@ -96,6 +98,7 @@ pub async fn advance_queue(
 
         let Some(next) = next_req else {
             player.stop();
+            player.send_now_playing_text("", "");
             let _ = events.send(AppEvent::QueueUpdated);
             let _ = events.send(AppEvent::PlayerUpdated);
             return Ok(None);
@@ -115,6 +118,7 @@ pub async fn advance_queue(
                 .execute(db)
                 .await
                 .map_err(StationAdvanceError::Db)?;
+            player.send_now_playing_text(&next.title, next.artist.as_deref().unwrap_or(""));
             let _ = events.send(AppEvent::QueueUpdated);
             let _ = events.send(AppEvent::PlayerUpdated);
             refresh_preload(db, player).await;
@@ -142,6 +146,7 @@ pub async fn advance_queue(
     }
 
     player.stop();
+    player.send_now_playing_text("", "");
     let _ = events.send(AppEvent::QueueUpdated);
     let _ = events.send(AppEvent::PlayerUpdated);
     Ok(None)
@@ -188,6 +193,16 @@ pub async fn record_auto_transition(
         .bind(to_request_id)
         .execute(db)
         .await?;
+
+    if let Ok(Some((title, artist))) = sqlx::query_as::<_, (String, Option<String>)>(
+        "SELECT title, artist FROM music_requests WHERE id = ?",
+    )
+    .bind(to_request_id)
+    .fetch_optional(db)
+    .await
+    {
+        player.send_now_playing_text(&title, artist.as_deref().unwrap_or(""));
+    }
 
     let _ = events.send(AppEvent::QueueUpdated);
     let _ = events.send(AppEvent::PlayerUpdated);
