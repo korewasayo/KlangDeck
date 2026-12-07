@@ -15,6 +15,7 @@ use minijinja::context;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::FromRow;
+use std::collections::HashMap;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::Path as StdPath;
@@ -50,7 +51,10 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/requests/submit", post(submit_request))
         .route("/api/requests/upload", post(upload_request))
         .route("/api/requests/queue", get(get_queue))
+        .route("/api/requests/mine", get(get_my_requests))
+        .route("/api/requests/now-playing", get(get_now_playing))
         .route("/api/requests/:request_id/vote", post(toggle_vote))
+        .route("/api/requests/:request_id/cancel", delete(cancel_own_request))
         .route("/admin/api/requests", get(admin_get_requests))
         .route("/admin/api/requests/:request_id/approve", post(approve_request))
         .route("/admin/api/requests/:request_id/reject", post(reject_request))
@@ -85,6 +89,8 @@ struct SubmitRequestForm {
     title: String,
     #[serde(default)]
     artist: String,
+    #[serde(default)]
+    dedication: String,
 }
 
 #[derive(Deserialize)]
@@ -139,7 +145,24 @@ struct AudioSettingsResponse {
     crossfade_secs: f32,
 }
 
-#[derive(Serialize, FromRow)]
+#[derive(FromRow)]
+struct QueueItemRow {
+    id: i64,
+    user_id: Option<i64>,
+    title: String,
+    artist: Option<String>,
+    duration_seconds: f64,
+    status: String,
+    source_type: String,
+    created_at: String,
+    is_looping: i64,
+    thumbnail_url: Option<String>,
+    dedication: Option<String>,
+    vote_count: i64,
+    user_voted: bool,
+}
+
+#[derive(Serialize)]
 struct QueueItem {
     id: i64,
     title: String,
@@ -150,8 +173,66 @@ struct QueueItem {
     created_at: String,
     is_looping: i64,
     thumbnail_url: Option<String>,
+    dedication: Option<String>,
     vote_count: i64,
     user_voted: bool,
+    is_mine: bool,
+    queue_position: Option<usize>,
+    estimated_wait_seconds: Option<f64>,
+}
+
+#[derive(FromRow)]
+struct MyRequestRow {
+    id: i64,
+    title: String,
+    artist: Option<String>,
+    duration_seconds: f64,
+    status: String,
+    source_type: String,
+    created_at: String,
+    reject_reason: Option<String>,
+    dedication: Option<String>,
+    thumbnail_url: Option<String>,
+    vote_count: i64,
+}
+
+#[derive(Serialize)]
+struct MyRequestItem {
+    id: i64,
+    title: String,
+    artist: Option<String>,
+    duration_seconds: f64,
+    status: String,
+    source_type: String,
+    created_at: String,
+    reject_reason: Option<String>,
+    dedication: Option<String>,
+    thumbnail_url: Option<String>,
+    vote_count: i64,
+    queue_position: Option<usize>,
+    estimated_wait_seconds: Option<f64>,
+    can_cancel: bool,
+}
+
+#[derive(Serialize, FromRow)]
+struct NowPlayingTrack {
+    id: i64,
+    title: String,
+    artist: Option<String>,
+    thumbnail_url: Option<String>,
+    dedication: Option<String>,
+    is_looping: i64,
+    vote_count: i64,
+}
+
+#[derive(Serialize)]
+struct NowPlayingResponse {
+    is_playing: bool,
+    is_paused: bool,
+    is_live: bool,
+    elapsed: f64,
+    duration: f64,
+    track: Option<NowPlayingTrack>,
 }
 
 #[derive(Serialize, FromRow)]
@@ -169,6 +250,7 @@ struct AdminRequestItem {
     source_url: Option<String>,
     requested_by: Option<String>,
     loudness_lufs: Option<f64>,
+    dedication: Option<String>,
     vote_count: i64,
 }
 
@@ -282,7 +364,7 @@ async fn submit_request(
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let (raw_title, raw_artist) = if content_type.starts_with("multipart/form-data") {
+    let (raw_title, raw_artist, raw_dedication) = if content_type.starts_with("multipart/form-data") {
         let mut multipart = Multipart::from_request(req, &state)
             .await
             .map_err(|e| {
@@ -291,6 +373,7 @@ async fn submit_request(
             })?;
         let mut t = String::new();
         let mut a = String::new();
+        let mut d = String::new();
         while let Some(field) = multipart.next_field().await.map_err(|e| {
             warn!("Invalid multipart field on /api/requests/submit: {e}");
             ApiError::bad_request("Invalid multipart field")
@@ -298,10 +381,11 @@ async fn submit_request(
             match field.name() {
                 Some("title") => t = field.text().await.unwrap_or_default(),
                 Some("artist") => a = field.text().await.unwrap_or_default(),
+                Some("dedication") => d = field.text().await.unwrap_or_default(),
                 _ => {}
             }
         }
-        (t, a)
+        (t, a, d)
     } else {
         let Form(form) = Form::<SubmitRequestForm>::from_request(req, &state)
             .await
@@ -309,7 +393,7 @@ async fn submit_request(
                 warn!("Invalid form body on /api/requests/submit: {e}");
                 ApiError::bad_request("Invalid form body")
             })?;
-        (form.title, form.artist)
+        (form.title, form.artist, form.dedication)
     };
 
     if raw_title.trim().is_empty() {
@@ -331,13 +415,15 @@ async fn submit_request(
     if safe_artist.is_empty() {
         safe_artist = "Unknown Artist".to_string();
     }
+    let safe_dedication = sanitize_metadata_value(Some(&raw_dedication), 160);
 
     let res = sqlx::query(
-        "INSERT INTO music_requests (user_id, title, artist, duration_seconds, status, source_type) VALUES (?, ?, ?, 0, 'pending', 'text_request')",
+        "INSERT INTO music_requests (user_id, title, artist, duration_seconds, status, source_type, dedication) VALUES (?, ?, ?, 0, 'pending', 'text_request', ?)",
     )
     .bind(user.id)
     .bind(&safe_title)
     .bind(&safe_artist)
+    .bind(&safe_dedication)
     .execute(&state.db)
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -418,6 +504,7 @@ async fn upload_request(
 
     let mut title = String::new();
     let mut artist = String::new();
+    let mut dedication = String::new();
     let mut filename = String::new();
     let mut file_data: Option<Vec<u8>> = None;
 
@@ -432,6 +519,9 @@ async fn upload_request(
             }
             "artist" => {
                 artist = field.text().await.unwrap_or_default();
+            }
+            "dedication" => {
+                dedication = field.text().await.unwrap_or_default();
             }
             "file" => {
                 filename = field.file_name().unwrap_or("upload.mp3").to_string();
@@ -484,15 +574,17 @@ async fn upload_request(
         };
     }
 
+    let safe_dedication = sanitize_metadata_value(Some(&dedication), 160);
     let saved_path_str = saved_path.to_string_lossy().into_owned();
     let res = sqlx::query(
-        "INSERT INTO music_requests (user_id, title, artist, status, source_type, mp3_path, duration_seconds) VALUES (?, ?, ?, 'pending', 'upload', ?, ?)",
+        "INSERT INTO music_requests (user_id, title, artist, status, source_type, mp3_path, duration_seconds, dedication) VALUES (?, ?, ?, 'pending', 'upload', ?, ?, ?)",
     )
     .bind(user.id)
     .bind(&safe_title)
     .bind(&safe_artist)
     .bind(&saved_path_str)
     .bind(metadata.duration)
+    .bind(&safe_dedication)
     .execute(&state.db)
     .await
     .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -574,7 +666,9 @@ async fn sse_events(
                 recv = rx.recv() => {
                     match recv {
                         Ok(ev) => {
-                            if !is_staff && !matches!(ev, AppEvent::QueueUpdated) {
+                            if !is_staff
+                                && !matches!(ev, AppEvent::QueueUpdated | AppEvent::PlayerUpdated)
+                            {
                                 continue;
                             }
                             let payload = serde_json::to_string(&ev)
@@ -621,6 +715,49 @@ async fn sse_events(
     Ok(resp)
 }
 
+/// Compute 1-based queue position and estimated wait seconds for every `approved` track
+/// in exact fair playback order.
+async fn compute_approved_eta_map(
+    state: &AppState,
+) -> Result<HashMap<i64, (usize, f64)>, sqlx::Error> {
+    let approved: Vec<(i64, f64)> = sqlx::query_as(
+        r#"WITH ranked AS (
+               SELECT r.id, r.duration_seconds, r.created_at,
+                      (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id) AS vote_count,
+                      (ROW_NUMBER() OVER (
+                          PARTITION BY COALESCE(r.user_id, -r.id)
+                          ORDER BY r.created_at ASC, r.id ASC
+                      ) - 1) AS user_slot
+               FROM music_requests r
+               WHERE r.status = 'approved'
+           )
+           SELECT id, duration_seconds
+           FROM ranked
+           ORDER BY (vote_count - (user_slot * 2)) DESC, created_at ASC, id ASC"#,
+    )
+    .fetch_all(&state.db)
+    .await?;
+
+    let status = state.player.get_status();
+    let mut cumulative_secs = if status.is_playing && !status.is_live && status.duration > 0.0 {
+        (status.duration - status.elapsed).max(0.0)
+    } else {
+        0.0
+    };
+
+    let mut map = HashMap::with_capacity(approved.len());
+    for (idx, (id, duration_seconds)) in approved.into_iter().enumerate() {
+        map.insert(id, (idx + 1, cumulative_secs.round()));
+        let track_len = if duration_seconds.is_finite() && duration_seconds > 0.0 {
+            duration_seconds
+        } else {
+            180.0
+        };
+        cumulative_secs += track_len;
+    }
+    Ok(map)
+}
+
 async fn get_queue(
     State(state): State<Arc<AppState>>,
     connect_info: Option<ConnectInfo<SocketAddr>>,
@@ -630,11 +767,11 @@ async fn get_queue(
         .require_permission(&headers, peer_ip_from_opt(connect_info), "view_queue")
         .await?;
 
-    let rows: Vec<QueueItem> = if has_permission(&user.role, "manage_requests") {
+    let rows: Vec<QueueItemRow> = if has_permission(&user.role, "manage_requests") {
         sqlx::query_as(
             r#"WITH ranked AS (
-                   SELECT r.id, r.title, r.artist, r.duration_seconds, r.status, r.source_type,
-                          r.created_at, r.is_looping, r.thumbnail_url,
+                   SELECT r.id, r.user_id, r.title, r.artist, r.duration_seconds, r.status, r.source_type,
+                          r.created_at, r.is_looping, r.thumbnail_url, r.dedication,
                           (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id) AS vote_count,
                           EXISTS(SELECT 1 FROM request_votes v WHERE v.request_id = r.id AND v.user_id = ?) AS user_voted,
                           CASE
@@ -653,8 +790,8 @@ async fn get_queue(
                    FROM music_requests r
                    WHERE r.status IN ('pending', 'approved', 'playing')
                )
-               SELECT id, title, artist, duration_seconds, status, source_type, created_at,
-                      is_looping, thumbnail_url, vote_count, user_voted
+               SELECT id, user_id, title, artist, duration_seconds, status, source_type, created_at,
+                      is_looping, thumbnail_url, dedication, vote_count, user_voted
                FROM ranked
                ORDER BY
                    status_group ASC,
@@ -669,8 +806,8 @@ async fn get_queue(
     } else {
         sqlx::query_as(
             r#"WITH ranked AS (
-                   SELECT r.id, r.title, r.artist, r.duration_seconds, r.status, r.source_type,
-                          r.created_at, r.is_looping, r.thumbnail_url,
+                   SELECT r.id, r.user_id, r.title, r.artist, r.duration_seconds, r.status, r.source_type,
+                          r.created_at, r.is_looping, r.thumbnail_url, r.dedication,
                           (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id) AS vote_count,
                           EXISTS(SELECT 1 FROM request_votes v WHERE v.request_id = r.id AND v.user_id = ?) AS user_voted,
                           CASE
@@ -689,8 +826,8 @@ async fn get_queue(
                    FROM music_requests r
                    WHERE r.status IN ('approved', 'playing') OR (r.status = 'pending' AND r.user_id = ?)
                )
-               SELECT id, title, artist, duration_seconds, status, source_type, created_at,
-                      is_looping, thumbnail_url, vote_count, user_voted
+               SELECT id, user_id, title, artist, duration_seconds, status, source_type, created_at,
+                      is_looping, thumbnail_url, dedication, vote_count, user_voted
                FROM ranked
                ORDER BY
                    status_group ASC,
@@ -705,7 +842,209 @@ async fn get_queue(
         .map_err(|e| ApiError::internal(e.to_string()))?
     };
 
-    Ok(Json(rows))
+    let eta_map = compute_approved_eta_map(&state)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let items = rows
+        .into_iter()
+        .map(|row| {
+            let (queue_position, estimated_wait_seconds) = if row.status == "playing" {
+                (Some(0), Some(0.0))
+            } else if let Some(&(pos, eta)) = eta_map.get(&row.id) {
+                (Some(pos), Some(eta))
+            } else {
+                (None, None)
+            };
+            QueueItem {
+                id: row.id,
+                title: row.title,
+                artist: row.artist,
+                duration_seconds: row.duration_seconds,
+                status: row.status,
+                source_type: row.source_type,
+                created_at: row.created_at,
+                is_looping: row.is_looping,
+                thumbnail_url: row.thumbnail_url,
+                dedication: row.dedication.filter(|d| !d.is_empty()),
+                vote_count: row.vote_count,
+                user_voted: row.user_voted,
+                is_mine: row.user_id == Some(user.id),
+                queue_position,
+                estimated_wait_seconds,
+            }
+        })
+        .collect();
+
+    Ok(Json(items))
+}
+
+async fn get_my_requests(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<MyRequestItem>>, ApiError> {
+    let user = state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "view_queue")
+        .await?;
+
+    let rows: Vec<MyRequestRow> = sqlx::query_as(
+        "SELECT r.id, r.title, r.artist, r.duration_seconds, r.status, r.source_type, \
+                r.created_at, r.reject_reason, r.dedication, r.thumbnail_url, \
+                (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id) AS vote_count \
+         FROM music_requests r \
+         WHERE r.user_id = ? \
+         ORDER BY r.created_at DESC, r.id DESC \
+         LIMIT 50",
+    )
+    .bind(user.id)
+    .fetch_all(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let eta_map = compute_approved_eta_map(&state)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let items = rows
+        .into_iter()
+        .map(|row| {
+            let (queue_position, estimated_wait_seconds) = if row.status == "playing" {
+                (Some(0), Some(0.0))
+            } else if let Some(&(pos, eta)) = eta_map.get(&row.id) {
+                (Some(pos), Some(eta))
+            } else {
+                (None, None)
+            };
+            let can_cancel = matches!(row.status.as_str(), "pending" | "approved");
+            MyRequestItem {
+                id: row.id,
+                title: row.title,
+                artist: row.artist,
+                duration_seconds: row.duration_seconds,
+                status: row.status,
+                source_type: row.source_type,
+                created_at: row.created_at,
+                reject_reason: row.reject_reason.filter(|s| !s.is_empty()),
+                dedication: row.dedication.filter(|s| !s.is_empty()),
+                thumbnail_url: row.thumbnail_url,
+                vote_count: row.vote_count,
+                queue_position,
+                estimated_wait_seconds,
+                can_cancel,
+            }
+        })
+        .collect();
+
+    Ok(Json(items))
+}
+
+async fn get_now_playing(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Json<NowPlayingResponse>, ApiError> {
+    state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "view_queue")
+        .await?;
+
+    let status = state.player.get_status();
+    let track: Option<NowPlayingTrack> = sqlx::query_as(
+        "SELECT r.id, r.title, r.artist, r.thumbnail_url, r.dedication, r.is_looping, \
+                (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id) AS vote_count \
+         FROM music_requests r \
+         WHERE r.status = 'playing' \
+         ORDER BY r.id DESC LIMIT 1",
+    )
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?
+    .map(|mut t: NowPlayingTrack| {
+        t.dedication = t.dedication.filter(|d| !d.is_empty());
+        t
+    });
+
+    Ok(Json(NowPlayingResponse {
+        is_playing: status.is_playing || track.is_some(),
+        is_paused: status.is_paused,
+        is_live: status.is_live,
+        elapsed: status.elapsed,
+        duration: status.duration,
+        track,
+    }))
+}
+
+async fn cancel_own_request(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Path(request_id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let user = state
+        .require_permission(&headers, peer, "view_queue")
+        .await?;
+    let ip = get_client_ip(peer, &headers);
+
+    if let Some(ban) = get_ban_status(&state.db, Some(user.id), Some(&ip))
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+    {
+        return Err(ApiError::forbidden(format!("Access blocked: {}", ban.reason)));
+    }
+
+    let row: Option<(Option<i64>, String, Option<String>)> =
+        sqlx::query_as("SELECT user_id, status, mp3_path FROM music_requests WHERE id = ?")
+            .bind(request_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let Some((owner_id, status, mp3_path)) = row else {
+        return Err(ApiError::not_found("Request not found"));
+    };
+
+    if owner_id != Some(user.id) {
+        return Err(ApiError::forbidden(
+            "You can only cancel your own requests.",
+        ));
+    }
+
+    if !matches!(status.as_str(), "pending" | "approved") {
+        return Err(ApiError::conflict(
+            "Only pending or queued requests can be cancelled.",
+        ));
+    }
+
+    if let Some(path) = mp3_path.filter(|p| !p.is_empty()) {
+        if StdPath::new(&path).exists() {
+            let _ = fs::remove_file(&path);
+        }
+    }
+
+    sqlx::query("DELETE FROM music_requests WHERE id = ? AND user_id = ?")
+        .bind(request_id)
+        .bind(user.id)
+        .execute(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let detail = format!("Guest cancelled own request {request_id}");
+    let _ = add_audit_log(
+        &state.db,
+        Some(user.id),
+        "cancel_own_request",
+        Some(&detail),
+        Some(&ip),
+        Some("media"),
+        Some("DELETE"),
+        Some("/api/requests/cancel"),
+        None,
+    )
+    .await;
+
+    state.emit_event(AppEvent::QueueUpdated);
+    Ok(Json(json!({"status": "success", "request_id": request_id})))
 }
 
 async fn toggle_vote(
@@ -805,7 +1144,7 @@ async fn admin_get_requests(
             let rows = sqlx::query_as(
                 "SELECT r.id, r.title, r.artist, r.status, r.source_type, r.created_at, r.mp3_path, \
                         r.duration_seconds, r.is_looping, r.thumbnail_url, r.source_url, \
-                        u.username as requested_by, r.loudness_lufs, \
+                        u.username as requested_by, r.loudness_lufs, r.dedication, \
                         (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id) AS vote_count \
                  FROM music_requests r LEFT JOIN users u ON r.user_id = u.id \
                  WHERE r.status = ? ORDER BY r.created_at ASC, r.id ASC LIMIT ? OFFSET ?",
@@ -826,7 +1165,7 @@ async fn admin_get_requests(
             let rows = sqlx::query_as(
                 "SELECT r.id, r.title, r.artist, r.status, r.source_type, r.created_at, r.mp3_path, \
                         r.duration_seconds, r.is_looping, r.thumbnail_url, r.source_url, \
-                        u.username as requested_by, r.loudness_lufs, \
+                        u.username as requested_by, r.loudness_lufs, r.dedication, \
                         (SELECT COUNT(*) FROM request_votes v WHERE v.request_id = r.id) AS vote_count \
                  FROM music_requests r LEFT JOIN users u ON r.user_id = u.id \
                  ORDER BY r.created_at ASC, r.id ASC LIMIT ? OFFSET ?",
@@ -1151,17 +1490,27 @@ async fn get_request_cover(
     headers: HeaderMap,
     Path(request_id): Path<i64>,
 ) -> Result<Response, ApiError> {
-    state
-        .require_permission(&headers, peer_ip_from_opt(connect_info), "view_dashboard")
+    let user = state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "view_queue")
         .await?;
 
-    let mp3_path: Option<String> =
-        sqlx::query_scalar("SELECT mp3_path FROM music_requests WHERE id = ?")
+    let row: Option<(Option<i64>, String, Option<String>)> =
+        sqlx::query_as("SELECT user_id, status, mp3_path FROM music_requests WHERE id = ?")
             .bind(request_id)
             .fetch_optional(&state.db)
             .await
-            .map_err(|e| ApiError::internal(e.to_string()))?
-            .flatten();
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let Some((owner_id, status, mp3_path)) = row else {
+        return Err(ApiError::not_found("Cover art not found"));
+    };
+
+    let can_view = has_permission(&user.role, "view_dashboard")
+        || matches!(status.as_str(), "approved" | "playing")
+        || owner_id == Some(user.id);
+    if !can_view {
+        return Err(ApiError::forbidden("Forbidden"));
+    }
 
     let Some(path) = mp3_path.filter(|p| StdPath::new(p).exists()) else {
         return Err(ApiError::not_found("Cover art not found"));
@@ -2531,5 +2880,198 @@ mod tests {
         let resp: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(resp["voted"], false);
         assert_eq!(resp["vote_count"], 1);
+    }
+
+    #[tokio::test]
+    async fn my_requests_eta_dedications_now_playing_and_cancel_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::load();
+        cfg.static_dir = dir.path().join("static");
+        cfg.templates_dir = dir.path().join("templates");
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+        seed_super_admin(&pool, "admin", "hash").await.unwrap();
+
+        let alice_id: i64 = sqlx::query_scalar(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('eta_alice', '', 'guest', 1) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let bob_id: i64 = sqlx::query_scalar(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('eta_bob', '', 'guest', 1) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        let alice_tok = generate_session_token(&pool, alice_id, "unknown", 30)
+            .await
+            .unwrap();
+        let bob_tok = generate_session_token(&pool, bob_id, "unknown", 30)
+            .await
+            .unwrap();
+
+        let mp3_path = dir.path().join("cancel_me.mp3");
+        std::fs::write(&mp3_path, b"ID3dummy").unwrap();
+
+        let playing_id = sqlx::query(
+            "INSERT INTO music_requests (user_id, title, artist, duration_seconds, status, source_type, dedication) VALUES (?, 'Now Song', 'Band', 200, 'playing', 'upload', 'Happy Birthday Sam!')",
+        )
+        .bind(alice_id).execute(&pool).await.unwrap().last_insert_rowid();
+
+        let q1_id = sqlx::query(
+            "INSERT INTO music_requests (user_id, title, artist, duration_seconds, status, source_type, mp3_path) VALUES (?, 'Next Song', 'DJ', 120, 'approved', 'upload', ?)",
+        )
+        .bind(alice_id)
+        .bind(mp3_path.to_string_lossy().as_ref())
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        let q2_id = sqlx::query(
+            "INSERT INTO music_requests (user_id, title, artist, duration_seconds, status, source_type) VALUES (?, 'Third Song', 'Crew', 240, 'approved', 'text_request')",
+        )
+        .bind(bob_id).execute(&pool).await.unwrap().last_insert_rowid();
+
+        let _rej_id = sqlx::query(
+            "INSERT INTO music_requests (user_id, title, artist, status, source_type, reject_reason) VALUES (?, 'Noisy Track', 'X', 'rejected', 'text_request', 'Too loud')",
+        )
+        .bind(alice_id).execute(&pool).await.unwrap().last_insert_rowid();
+
+        let vban = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        let player = AudioPlayer::new(
+            Arc::clone(&vban),
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            6980,
+            vec![],
+        );
+        let state = Arc::new(AppState::new(cfg, pool.clone(), vban, player));
+        let app = create_application(state);
+
+        // 1. Now Playing exposes dedication without leaking filesystem paths
+        let np = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/requests/now-playing")
+                    .header(header::COOKIE, format!("session_token={bob_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(np.status(), StatusCode::OK);
+        let np_json: Value =
+            serde_json::from_slice(&axum::body::to_bytes(np.into_body(), 8192).await.unwrap())
+                .unwrap();
+        assert_eq!(np_json["track"]["id"], playing_id);
+        assert_eq!(np_json["track"]["dedication"], "Happy Birthday Sam!");
+
+        // 2. Queue ETA accumulates durations (q1: 0s wait pos 1, q2: 120s wait pos 2)
+        let q = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/requests/queue")
+                    .header(header::COOKIE, format!("session_token={bob_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let q_rows: Vec<Value> =
+            serde_json::from_slice(&axum::body::to_bytes(q.into_body(), 16 * 1024).await.unwrap())
+                .unwrap();
+        let q1_row = q_rows.iter().find(|r| r["id"] == q1_id).unwrap();
+        let q2_row = q_rows.iter().find(|r| r["id"] == q2_id).unwrap();
+        assert_eq!(q1_row["queue_position"], 1);
+        assert_eq!(q1_row["estimated_wait_seconds"], 0.0);
+        assert_eq!(q2_row["queue_position"], 2);
+        assert_eq!(q2_row["estimated_wait_seconds"], 120.0);
+        assert_eq!(q2_row["is_mine"], true);
+        assert_eq!(q1_row["is_mine"], false);
+
+        // 3. My Requests returns rejected reason, can_cancel flags, and positions
+        let mine = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/requests/mine")
+                    .header(header::COOKIE, format!("session_token={alice_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mine.status(), StatusCode::OK);
+        let mine_rows: Vec<Value> =
+            serde_json::from_slice(&axum::body::to_bytes(mine.into_body(), 16 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(mine_rows.len(), 3);
+        let rej_row = mine_rows.iter().find(|r| r["status"] == "rejected").unwrap();
+        assert_eq!(rej_row["reject_reason"], "Too loud");
+        assert_eq!(rej_row["can_cancel"], false);
+
+        // 4. Bob cannot cancel Alice's request (403)
+        let forbidden_cancel = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/requests/{q1_id}/cancel"))
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::COOKIE, format!("session_token={bob_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forbidden_cancel.status(), StatusCode::FORBIDDEN);
+
+        // 5. Alice cannot cancel her currently playing track (409)
+        let playing_cancel = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/requests/{playing_id}/cancel"))
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::COOKIE, format!("session_token={alice_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(playing_cancel.status(), StatusCode::CONFLICT);
+
+        // 6. Alice cancels her queued approved request -> deletes row and MP3 file
+        let ok_cancel = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/requests/{q1_id}/cancel"))
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::COOKIE, format!("session_token={alice_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_cancel.status(), StatusCode::OK);
+        assert!(!mp3_path.exists());
+        let exists: Option<i64> =
+            sqlx::query_scalar("SELECT id FROM music_requests WHERE id = ?")
+                .bind(q1_id)
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+        assert!(exists.is_none());
     }
 }
