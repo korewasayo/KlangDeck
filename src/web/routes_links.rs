@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use crate::database::guest::load_display_config;
 use crate::database::models::add_audit_log;
 use crate::security::auth::{
     generate_access_link, get_all_links, revoke_link, AccessLinkOptions, AccessLinkView,
@@ -340,6 +341,8 @@ async fn qr_poster_page(
         None => (None, String::new()),
     };
 
+    let display = load_display_config(&state.db).await;
+
     state.render_template(
         "qr_poster.html",
         context!(
@@ -347,6 +350,8 @@ async fn qr_poster_page(
             join_url => join_url,
             poster_title => poster_title,
             poster_subtitle => poster_subtitle,
+            venue_name => display.venue_name,
+            accent_color => display.accent_color,
         ),
     )
 }

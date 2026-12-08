@@ -45,6 +45,8 @@ pub fn router() -> Router<Arc<AppState>> {
             get(get_display_settings).patch(update_display_settings),
         )
         .route("/api/public/tv-qr.svg", get(get_public_tv_qr_svg))
+        .route("/api/public/theme", get(get_public_theme))
+        .route("/manifest.webmanifest", get(get_dynamic_manifest))
         .route("/api/public/meters", get(get_public_meters))
         .route("/api/public/events", get(public_sse_events))
         .route("/api/public/reactions", get(get_public_reactions))
@@ -287,6 +289,54 @@ async fn get_public_tv_qr_svg(
         svg,
     )
         .into_response())
+}
+
+async fn get_public_theme(State(state): State<Arc<AppState>>) -> Response {
+    let cfg = load_display_config(&state.db).await;
+    let body = json!({
+        "venue_name": cfg.venue_name,
+        "accent_color": cfg.accent_color,
+    });
+    (
+        [(header::CACHE_CONTROL, "no-cache")],
+        Json(body),
+    )
+        .into_response()
+}
+
+async fn get_dynamic_manifest(State(state): State<Arc<AppState>>) -> Response {
+    let cfg = load_display_config(&state.db).await;
+    let short_name: String = cfg.venue_name.chars().take(18).collect();
+    let manifest = json!({
+        "name": format!("{} — Music Requests", cfg.venue_name),
+        "short_name": if short_name.is_empty() { "KlangDeck".to_string() } else { short_name },
+        "description": "Live room music requests, voting, and VBAN audio routing.",
+        "start_url": "/request",
+        "display": "standalone",
+        "background_color": "#0a0a0d",
+        "theme_color": cfg.accent_color,
+        "icons": [
+            {
+                "src": "/static/icon.svg",
+                "sizes": "any",
+                "type": "image/svg+xml",
+                "purpose": "any maskable"
+            },
+            {
+                "src": "/favicon.ico",
+                "sizes": "48x48",
+                "type": "image/x-icon"
+            }
+        ]
+    });
+    (
+        [
+            (header::CONTENT_TYPE, "application/manifest+json; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        manifest.to_string(),
+    )
+        .into_response()
 }
 
 #[derive(Serialize)]
@@ -1618,5 +1668,80 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(own_del.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn public_theme_and_dynamic_pwa_manifest_reflect_venue_branding() {
+        let (app, state, _dir, admin_token, _guest_token, _admin_id) = setup_test_env().await;
+        state.rate_limiter.set_max_requests(100);
+
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri("/admin/api/display")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::from(
+                        json!({
+                            "venue_name": "Neon Lounge",
+                            "accent_color": "#a855f7"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let theme_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/public/theme")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(theme_res.status(), StatusCode::OK);
+        let theme_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(theme_res.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(theme_json["venue_name"], "Neon Lounge");
+        assert_eq!(theme_json["accent_color"], "#a855f7");
+
+        let man_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/manifest.webmanifest")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(man_res.status(), StatusCode::OK);
+        assert!(man_res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .contains("application/manifest+json"));
+        let man_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(man_res.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(man_json["name"], "Neon Lounge — Music Requests");
+        assert_eq!(man_json["short_name"], "Neon Lounge");
+        assert_eq!(man_json["theme_color"], "#a855f7");
     }
 }

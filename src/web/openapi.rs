@@ -686,6 +686,20 @@ const ENDPOINTS: &[EndpointSpec] = &[
         secured: false,
     },
     EndpointSpec {
+        path: "/api/public/theme",
+        method: "get",
+        tag: "Display",
+        summary: "Public station branding metadata (venue name and accent color)",
+        secured: false,
+    },
+    EndpointSpec {
+        path: "/manifest.webmanifest",
+        method: "get",
+        tag: "Display",
+        summary: "Dynamically branded PWA Web App Manifest reflecting station name and accent color",
+        secured: false,
+    },
+    EndpointSpec {
         path: "/api/public/meters",
         method: "get",
         tag: "Display",
