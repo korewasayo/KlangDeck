@@ -16,11 +16,12 @@ flowchart LR
         Web["HTTP + SSE (/api/events) + WebSocket + Listen-Along MP3"]
         DB["SQLite (WAL + sqlx Migrations)\nRequests · Media Library · VBAN Routes · API Keys · Audit"]
         Station["Server-Side Radio Station\nFair Queue · Drag Reorder · Vote-to-Skip · Scheduled Auto-DJ & Jingles"]
-        Downloader["yt-dlp / spotdl + Playlist Importer + Streaming MP3 Validator"]
+        Downloader["yt-dlp / spotdl + Playlist Importer + Multi-Format Audio Validator"]
         Enricher["MusicBrainz / Cover Art Archive / Last.fm Enricher"]
-        Hooks["Discord & Telegram Webhooks"]
-        Mixer["AudioPlayer & Real-Time AudioMixer\nEBU R128 · Crossfade · Auto-Duck · Soundboard Bus"]
+        Hooks["Discord & Telegram Webhooks (Requests · DJ · Skip · Silence)"]
+        Mixer["AudioPlayer & Real-Time AudioMixer\nEBU R128 · Crossfade · 3-Band EQ · Peak Limiter · VU Meters · Silence Watchdog"]
         LiveMP3["Shared Lazy 192 kbps MP3 Encoder\n(/api/stream/live.mp3)"]
+        Icecast["Icecast2 / Shoutcast Source Relay\n(MP3 / Ogg Opus + Reconnect Supervisor)"]
         VBAN["VBAN UDP Engine\nSQLite Routes · Gain/Mute · Telemetry · PING0 · VBAN-Text"]
     end
 
@@ -30,11 +31,14 @@ flowchart LR
     Downloader --> Enricher
     Enricher --> DB
     Web --> Hooks
+    Station --> Hooks
     Station <--> DB
     Station --> Mixer
     Web -->|"DJ Opus/PCM & Soundboard"| Mixer
     Mixer -->|"PCM Tap"| LiveMP3
+    Mixer -->|"PCM Tap"| Icecast
     LiveMP3 --> Web
+    Icecast --> IcecastSrv["External Icecast2 / Shoutcast Server"]
     Mixer -->|"Paced 48 kHz VBAN Audio + Text"| VBAN
     VBAN --> Receivers["Voicemeeter / LAN VBAN Receivers"]
 ```
@@ -47,10 +51,12 @@ flowchart LR
 - **Track & Artist Repeat Cooldowns**: Enforce configurable duplicate-track (`duplicate_window_minutes`) and same-artist (`artist_cooldown_minutes`) cooldown windows across active queue items, recent requests, `play_history`, and Auto-DJ selection (while ignoring generic placeholders like `"Unknown Artist"`).
 - **Play History, Event Recap & Setlist Export**: Persist timestamped playback events (`play_history`, tracking origin, playlist, requester, and skip status) with timeframe analytics (top tracks, artists, requesters, skips) and one-click **M3U / CSV / JSON** setlist exports.
 - **EBU R128 Loudness Normalization**: Asynchronously measures integrated loudness (`loudness_lufs`) via `ffmpeg` and applies soft-limited replay gain toward a configurable target (default `-14 LUFS`).
+- **3-Band Master EQ, Stereo Peak Limiter & Real-Time L/R VU Metering**: Pure-Rust Direct Form II Transposed 48 kHz biquad EQ (Low Shelf 120 Hz, Mid Peaking 1 kHz, High Shelf 8 kHz, `-12..=+12 dB`, zero-cost bypass when flat) followed by a stereo-linked broadcast peak limiter (`-6.0..=-0.1 dBFS` ceiling with gain-reduction telemetry) and live stereo L/R RMS/Peak VU meters in both `/admin/dashboard` and `/dj`.
+- **Silence Detection Watchdog & Automatic Failover**: Pre-volume dead-air detector (configurable threshold `-70..=-30 dBFS` and timeout `5..=120 s` with 3 s startup grace) that automatically marks stalled tracks skipped, advances the queue (falling back to Auto-DJ), logs a `silence_failover` audit entry, and fires Discord/Telegram silence alerts.
 - **Equal-Power Crossfade & Pre-decoding**: Smooth `cos`/`sin` crossfade (`CROSSFADE_SECS`) with background `ffmpeg` pre-decoding of the upcoming track and monotonic `VbanPacer` packet cadence.
-- **Soundboard / Jingles Mixer Bus**: Real-time SFX overlay bus mixing up to 4 concurrent clips (MP3/WAV/OGG, capped at 30 s, soft-limited) directly over live music or as standalone paced VBAN frames when idle, triggerable from both Admin Dashboard and `/dj`.
-- **Multi-DJ Handover, Opus WS & Monitor**: Browser `AudioWorklet` / `MediaRecorder` live DJ console (`/dj`) with low-bandwidth WebM/Opus streaming (`/ws/dj?codec=opus`, automatic raw PCM fallback), FIFO handover queue (`pass_mic` / `/api/dj/handover`), off-air Mic Preview, opt-in Headphone Monitor, and smooth RMS auto-ducking.
-- **HTTP Listen-Along MP3 Stream**: Lazy shared 192 kbps MP3 encoder (`/api/stream/live.mp3`, up to 64 listeners) fed from the post-mixer real-time PCM tap so guests can hear music, crossfades, DJ talk-over, and soundboard jingles directly in their browser with continuous silence bridging between tracks.
+- **Soundboard / Jingles Mixer Bus**: Real-time SFX overlay bus mixing up to 4 concurrent clips (MP3, FLAC, WAV, OGG, Opus, M4A, AAC; capped at 30 s, soft-limited) directly over live music or as standalone paced VBAN frames when idle, triggerable from both Admin Dashboard and `/dj`.
+- **Multi-DJ Handover, Opus WS & Monitor**: Browser `AudioWorklet` / `MediaRecorder` live DJ console (`/dj`) with low-bandwidth WebM/Opus streaming (`/ws/dj?codec=opus`, automatic raw PCM fallback), FIFO handover queue (`pass_mic` / `/api/dj/handover`), off-air Mic Preview, opt-in Headphone Monitor, Master Output L/R VU meters, and smooth RMS auto-ducking.
+- **HTTP Listen-Along MP3 Stream & Icecast2 / Shoutcast Source Relay**: Lazy shared 192 kbps MP3 encoder (`/api/stream/live.mp3`, up to 64 listeners) plus a supervised Icecast2/Shoutcast source relay (MP3 or Ogg Opus, 64–320 kbps, exponential backoff reconnect, secret-redacted error reporting, continuous 20 ms silence bridging) both fed from the post-mixer real-time PCM tap.
 - **SQLite-Persisted VBAN Routing & Telemetry**: Multi-destination UDP routing persisted in SQLite `audio_channels` (with one-time legacy `vban_config.json` import), per-route gain & mute sliders, live PPS/RMS telemetry, unrouted stream auto-discovery, VBAN `PING0` identification replies, and VBAN-Text `NowPlaying` metadata packets.
 
 ### Guest & Venue Experience
@@ -63,7 +69,7 @@ flowchart LR
 ### Security, Administration & Integrations
 - **Hardened Web Security & TOTP 2FA**: SHA-256 hashed DB sessions with configurable IP binding, constant-time bcrypt login, **RFC 6238 TOTP 2FA** (pure-Rust QR SVG setup + replay protection + admin reset), 5-tier RBAC, same-origin CSRF protection, strict `script-src 'self'` CSP (zero inline JS or `innerHTML`), and per-IP rate limiting.
 - **Scoped Bearer API Keys & OpenAPI 3.1**: Generate revocable, role-scoped `kd_...` API keys (`Authorization: Bearer` or `X-API-Key`, SHA-256 hashed, dynamic privilege cap) for Stream Deck, Home Assistant, and bots, backed by machine-readable `/api/openapi.json` and zero-JS `/api/docs`.
-- **Streaming O(1)-Memory MP3 Uploads**: Multipart uploads stream to temp files with per-chunk size cutoffs (`413`), 5-layer validation (extension, magic bytes, MIME, streaming post-header threat scanner, quarantine), and FFmpeg metadata-stripping re-encoding.
+- **Streaming O(1)-Memory Multi-Format Audio Uploads**: Multipart uploads (MP3, FLAC, WAV, OGG, Opus, M4A, AAC) stream to temp files with per-chunk size cutoffs (`413`), 5-layer validation (extension, per-format magic bytes, MIME cross-check, streaming post-header threat scanner, quarantine), and metadata-stripping FFmpeg 48 kHz stereo 192 kbps MP3 transcoding.
 - **Webhooks, Runtime Settings, Backup & Ops**: Discord & Telegram webhooks (SSRF-safe host validation + masked secrets), browser Desktop Alerts, persisted Runtime Settings UI, JSON Backup/Restore, one-click `yt-dlp -U` self-update, drag-and-drop queue reordering, analytics dashboard, formula-safe CSV export, active session revocation, versioned `sqlx::migrate!` migrations, and Prometheus `/metrics`.
 
 ---
@@ -74,7 +80,7 @@ Install these external binaries (KlangDeck auto-discovers them on `PATH`, as wel
 
 | Binary | Required | Purpose |
 | --- | --- | --- |
-| `ffmpeg` & `ffprobe` | **Yes** | Audio decoding, MP3 sanitization, EBU R128 loudness analysis, Opus DJ decoding, Listen-Along MP3 encoding, cover art extraction |
+| `ffmpeg` & `ffprobe` | **Yes** | Audio decoding, multi-format upload transcoding & sanitization, EBU R128 loudness analysis, Opus DJ decoding, Listen-Along MP3 & Icecast2 relay encoding, cover art extraction |
 | `yt-dlp` | Recommended | YouTube search preview, media & playlist downloads, and live stream resolution |
 | `spotdl` | Optional | Spotify track & playlist resolution and download |
 | `cloudflared` | Optional | Built-in Cloudflare Tunnel when launching with `--tunnel` |
@@ -154,7 +160,7 @@ sudo systemctl enable --now klangdeck
 | `UDP_PORT` / `VBAN_DEST_PORT` | `6980` / `6980` | VBAN UDP listen port and outbound destination port (`.env.example` uses `6981` / `6980` for local Voicemeeter) |
 | `DATABASE_PATH` | `data/klangdeck.db` | Explicit SQLite DB path (auto-falls back to existing legacy `data/vban_bridge.db`) |
 | `KLANGDECK_BASE_DIR` | *(cwd)* | Optional override for `templates/`, `static/`, `data/` (legacy `VBAN_BASE_DIR` supported) |
-| `MAX_UPLOAD_SIZE_MB` | `50` | Maximum streamed MP3 upload size in MiB |
+| `MAX_UPLOAD_SIZE_MB` | `50` | Maximum streamed audio upload size in MiB (MP3, FLAC, WAV, OGG, Opus, M4A, AAC) |
 | `UPLOAD_BASE` | `../vban_data_uploads` | Directory containing `mp3/` and `quarantine/` |
 | `MUSIC_STREAM_NAME` | `CableAS1` | Outbound VBAN stream name (max 16 chars) for music playback |
 | `MUSIC_DEST_IPS` | *(empty)* | Optional comma-separated destination IPs for music output (falls back to matching active routes) |
@@ -179,13 +185,15 @@ Browse the complete interactive specification at `/api/docs` or download `/api/o
 
 | Path | Access | Description |
 | --- | --- | --- |
-| `/request` | Authenticated | Guest request portal (search preview, MP3 upload, upvotes, Vote-to-Skip, Listen Along, ETA, My Requests) |
+| `/request` | Authenticated | Guest request portal (search preview, multi-format audio upload, upvotes, Vote-to-Skip, Listen Along, ETA, My Requests) |
 | `/now-playing` | Public | Fullscreen venue TV / projector Now Playing display |
 | `/overlay/obs` | Public | Transparent lower-third OBS Browser Source overlay |
-| `/dj`, `/ws/dj?codec=opus\|pcm` | `live_mic` | Multi-DJ console (Opus/PCM mic stream, handover queue, mic preview, headphone monitor, soundboard pads) |
-| `/admin/dashboard` | `view_dashboard` | Full management dashboard (Queue + DnD Reorder, Media Library + Playlists + Import, Soundboard, Automation & History, VBAN, Links, Users, Bans, Audit, System & Insights) |
+| `/dj`, `/ws/dj?codec=opus\|pcm` | `live_mic` | Multi-DJ console (Opus/PCM mic stream, handover queue, mic preview, headphone monitor, master L/R VU meters, soundboard pads) |
+| `/admin/dashboard` | `view_dashboard` | Full management dashboard (Queue + Broadcast DSP/VU + DnD Reorder, Media Library + Playlists + Import, Soundboard, Automation & History, VBAN + Icecast2 Relay, Links, Users, Bans, Audit, System & Insights) |
 | `/admin/poster` | `generate_links` | Printable QR event poster for active guest access links |
 | `/api/stream/live.mp3` & `/api/stream/status` | `view_queue` | HTTP Listen-Along continuous 192 kbps MP3 stream & listener status |
+| `/admin/api/audio/settings` & `/admin/api/audio/meters` | `view_dashboard` / `live_mic` | Broadcast DSP (3-band EQ, peak limiter, silence watchdog, loudness, crossfade, auto-duck) config and real-time stereo L/R VU & GR meter telemetry |
+| `/admin/api/icecast` & `/admin/api/icecast/reconnect` | `view_dashboard` / `manage_users` | Icecast2 / Shoutcast source output relay configuration, live connection status, and manual reconnect |
 | `/api/requests/now-playing/skip-vote` | `view_queue` | Toggle Vote-to-Skip on active track (auto-advances at configured threshold) |
 | `/api/soundboard` & `/api/soundboard/:id/trigger` | `live_mic` | List, trigger, or stop real-time Soundboard / Jingles overlay clips |
 | `/api/dj/status` & `/api/dj/handover` | `live_mic` | Multi-DJ queue snapshot and live mic pass/takeover |
