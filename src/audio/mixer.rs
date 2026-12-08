@@ -134,6 +134,7 @@ pub struct MixerStatus {
     pub auto_duck_threshold_db: f32,
     pub dj_mix_into_music: bool,
     pub ducking_active: bool,
+    pub manual_talkover: bool,
     pub duck_gain: f32,
     pub eq_enabled: bool,
     pub eq_low_db: f32,
@@ -153,6 +154,7 @@ pub struct AudioMetersSnapshot {
     pub limiter_gr_db: f32,
     pub duck_gain_db: f32,
     pub ducking_active: bool,
+    pub manual_talkover: bool,
 }
 
 /// Stereo Direct Form II Transposed biquad filter in `f64` for click-free low-frequency precision.
@@ -363,6 +365,7 @@ struct ActiveOverlay {
 struct MixerInner {
     config: MixerConfig,
     current_duck_gain: f32,
+    manual_talkover: bool,
     last_voice_active: Option<Instant>,
     last_dj_rms_db: f32,
     dj_ring: VecDeque<i16>,
@@ -391,6 +394,7 @@ impl AudioMixer {
             inner: Arc::new(Mutex::new(MixerInner {
                 config: clamped,
                 current_duck_gain: 1.0,
+                manual_talkover: false,
                 last_voice_active: None,
                 last_dj_rms_db: -120.0,
                 dj_ring: VecDeque::new(),
@@ -424,17 +428,36 @@ impl AudioMixer {
         clamped
     }
 
+    /// Latch or release manual DJ Talkover (smoothly ducks background music even before speech).
+    #[allow(dead_code)]
+    pub fn set_manual_talkover(&self, active: bool) -> bool {
+        let mut guard = self.inner.lock().expect("mixer lock poisoned");
+        guard.manual_talkover = active;
+        guard.manual_talkover
+    }
+
+    #[allow(dead_code)]
+    pub fn manual_talkover(&self) -> bool {
+        self.inner
+            .lock()
+            .expect("mixer lock poisoned")
+            .manual_talkover
+    }
+
     pub fn status(&self) -> MixerStatus {
         let guard = self.inner.lock().expect("mixer lock poisoned");
         let overlay_ducking = guard.overlays.iter().any(|ov| ov.duck_music);
-        let ducking_active =
-            (guard.config.auto_duck_enabled || overlay_ducking) && guard.current_duck_gain < 0.99;
+        let ducking_active = (guard.config.auto_duck_enabled
+            || overlay_ducking
+            || guard.manual_talkover)
+            && guard.current_duck_gain < 0.99;
         MixerStatus {
             auto_duck_enabled: guard.config.auto_duck_enabled,
             auto_duck_db: guard.config.auto_duck_db,
             auto_duck_threshold_db: guard.config.auto_duck_threshold_db,
             dj_mix_into_music: guard.config.dj_mix_into_music,
             ducking_active,
+            manual_talkover: guard.manual_talkover,
             duck_gain: guard.current_duck_gain,
             eq_enabled: guard.config.eq_enabled,
             eq_low_db: guard.config.eq_low_db,
@@ -456,8 +479,10 @@ impl AudioMixer {
             .last_updated
             .is_some_and(|ts| now.saturating_duration_since(ts) <= Duration::from_millis(METER_STALE_MS));
         let overlay_ducking = guard.overlays.iter().any(|ov| ov.duck_music);
-        let ducking_active =
-            (guard.config.auto_duck_enabled || overlay_ducking) && guard.current_duck_gain < 0.99;
+        let ducking_active = (guard.config.auto_duck_enabled
+            || overlay_ducking
+            || guard.manual_talkover)
+            && guard.current_duck_gain < 0.99;
         let duck_gain_db = linear_to_dbfs(guard.current_duck_gain);
 
         if active {
@@ -470,6 +495,7 @@ impl AudioMixer {
                 limiter_gr_db: guard.meters.limiter_gr_db,
                 duck_gain_db,
                 ducking_active,
+                manual_talkover: guard.manual_talkover,
             }
         } else {
             AudioMetersSnapshot {
@@ -481,6 +507,7 @@ impl AudioMixer {
                 limiter_gr_db: 0.0,
                 duck_gain_db: 0.0,
                 ducking_active: false,
+                manual_talkover: guard.manual_talkover,
             }
         }
     }
@@ -530,11 +557,12 @@ impl AudioMixer {
         false
     }
 
-    /// Reset buffered DJ audio on disconnect while allowing ducking to release smoothly.
+    /// Reset buffered DJ audio and manual talkover on disconnect while allowing ducking to release smoothly.
     pub fn on_dj_disconnect(&self) {
         let mut guard = self.inner.lock().expect("mixer lock poisoned");
         guard.dj_ring.clear();
         guard.last_dj_rms_db = -120.0;
+        guard.manual_talkover = false;
     }
 
     /// Queue a decoded stereo 48 kHz `s16le` soundboard/jingle clip (`Vec<i16>`)
@@ -618,11 +646,15 @@ impl AudioMixer {
             && guard
                 .last_voice_active
                 .is_some_and(|ts| now.saturating_duration_since(ts) <= HOLD_DURATION))
-            || overlay_ducking;
+            || overlay_ducking
+            || guard.manual_talkover;
 
-        let duck_floor = 10f32
-            .powf(guard.config.auto_duck_db / 20.0)
-            .clamp(0.03, 1.0);
+        let effective_duck_db = if guard.manual_talkover && guard.config.auto_duck_db >= -1.0 {
+            -12.0
+        } else {
+            guard.config.auto_duck_db
+        };
+        let duck_floor = 10f32.powf(effective_duck_db / 20.0).clamp(0.03, 1.0);
         let target = if voice_active { duck_floor } else { 1.0 };
 
         let next_gain = if (target - prev_gain).abs() <= 1e-4 {
@@ -1176,5 +1208,41 @@ mod tests {
         assert!(meters.limiter_gr_db < -1.5, "expected negative GR dB, got {}", meters.limiter_gr_db);
         assert!(meters.left_peak_db <= -2.8 && meters.left_peak_db >= -3.5);
         assert!((meters.left_rms_db - meters.right_rms_db).abs() < 0.1);
+    }
+
+    #[test]
+    fn manual_talkover_ducks_smoothly_and_resets_on_dj_disconnect() {
+        // Even with auto_duck_enabled = false, explicit manual talkover ducks background music.
+        let mixer = AudioMixer::new(MixerConfig {
+            auto_duck_enabled: false,
+            auto_duck_db: -12.0,
+            limiter_enabled: false,
+            ..MixerConfig::default()
+        });
+        assert!(!mixer.manual_talkover());
+        assert!(mixer.set_manual_talkover(true));
+
+        let t0 = Instant::now();
+        let mut gain = 1.0;
+        for step in 0..20 {
+            let mut frame = make_sine_pcm(440.0, 0.5, 256);
+            gain = mixer.process_music_frame_at(&mut frame, 10.0, t0 + Duration::from_millis(step * 10));
+        }
+        assert!(gain < 0.35, "manual talkover should duck music toward -12 dB (~0.25), got {gain}");
+        assert!(mixer.status().ducking_active);
+        assert!(mixer.meters().manual_talkover);
+
+        // Disconnecting DJ clears manual_talkover and lets music release smoothly back to 1.0.
+        mixer.on_dj_disconnect();
+        assert!(!mixer.manual_talkover());
+        for step in 0..80 {
+            let mut frame = make_sine_pcm(440.0, 0.5, 256);
+            gain = mixer.process_music_frame_at(
+                &mut frame,
+                10.0,
+                t0 + Duration::from_millis(300 + step * 10),
+            );
+        }
+        assert!((gain - 1.0).abs() < 0.02, "music should release back to 1.0, got {gain}");
     }
 }
