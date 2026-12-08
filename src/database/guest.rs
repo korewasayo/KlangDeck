@@ -1,8 +1,6 @@
 //! Venue display branding settings, live crowd reactions, guest catalog browsing,
 //! and guest favorite/bookmark persistence.
 
-#![allow(dead_code)]
-
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, SqlitePool};
 use std::collections::{HashMap, VecDeque};

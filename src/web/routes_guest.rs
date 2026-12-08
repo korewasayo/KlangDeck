@@ -3,10 +3,10 @@
 
 use axum::{
     body::Body,
-    extract::{ConnectInfo, Query, State},
+    extract::{ConnectInfo, Path, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -19,15 +19,22 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::broadcast::error::RecvError;
 use tokio_util::io::ReaderStream;
 
+use crate::database::automation::check_request_cooldowns;
 use crate::database::guest::{
-    get_track_reactions, load_display_config, normalize_reaction, record_track_reaction,
-    resolve_public_tv_qr_link, save_display_config, ReactionCounts,
+    delete_guest_favorite, get_track_reactions, list_guest_catalog, list_guest_catalog_playlists,
+    list_guest_favorites, load_display_config, normalize_reaction, record_track_reaction,
+    resolve_public_tv_qr_link, save_display_config, toggle_guest_favorite_by_library,
+    toggle_guest_favorite_by_request, ReactionCounts,
 };
-use crate::database::models::add_audit_log;
+use crate::database::models::{add_audit_log, load_station_rules};
+use crate::security::auth::{check_user_link_quota, get_ban_status, LinkQuotaCheck};
 use crate::security::client_ip::get_client_ip;
+use crate::security::file_validator::sanitize_metadata_value;
+use crate::security::rbac::has_permission;
 use crate::web::app::{peer_ip_from_opt, ApiError, AppEvent, AppState};
 use crate::web::qr::encode_qr_svg;
 use crate::web::routes_links::build_join_url;
+use crate::webhooks::{spawn_webhook_dispatch, WebhookNotification};
 
 const MAX_PUBLIC_SSE_CLIENTS: usize = 64;
 
@@ -42,6 +49,24 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/public/events", get(public_sse_events))
         .route("/api/public/reactions", get(get_public_reactions))
         .route("/api/requests/now-playing/react", post(post_track_reaction))
+        .route("/api/requests/catalog", get(get_guest_catalog))
+        .route(
+            "/api/requests/catalog/playlists",
+            get(get_guest_catalog_playlists),
+        )
+        .route(
+            "/api/requests/catalog/:media_id/request",
+            post(request_from_guest_catalog),
+        )
+        .route("/api/requests/favorites", get(get_guest_favorites))
+        .route(
+            "/api/requests/favorites/toggle",
+            post(toggle_guest_favorite),
+        )
+        .route(
+            "/api/requests/favorites/:favorite_id",
+            delete(remove_guest_favorite),
+        )
 }
 
 #[derive(FromRow)]
@@ -490,6 +515,344 @@ async fn get_public_reactions(
     })))
 }
 
+// ---------------------------------------------------------------------------
+// Guest Venue Catalog Browser & 1-Click Cached Request
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct GuestCatalogQuery {
+    q: Option<String>,
+    playlist_id: Option<i64>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+}
+
+async fn get_guest_catalog(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Query(query): Query<GuestCatalogQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let user = state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "view_queue")
+        .await?;
+
+    let display_cfg = load_display_config(&state.db).await;
+    if !display_cfg.public_guest_library_browse && !has_permission(&user.role, "manage_requests") {
+        return Err(ApiError::forbidden(
+            "Venue catalog browsing is currently disabled by the station host.",
+        ));
+    }
+
+    let limit = query.limit.unwrap_or(24).clamp(1, 100);
+    let offset = query.offset.unwrap_or(0).max(0);
+    let (items, total) = list_guest_catalog(
+        &state.db,
+        user.id,
+        query.q.as_deref(),
+        query.playlist_id.filter(|v| *v > 0),
+        limit,
+        offset,
+    )
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    Ok(Json(json!({
+        "enabled": display_cfg.public_guest_library_browse,
+        "items": items,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+    })))
+}
+
+async fn get_guest_catalog_playlists(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let user = state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "view_queue")
+        .await?;
+
+    let display_cfg = load_display_config(&state.db).await;
+    if !display_cfg.public_guest_library_browse && !has_permission(&user.role, "manage_requests") {
+        return Err(ApiError::forbidden(
+            "Venue catalog browsing is currently disabled by the station host.",
+        ));
+    }
+
+    let playlists = list_guest_catalog_playlists(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(Json(json!({ "playlists": playlists })))
+}
+
+#[derive(Deserialize, Default)]
+struct CatalogRequestPayload {
+    #[serde(default)]
+    dedication: String,
+}
+
+#[derive(FromRow)]
+struct CatalogMediaRow {
+    id: i64,
+    title: String,
+    artist: String,
+    mp3_path: String,
+    duration_seconds: f64,
+    loudness_lufs: Option<f64>,
+    thumbnail_url: String,
+}
+
+fn rewrite_scoped_cover(thumb: &str, request_id: i64) -> Option<String> {
+    if thumb.starts_with("/admin/api/requests/") && thumb.ends_with("/cover") {
+        Some(format!("/admin/api/requests/{request_id}/cover"))
+    } else {
+        None
+    }
+}
+
+async fn request_from_guest_catalog(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Path(media_id): Path<i64>,
+    payload: Option<Json<CatalogRequestPayload>>,
+) -> Result<Json<Value>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let user = state
+        .require_permission(&headers, peer, "submit_request")
+        .await?;
+    let ip = get_client_ip(peer, &headers);
+
+    let display_cfg = load_display_config(&state.db).await;
+    if !display_cfg.public_guest_library_browse && !has_permission(&user.role, "manage_requests") {
+        return Err(ApiError::forbidden(
+            "Venue catalog requests are currently disabled by the station host.",
+        ));
+    }
+
+    if let Some(ban) = get_ban_status(&state.db, Some(user.id), Some(&ip))
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+    {
+        return Err(ApiError::forbidden(format!("Access blocked: {}", ban.reason)));
+    }
+
+    if let Some(link_id) = user.source_link_id {
+        match check_user_link_quota(&state.db, user.id, link_id, false)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+        {
+            LinkQuotaCheck::Allowed => {}
+            LinkQuotaCheck::Forbidden(reason) => return Err(ApiError::forbidden(reason)),
+            LinkQuotaCheck::RateLimited(reason) => return Err(ApiError::too_many_requests(reason)),
+        }
+    }
+
+    let cached: Option<CatalogMediaRow> = sqlx::query_as(
+        "SELECT id, title, artist, mp3_path, duration_seconds, loudness_lufs, thumbnail_url \
+         FROM media_library WHERE id = ? AND mp3_path != ''",
+    )
+    .bind(media_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let Some(cached) = cached else {
+        return Err(ApiError::not_found("Catalog track not found"));
+    };
+
+    let raw_dedication = payload.map(|Json(p)| p.dedication).unwrap_or_default();
+    let safe_dedication = sanitize_metadata_value(Some(&raw_dedication), 160);
+    let rules = load_station_rules(&state.db).await;
+
+    if rules
+        .matching_blocked_keyword(&[&cached.title, &cached.artist, &safe_dedication])
+        .is_some()
+    {
+        return Err(ApiError::bad_request(
+            "Request blocked by the station's content filter.",
+        ));
+    }
+    if rules.exceeds_max_duration(cached.duration_seconds) {
+        return Err(ApiError::bad_request(format!(
+            "Track exceeds maximum allowed duration of {} seconds.",
+            rules.max_duration_secs
+        )));
+    }
+    if let Some(violation) = check_request_cooldowns(
+        &state.db,
+        &rules,
+        &cached.title,
+        &cached.artist,
+        Some(cached.id),
+    )
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?
+    {
+        return Err(ApiError::conflict(violation.client_message()));
+    }
+
+    let initial_status = if rules.auto_approve {
+        "approved"
+    } else {
+        "pending"
+    };
+    let res = sqlx::query(
+        "INSERT INTO music_requests \
+         (user_id, title, artist, mp3_path, duration_seconds, status, source_type, \
+          thumbnail_url, loudness_lufs, dedication, library_id) \
+         VALUES (?, ?, ?, ?, ?, ?, 'text_request', ?, ?, ?, ?)",
+    )
+    .bind(user.id)
+    .bind(&cached.title)
+    .bind(&cached.artist)
+    .bind(&cached.mp3_path)
+    .bind(cached.duration_seconds)
+    .bind(initial_status)
+    .bind(&cached.thumbnail_url)
+    .bind(cached.loudness_lufs)
+    .bind(&safe_dedication)
+    .bind(cached.id)
+    .execute(&state.db)
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let request_id = res.last_insert_rowid();
+    if let Some(rewritten) = rewrite_scoped_cover(&cached.thumbnail_url, request_id) {
+        let _ = sqlx::query("UPDATE music_requests SET thumbnail_url = ? WHERE id = ?")
+            .bind(&rewritten)
+            .bind(request_id)
+            .execute(&state.db)
+            .await;
+    }
+
+    let detail = format!(
+        "Submitted catalog request {} from Media Library track {} ({})",
+        request_id, cached.id, cached.title
+    );
+    let _ = add_audit_log(
+        &state.db,
+        Some(user.id),
+        "submit_catalog_request",
+        Some(&detail),
+        Some(&ip),
+        Some("media"),
+        Some("POST"),
+        Some("/api/requests/catalog"),
+        None,
+    )
+    .await;
+
+    state.emit_event(AppEvent::QueueUpdated);
+    spawn_webhook_dispatch(
+        state.db.clone(),
+        WebhookNotification::NewRequest {
+            title: cached.title.clone(),
+            artist: cached.artist.clone(),
+            requester: user.username.clone(),
+            source_type: "catalog".to_string(),
+            status: initial_status.to_string(),
+            dedication: safe_dedication,
+        },
+    );
+
+    Ok(Json(json!({
+        "status": "success",
+        "request_id": request_id,
+        "initial_status": initial_status,
+        "title": cached.title,
+        "artist": cached.artist,
+        "reused_from_library": true,
+    })))
+}
+
+// ---------------------------------------------------------------------------
+// Guest Favorites / Bookmarks
+// ---------------------------------------------------------------------------
+
+async fn get_guest_favorites(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let user = state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "view_queue")
+        .await?;
+
+    let items = list_guest_favorites(&state.db, user.id)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(Json(json!({ "items": items })))
+}
+
+#[derive(Deserialize)]
+struct ToggleFavoritePayload {
+    media_library_id: Option<i64>,
+    request_id: Option<i64>,
+}
+
+async fn toggle_guest_favorite(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Json(payload): Json<ToggleFavoritePayload>,
+) -> Result<Json<Value>, ApiError> {
+    let user = state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "view_queue")
+        .await?;
+
+    let outcome = match (payload.media_library_id, payload.request_id) {
+        (Some(lib_id), _) if lib_id > 0 => {
+            toggle_guest_favorite_by_library(&state.db, user.id, lib_id)
+                .await
+                .map_err(|e| ApiError::internal(e.to_string()))?
+        }
+        (None, Some(req_id)) if req_id > 0 => {
+            toggle_guest_favorite_by_request(&state.db, user.id, req_id)
+                .await
+                .map_err(|e| ApiError::internal(e.to_string()))?
+        }
+        _ => {
+            return Err(ApiError::bad_request(
+                "Provide either media_library_id or request_id",
+            ));
+        }
+    };
+
+    let Some((favorited, favorite_id)) = outcome else {
+        return Err(ApiError::not_found("Target track not found"));
+    };
+
+    Ok(Json(json!({
+        "status": "success",
+        "favorited": favorited,
+        "favorite_id": favorite_id,
+    })))
+}
+
+async fn remove_guest_favorite(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Path(favorite_id): Path<i64>,
+) -> Result<Json<Value>, ApiError> {
+    let user = state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "view_queue")
+        .await?;
+
+    let removed = delete_guest_favorite(&state.db, user.id, favorite_id)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    if !removed {
+        return Err(ApiError::not_found("Favorite not found"));
+    }
+
+    Ok(Json(json!({ "status": "success" })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -930,5 +1293,330 @@ mod tests {
         let frame = String::from_utf8_lossy(&next);
         assert!(frame.contains("event: display_updated"));
         assert!(!frame.contains("routes_updated"));
+    }
+
+    #[tokio::test]
+    async fn guest_catalog_browsing_and_one_click_request_enforce_toggle_quotas_cooldowns_and_bans()
+    {
+        let (app, state, _dir, admin_token, guest_token, _admin_id) = setup_test_env().await;
+        state.rate_limiter.set_max_requests(100);
+
+        // Seed library track + playlist
+        let lib_id = sqlx::query(
+            "INSERT INTO media_library (title, artist, mp3_path, duration_seconds, thumbnail_url, source_type, play_count) \
+             VALUES ('Levels', 'Avicii', '/secret/internal/levels.mp3', 198.0, '/admin/api/requests/9/cover', 'download', 12)",
+        )
+        .execute(&state.db)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        let pl_id = sqlx::query("INSERT INTO library_playlists (name, description) VALUES ('Party Hits', 'Dance')")
+            .execute(&state.db)
+            .await
+            .unwrap()
+            .last_insert_rowid();
+        sqlx::query("INSERT INTO library_playlist_items (playlist_id, library_id) VALUES (?, ?)")
+            .bind(pl_id)
+            .bind(lib_id)
+            .execute(&state.db)
+            .await
+            .unwrap();
+
+        // Guest can browse catalog without leaking mp3_path or /admin/ cover URL
+        let cat_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/requests/catalog?q=levels&playlist_id={pl_id}"))
+                    .header(header::COOKIE, format!("session_token={guest_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cat_res.status(), StatusCode::OK);
+        let cat_text = String::from_utf8(
+            axum::body::to_bytes(cat_res.into_body(), 128 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!cat_text.contains("/secret/internal/levels.mp3"));
+        assert!(!cat_text.contains("/admin/api/requests/9/cover"));
+        let cat_json: Value = serde_json::from_str(&cat_text).unwrap();
+        assert_eq!(cat_json["total"], 1);
+        assert_eq!(cat_json["items"][0]["id"], lib_id);
+
+        // Guest can list non-empty catalog playlists
+        let pls_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/requests/catalog/playlists")
+                    .header(header::COOKIE, format!("session_token={guest_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pls_res.status(), StatusCode::OK);
+        let pls_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(pls_res.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pls_json["playlists"][0]["name"], "Party Hits");
+
+        // 1-click catalog request inserts an instant cached music_request
+        let req_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/requests/catalog/{lib_id}/request"))
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={guest_token}"))
+                    .body(Body::from(json!({ "dedication": "Turn it up!" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(req_res.status(), StatusCode::OK);
+        let req_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(req_res.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(req_json["reused_from_library"], true);
+
+        // Duplicate request of same track is rejected with 409 Conflict (default duplicate window)
+        let dup_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/requests/catalog/{lib_id}/request"))
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={guest_token}"))
+                    .body(Body::from(json!({}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup_res.status(), StatusCode::CONFLICT);
+
+        // Admin disables public_guest_library_browse -> guest gets 403, admin still gets 200
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri("/admin/api/display")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::from(
+                        json!({ "public_guest_library_browse": false }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let guest_403 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/requests/catalog")
+                    .header(header::COOKIE, format!("session_token={guest_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(guest_403.status(), StatusCode::FORBIDDEN);
+
+        // Banned guest also blocked even after re-enabling
+        let guest_id: i64 =
+            sqlx::query_scalar("SELECT id FROM users WHERE username = 'guest_fan'")
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        let _ = crate::security::auth::create_manual_ban(
+            &state.db,
+            Some(guest_id),
+            None,
+            "spam",
+            60,
+        )
+        .await
+        .unwrap();
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri("/admin/api/display")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::from(
+                        json!({ "public_guest_library_browse": true }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let banned_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/requests/catalog/{lib_id}/request"))
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={guest_token}"))
+                    .body(Body::from(json!({}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(banned_res.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn guest_favorites_toggle_list_and_ownership_delete_work() {
+        let (app, state, _dir, admin_token, guest_token, _admin_id) = setup_test_env().await;
+        state.rate_limiter.set_max_requests(100);
+
+        let lib_id = sqlx::query(
+            "INSERT INTO media_library (title, artist, mp3_path, duration_seconds, thumbnail_url, source_type) \
+             VALUES ('Starboy', 'The Weeknd', '/tmp/starboy.mp3', 230.0, 'https://example.com/s.jpg', 'download')",
+        )
+        .execute(&state.db)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        let req_id = sqlx::query(
+            "INSERT INTO music_requests (title, artist, status, source_type, library_id) \
+             VALUES ('Starboy', 'The Weeknd', 'playing', 'text_request', ?)",
+        )
+        .bind(lib_id)
+        .execute(&state.db)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        // Guest toggles favorite on the currently playing request
+        let toggle_on = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/requests/favorites/toggle")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={guest_token}"))
+                    .body(Body::from(json!({ "request_id": req_id }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(toggle_on.status(), StatusCode::OK);
+        let toggle_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(toggle_on.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(toggle_json["favorited"], true);
+        let fav_id = toggle_json["favorite_id"].as_i64().unwrap();
+
+        // /api/requests/now-playing reflects user_favorited = true for guest
+        let np_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/requests/now-playing")
+                    .header(header::COOKIE, format!("session_token={guest_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let np_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(np_res.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(np_json["user_favorited"], true);
+
+        // Another user (admin) cannot delete guest's favorite
+        let other_del = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/requests/favorites/{fav_id}"))
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(other_del.status(), StatusCode::NOT_FOUND);
+
+        // Guest lists favorites and deletes their own
+        let list_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/requests/favorites")
+                    .header(header::COOKIE, format!("session_token={guest_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let list_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(list_res.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(list_json["items"].as_array().unwrap().len(), 1);
+        assert_eq!(list_json["items"][0]["can_instant_request"], true);
+
+        let own_del = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/requests/favorites/{fav_id}"))
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::COOKIE, format!("session_token={guest_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(own_del.status(), StatusCode::OK);
     }
 }
