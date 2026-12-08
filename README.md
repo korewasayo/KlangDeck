@@ -60,11 +60,11 @@ flowchart LR
 - **SQLite-Persisted VBAN Routing & Telemetry**: Multi-destination UDP routing persisted in SQLite `audio_channels` (with one-time legacy `vban_config.json` import), per-route gain & mute sliders, live PPS/RMS telemetry, unrouted stream auto-discovery, VBAN `PING0` identification replies, and VBAN-Text `NowPlaying` metadata packets.
 
 ### Guest & Venue Experience
-- **Search Preview & Instant Metadata**: Search YouTube directly from `/request` with thumbnails and durations before submitting, plus automatic **MusicBrainz / Cover Art Archive / Last.fm** metadata & cover art enrichment.
-- **Fair Queue Ordering, Upvoting & Vote-to-Skip**: Guests can upvote approved songs with SQLite `ROW_NUMBER()` interleaving preventing monopolization, and cast distinct **Vote-to-Skip** votes against the active track with a configurable auto-advance threshold.
-- **Listen Along Bar, Dedications & Live ETA**: Opt-in **Listen Along** audio bar, shout-out dedications, live Now Playing banner, per-track wait-time estimates, "Your song is up next!" notifications, and a **My Requests** tab with owner-only cancel.
+- **Search Preview, Venue Catalog Browser & Favorites**: Search YouTube directly from `/request` with thumbnails and durations, browse cached venue Media Library tracks filtered by playlist mood pills for instant 1-click requests (gated by `public_guest_library_browse`), bookmark tracks to per-user **Favorites**, and enrich missing artwork via **MusicBrainz / Cover Art Archive / Last.fm**.
+- **Fair Queue Ordering, Upvoting, Vote-to-Skip & Live Reactions**: Guests upvote approved songs with SQLite `ROW_NUMBER()` interleaving, cast distinct **Vote-to-Skip** votes, and send rate-limited **Live Crowd Reactions** (`🔥 ❤️ 🎉 👏 💃 🙌`) that tally per track and float live across the venue TV display.
+- **Listen Along Bar, Dedications & Live ETA**: Opt-in **Listen Along** audio bar, shout-out dedications, live Now Playing banner with LIVE DJ ON AIR badge, per-track wait-time estimates, "Your song is up next!" notifications, and a **My Requests** tab with owner-only cancel.
 - **Media Library & Playlist Import**: Deduplicated Media Library (canonical URL + 64 KiB streaming SHA-256) with instant cache hits, reference-safe deletion, configurable LRU disk quota, and bounded batch **YouTube/Spotify Playlist Import** (up to 50 tracks).
-- **Printable QR Event Posters, TV Display & OBS Overlay**: Built-in pure-Rust ISO/IEC 18004 QR SVG encoder (`/admin/poster`), fullscreen venue TV screen (`/now-playing`), transparent OBS Browser Source overlay (`/overlay/obs`), DE/EN i18n, Dark/Light themes, and PWA manifest.
+- **Branded TV Display, Live Public QR, Visualizer & Customizable OBS Overlay**: Fullscreen venue TV screen (`/now-playing`) with custom venue branding & `#RRGGBB` accent color, ambient blurred cover-art glow, live 24-bar stereo audio-reactive visualizer (`/api/public/meters`), public-link-only **Scan-to-Request QR** (`/api/public/tv-qr.svg`), LIVE DJ ON AIR badge, announcement ticker banner, floating reactions, and bounded public SSE (`/api/public/events`); transparent **OBS Browser Source** overlay (`/overlay/obs`) with corner, layout (`card`/`compact`/`bar`), scale, accent, up-next, and idle-hide URL parameters + interactive Admin URL Builder; printable QR event posters (`/admin/poster`); DE/EN i18n; Dark/Light themes; and PWA manifest.
 
 ### Security, Administration & Integrations
 - **Hardened Web Security & TOTP 2FA**: SHA-256 hashed DB sessions with configurable IP binding, constant-time bcrypt login, **RFC 6238 TOTP 2FA** (pure-Rust QR SVG setup + replay protection + admin reset), 5-tier RBAC, same-origin CSRF protection, strict `script-src 'self'` CSP (zero inline JS or `innerHTML`), and per-IP rate limiting.
@@ -153,7 +153,7 @@ sudo systemctl enable --now klangdeck
 | `SUPER_ADMIN_PASSWORD` | *(required)* | Unique password (**min 12 chars**, placeholders rejected) |
 | `SESSION_TIMEOUT_MINUTES` | `30` | Sliding session lifetime in minutes (also editable at runtime in UI) |
 | `SESSION_IP_BINDING` | `none` | Cookie IP binding: `none` (mobile-friendly), `subnet` (`/24`/`/64`), or `exact` |
-| `MAX_REQUESTS_PER_MINUTE` | `60` | Per-IP HTTP rate limit (exempts `/static/*`, `/favicon.ico`, `/health`) |
+| `MAX_REQUESTS_PER_MINUTE` | `60` | Per-IP HTTP rate limit (exempts `/static/*`, `/favicon.ico`, `/health`, and `GET` meter telemetry) |
 | `LINK_EXPIRY_MINUTES` | `10` | Default access-link lifetime |
 | `AUDIT_LOG_RETENTION_DAYS` | `30` | Audit log retention window (`1..=3650` days) for background cleanup |
 | `WEB_HOST` / `WEB_PORT` | `127.0.0.1` / `8000` | HTTP bind address and port |
@@ -185,12 +185,17 @@ Browse the complete interactive specification at `/api/docs` or download `/api/o
 
 | Path | Access | Description |
 | --- | --- | --- |
-| `/request` | Authenticated | Guest request portal (search preview, multi-format audio upload, upvotes, Vote-to-Skip, Listen Along, ETA, My Requests) |
-| `/now-playing` | Public | Fullscreen venue TV / projector Now Playing display |
-| `/overlay/obs` | Public | Transparent lower-third OBS Browser Source overlay |
+| `/request` | Authenticated | Guest request portal (search preview, venue catalog browser, favorites, multi-format audio upload, live reactions, upvotes, Vote-to-Skip, Listen Along, ETA, My Requests) |
+| `/now-playing` | Public | Branded fullscreen venue TV display (live public QR, stereo visualizer, DJ ON AIR banner, ticker, floating reactions, public SSE) |
+| `/overlay/obs` | Public | Customizable transparent OBS Browser Source overlay (`?pos=`, `?layout=`, `?accent=`, `?scale=`, `?upnext=`, `?hide_idle=`) |
 | `/dj`, `/ws/dj?codec=opus\|pcm` | `live_mic` | Multi-DJ console (Opus/PCM mic stream, handover queue, mic preview, headphone monitor, master L/R VU meters, soundboard pads) |
-| `/admin/dashboard` | `view_dashboard` | Full management dashboard (Queue + Broadcast DSP/VU + DnD Reorder, Media Library + Playlists + Import, Soundboard, Automation & History, VBAN + Icecast2 Relay, Links, Users, Bans, Audit, System & Insights) |
+| `/admin/dashboard` | `view_dashboard` | Full management dashboard (Queue + Broadcast DSP/VU + DnD Reorder, Media Library + Playlists + Import, Soundboard, Automation & History, VBAN + Icecast2 Relay, Links + Venue Display/OBS Builder, Users, Bans, Audit, System & Insights) |
 | `/admin/poster` | `generate_links` | Printable QR event poster for active guest access links |
+| `/admin/api/display` | `view_dashboard` / `manage_users` | Configure venue branding, accent color, TV ticker, public QR link, visualizer, reactions, DJ banner, and guest catalog toggle |
+| `/api/public/{now-playing,tv-qr.svg,meters,reactions,events}` | Public | Unauthenticated TV/OBS display JSON, active public-link QR SVG, normalized stereo meters, reaction counts/bursts, and bounded public SSE |
+| `/api/requests/now-playing/react` | `view_queue` | Send a rate-limited crowd reaction (`fire`, `heart`, `party`, `clap`, `dance`, `hands`) to the playing track |
+| `/api/requests/catalog{,/playlists,/:media_id/request}` | `view_queue` / `submit_request` | Browse venue Media Library catalog by search/playlist and submit instant cached track requests |
+| `/api/requests/favorites{,/toggle,/:id}` | `view_queue` | List, toggle, and remove per-user saved favorite tracks |
 | `/api/stream/live.mp3` & `/api/stream/status` | `view_queue` | HTTP Listen-Along continuous 192 kbps MP3 stream & listener status |
 | `/admin/api/audio/settings` & `/admin/api/audio/meters` | `view_dashboard` / `live_mic` | Broadcast DSP (3-band EQ, peak limiter, silence watchdog, loudness, crossfade, auto-duck) config and real-time stereo L/R VU & GR meter telemetry |
 | `/admin/api/icecast` & `/admin/api/icecast/reconnect` | `view_dashboard` / `manage_users` | Icecast2 / Shoutcast source output relay configuration, live connection status, and manual reconnect |
@@ -208,7 +213,7 @@ Browse the complete interactive specification at `/api/docs` or download `/api/o
 | `/admin/api/system/update-ytdlp` | `manage_users` | Run `yt-dlp -U` self-update (90 s timeout) |
 | `/admin/api/api-keys` & `/api/auth/me` | `manage_users` / Authenticated | Scoped Bearer / `X-API-Key` management and caller identity probe |
 | `/api/openapi.json` & `/api/docs` | Public | OpenAPI 3.1.0 JSON schema and zero-JS HTML API reference |
-| `/api/events` | Authenticated | Server-Sent Events live stream (`queue_updated`, `player_updated`, `routes_updated`) |
+| `/api/events` | Authenticated | Server-Sent Events live stream (`queue_updated`, `player_updated`, `reaction_posted`, `display_updated`, `routes_updated`) |
 | `/admin/api/stats` & `/admin/api/history.csv` | `view_dashboard` | Queue, vote, user, session, top songs analytics, and formula-safe RFC 4180 CSV export |
 | `/admin/api/system/health` & `/admin/api/sessions` | `view_dashboard` / `manage_users` | Binary health probe and active session listing/revocation |
 | `/health` & `/metrics` | Public / `view_dashboard` | Lightweight JSON health check and Prometheus 0.0.4 metrics exposition |
