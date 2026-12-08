@@ -126,7 +126,7 @@ a:hover {
 
 /* Cards */
 .card {
-    background: linear-gradient(180deg, rgba(20, 21, 25, 0.96), rgba(15, 16, 20, 0.96));
+    background: var(--bg-card);
     border-radius: var(--radius);
     padding: 24px;
     margin-bottom: 24px;
@@ -389,7 +389,7 @@ a:hover {
 .queue-item {
     display: flex;
     align-items: center;
-    background: linear-gradient(180deg, rgba(30,31,36,0.96), rgba(22,23,28,0.94));
+    background: var(--bg-soft);
     border: 1px solid var(--border-color);
     padding: 14px 16px;
     border-radius: 14px;
@@ -398,7 +398,7 @@ a:hover {
 }
 
 .queue-item:hover {
-    border-color: rgba(255,255,255,0.12);
+    border-color: var(--accent-blue);
     transform: translateY(-1px);
 }
 
@@ -990,6 +990,26 @@ a:hover {
 
 :root[data-theme="light"] .card {
     background: #ffffff;
+}
+
+:root[data-theme="light"] .queue-item {
+    background: #ffffff;
+    box-shadow: 0 2px 10px rgba(20, 24, 36, 0.05);
+}
+
+:root[data-theme="light"] .queue-number,
+:root[data-theme="light"] .cmd-palette-tag {
+    background: rgba(20, 24, 36, 0.07);
+}
+
+:root[data-theme="light"] .queue-empty,
+:root[data-theme="light"] .table th,
+:root[data-theme="light"] .dj-upnext-row {
+    background: rgba(20, 24, 36, 0.04);
+}
+
+:root[data-theme="light"] .table tr:hover td {
+    background-color: rgba(20, 24, 36, 0.03);
 }
 
 :root[data-theme="light"] .btn-secondary {

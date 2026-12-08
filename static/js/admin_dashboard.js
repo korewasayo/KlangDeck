@@ -4095,12 +4095,19 @@
     fetchPlaylists().then(fetchStationRules);
     setInterval(pollAudioMeters, 250);
     setInterval(() => {
+        if (document.visibilityState !== 'visible') return;
         const activePane = document.querySelector('.tab-pane.active');
         if (activePane && activePane.id === 'tab-channels' && !isDraggingRouteGain) {
             fetchChannels();
+        }
+    }, 8000);
+    setInterval(() => {
+        if (document.visibilityState !== 'visible') return;
+        const activePane = document.querySelector('.tab-pane.active');
+        if (activePane && activePane.id === 'tab-channels') {
             pollIcecastStatus();
         }
-    }, 3000);
+    }, 12000);
     setInterval(() => {
         if (!eventSource || eventSource.readyState !== EventSource.OPEN) {
             const activePane = document.querySelector('.tab-pane.active');

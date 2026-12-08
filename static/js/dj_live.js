@@ -58,6 +58,9 @@
     let isProgramCueOn = false;
     let gateLastOpenTs = 0;
     let gateIsOpen = true;
+    let gateLedState = '';
+    let gateTimeBuf = null;
+    let gateTimer = null;
     let startTime = 0;
     let durationTimer = null;
     let animFrameId = null;
@@ -466,6 +469,7 @@
         if (voiceGateVal) voiceGateVal.textContent = `${thr} dB`;
         if (!enabled) {
             gateIsOpen = true;
+            gateLedState = 'bypass';
             if (gateGainNode && audioCtx) {
                 gateGainNode.gain.setTargetAtTime(1.0, audioCtx.currentTime, 0.015);
             }
@@ -518,11 +522,13 @@
         if (!enabled) return;
 
         const len = preGateAnalyser.frequencyBinCount;
-        const buf = new Uint8Array(len);
-        preGateAnalyser.getByteTimeDomainData(buf);
+        if (!gateTimeBuf || gateTimeBuf.length !== len) {
+            gateTimeBuf = new Uint8Array(len);
+        }
+        preGateAnalyser.getByteTimeDomainData(gateTimeBuf);
         let sumSq = 0;
         for (let i = 0; i < len; i++) {
-            const norm = (buf[i] - 128) / 128;
+            const norm = (gateTimeBuf[i] - 128) / 128;
             sumSq += norm * norm;
         }
         const rms = Math.sqrt(sumSq / len);
@@ -541,9 +547,25 @@
             gateGainNode.gain.setTargetAtTime(0.001, audioCtx.currentTime, 0.045);
         }
 
-        if (voiceGateLed) {
+        const nextLed = gateIsOpen ? 'open' : 'closed';
+        if (voiceGateLed && gateLedState !== nextLed && document.visibilityState === 'visible') {
+            gateLedState = nextLed;
             voiceGateLed.textContent = gateIsOpen ? 'OPEN' : 'CLOSED';
             voiceGateLed.className = gateIsOpen ? 'dj-gate-led open' : 'dj-gate-led closed';
+        }
+    }
+
+    function startNoiseGateLoop() {
+        stopNoiseGateLoop();
+        // Run on a timer (not requestAnimationFrame) so the noise gate keeps operating
+        // smoothly even when the DJ switches to another browser tab while live on air.
+        gateTimer = setInterval(evaluateNoiseGateFrame, 25);
+    }
+
+    function stopNoiseGateLoop() {
+        if (gateTimer !== null) {
+            clearInterval(gateTimer);
+            gateTimer = null;
         }
     }
 
@@ -1073,6 +1095,8 @@
 
         clearInterval(durationTimer);
         durationTimer = null;
+        stopNoiseGateLoop();
+        gateLedState = '';
         cancelAnimationFrame(animFrameId);
         animFrameId = null;
         setUI('off');
@@ -1161,11 +1185,10 @@
     }
 
     function startVisualizer() {
+        startNoiseGateLoop();
         function draw() {
             if (!analyser || !canvas || !canvasCtx) return;
             animFrameId = requestAnimationFrame(draw);
-
-            evaluateNoiseGateFrame();
 
             const bufferLength = analyser.frequencyBinCount;
             const dataArray = new Uint8Array(bufferLength);
@@ -1645,8 +1668,13 @@
     }
 
     if (djMusicVolume) {
+        const endMusicVolDrag = () => { isDraggingMusicVol = false; };
         djMusicVolume.addEventListener('pointerdown', () => { isDraggingMusicVol = true; });
-        djMusicVolume.addEventListener('pointerup', () => { isDraggingMusicVol = false; });
+        djMusicVolume.addEventListener('mousedown', () => { isDraggingMusicVol = true; });
+        window.addEventListener('pointerup', endMusicVolDrag);
+        window.addEventListener('pointercancel', endMusicVolDrag);
+        window.addEventListener('mouseup', endMusicVolDrag);
+        window.addEventListener('blur', endMusicVolDrag);
         djMusicVolume.addEventListener('input', () => {
             const pct = parseInt(djMusicVolume.value, 10);
             if (djMusicVolumeVal) djMusicVolumeVal.textContent = `${pct}%`;
