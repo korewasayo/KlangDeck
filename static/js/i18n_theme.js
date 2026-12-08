@@ -91,7 +91,20 @@
             dj_tv_announce_placeholder: 'Push live announcement to venue TV ticker...',
             dj_push_btn: 'Push',
             dj_clear_btn: 'Clear',
-            dj_custom_hotkeys: 'Custom Hotkeys'
+            dj_custom_hotkeys: 'Custom Hotkeys',
+            login_subtitle: 'Enter your access token or invite code to request music',
+            login_token_label: 'Access Token or Invite Code',
+            login_token_placeholder: 'e.g. ABC-123 or ACCESS-42',
+            login_enter_btn: 'Enter',
+            login_admin_link: 'Admin or DJ? Sign in here',
+            admin_login_title: 'Admin & DJ Control',
+            admin_login_subtitle: 'Sign in to manage requests, DJ console, and broadcast settings',
+            admin_login_user: 'Username',
+            admin_login_pass: 'Password',
+            admin_login_btn: 'Sign In',
+            admin_login_back: 'Back to guest access',
+            cmd_placeholder: 'Jump to tab or run action (e.g. Queue, Icecast, Pause, DJ)...',
+            cmd_empty: 'No matching tabs or actions.'
         },
         de: {
             subtitle: 'Musikwünsche',
@@ -182,12 +195,39 @@
             dj_tv_announce_placeholder: 'Live-Durchsage an den TV-Ticker senden...',
             dj_push_btn: 'Senden',
             dj_clear_btn: 'Leeren',
-            dj_custom_hotkeys: 'Eigene Hotkeys'
+            dj_custom_hotkeys: 'Eigene Hotkeys',
+            login_subtitle: 'Zugangstoken oder Einladungscode eingeben, um Songs zu wünschen',
+            login_token_label: 'Zugangstoken oder Einladungscode',
+            login_token_placeholder: 'z. B. ABC-123 oder ACCESS-42',
+            login_enter_btn: 'Betreten',
+            login_admin_link: 'Admin oder DJ? Hier anmelden',
+            admin_login_title: 'Admin & DJ Login',
+            admin_login_subtitle: 'Anmelden zur Verwaltung von Wünschen, DJ-Konsole & Broadcast',
+            admin_login_user: 'Benutzername',
+            admin_login_pass: 'Passwort',
+            admin_login_btn: 'Anmelden',
+            admin_login_back: 'Zurück zum Gästezugang',
+            cmd_placeholder: 'Zu Tab springen oder Aktion ausführen (z. B. Queue, Icecast, Pause)...',
+            cmd_empty: 'Keine passenden Tabs oder Aktionen.'
         }
     };
 
     const LANG_KEY = 'klangdeck_lang';
     const THEME_KEY = 'klangdeck_theme';
+    const MOTION_KEY = 'klangdeck_motion';
+    const VALID_THEMES = ['dark', 'midnight', 'neon', 'light'];
+    const THEME_META_COLOR = {
+        dark: '#0a0a0d',
+        midnight: '#000000',
+        neon: '#090617',
+        light: '#f5f7fb'
+    };
+    const THEME_NEXT_LABEL = {
+        dark: '🌑 Midnight',
+        midnight: '🟣 Neon',
+        neon: '☀️ Light',
+        light: '🌙 Dark'
+    };
 
     function detectLang() {
         try {
@@ -201,7 +241,7 @@
     function detectTheme() {
         try {
             const saved = localStorage.getItem(THEME_KEY);
-            if (saved === 'light' || saved === 'dark') return saved;
+            if (VALID_THEMES.includes(saved)) return saved;
         } catch (_) {}
         if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) {
             return 'light';
@@ -209,8 +249,21 @@
         return 'dark';
     }
 
+    function detectMotion() {
+        try {
+            const saved = localStorage.getItem(MOTION_KEY);
+            if (saved === 'reduced' || saved === 'full') return saved;
+        } catch (_) {}
+        if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+            return 'reduced';
+        }
+        return 'full';
+    }
+
     let currentLang = detectLang();
     let currentTheme = detectTheme();
+    let currentMotion = detectMotion();
+    let stationAccentHex = null;
 
     function translate(key, fallback) {
         const dict = TRANSLATIONS[currentLang] || TRANSLATIONS.en;
@@ -248,7 +301,7 @@
     }
 
     function applyTheme(theme) {
-        currentTheme = theme === 'light' ? 'light' : 'dark';
+        currentTheme = VALID_THEMES.includes(theme) ? theme : 'dark';
         document.documentElement.setAttribute('data-theme', currentTheme);
         try {
             localStorage.setItem(THEME_KEY, currentTheme);
@@ -256,29 +309,81 @@
 
         const metaTheme = document.querySelector('meta[name="theme-color"]');
         if (metaTheme) {
-            metaTheme.setAttribute('content', currentTheme === 'light' ? '#f5f7fb' : '#0a0a0d');
+            metaTheme.setAttribute('content', THEME_META_COLOR[currentTheme] || '#0a0a0d');
         }
 
         const themeBtn = document.getElementById('btn-theme-toggle');
         if (themeBtn) {
-            const isLight = currentTheme === 'light';
-            themeBtn.textContent = isLight ? '🌙 Dark' : '☀️ Light';
-            themeBtn.setAttribute('aria-pressed', isLight ? 'true' : 'false');
-            themeBtn.setAttribute(
-                'aria-label',
-                isLight ? 'Switch to dark theme' : 'Switch to light theme'
-            );
+            themeBtn.textContent = THEME_NEXT_LABEL[currentTheme] || '☀️ Light';
+            themeBtn.setAttribute('aria-label', `Current theme: ${currentTheme}. Click to cycle theme.`);
         }
+
+        const themeSelect = document.getElementById('theme-preset-select');
+        if (themeSelect && themeSelect.value !== currentTheme) {
+            themeSelect.value = currentTheme;
+        }
+
+        if (currentTheme === 'light') {
+            document.documentElement.style.removeProperty('--accent-green');
+        } else if (stationAccentHex) {
+            document.documentElement.style.setProperty('--accent-green', stationAccentHex);
+        }
+    }
+
+    function applyMotion(motion) {
+        currentMotion = motion === 'reduced' ? 'reduced' : 'full';
+        document.documentElement.setAttribute('data-motion', currentMotion);
+        try {
+            localStorage.setItem(MOTION_KEY, currentMotion);
+        } catch (_) {}
+
+        const motionBtn = document.getElementById('btn-motion-toggle');
+        if (motionBtn) {
+            const reduced = currentMotion === 'reduced';
+            motionBtn.textContent = reduced ? '✨ Motion: Low' : '✨ Motion: Full';
+            motionBtn.setAttribute('aria-pressed', reduced ? 'true' : 'false');
+        }
+    }
+
+    async function loadStationPublicBranding() {
+        try {
+            const res = await fetch('/api/public/theme');
+            if (!res.ok) return;
+            const data = await res.json();
+            if (data && typeof data.venue_name === 'string' && data.venue_name.trim()) {
+                const name = data.venue_name.trim();
+                document.querySelectorAll('[data-venue-brand]').forEach(el => {
+                    el.textContent = name;
+                });
+            }
+            if (data && typeof data.accent_color === 'string' && /^#[0-9a-fA-F]{6}$/.test(data.accent_color)) {
+                stationAccentHex = data.accent_color.toLowerCase();
+                document.documentElement.style.setProperty('--brand-accent', stationAccentHex);
+                if (currentTheme !== 'light') {
+                    document.documentElement.style.setProperty('--accent-green', stationAccentHex);
+                }
+            }
+        } catch (_) {}
     }
 
     window.KlangI18n = {
         t: translate,
         getLang: () => currentLang,
-        setLang: applyLanguage
+        setLang: applyLanguage,
+        getTheme: () => currentTheme,
+        setTheme: applyTheme,
+        cycleTheme: () => {
+            const idx = VALID_THEMES.indexOf(currentTheme);
+            applyTheme(VALID_THEMES[(idx + 1) % VALID_THEMES.length]);
+        },
+        getMotion: () => currentMotion,
+        setMotion: applyMotion
     };
 
     applyTheme(currentTheme);
+    applyMotion(currentMotion);
     applyLanguage(currentLang);
+    loadStationPublicBranding();
 
     const langBtn = document.getElementById('btn-lang-toggle');
     if (langBtn) {
@@ -290,7 +395,21 @@
     const themeBtn = document.getElementById('btn-theme-toggle');
     if (themeBtn) {
         themeBtn.addEventListener('click', () => {
-            applyTheme(currentTheme === 'light' ? 'dark' : 'light');
+            window.KlangI18n.cycleTheme();
+        });
+    }
+
+    const themeSelect = document.getElementById('theme-preset-select');
+    if (themeSelect) {
+        themeSelect.addEventListener('change', () => {
+            applyTheme(themeSelect.value);
+        });
+    }
+
+    const motionBtn = document.getElementById('btn-motion-toggle');
+    if (motionBtn) {
+        motionBtn.addEventListener('click', () => {
+            applyMotion(currentMotion === 'reduced' ? 'full' : 'reduced');
         });
     }
 })();
