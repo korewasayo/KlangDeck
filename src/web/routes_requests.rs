@@ -50,8 +50,8 @@ use crate::database::models::{
 use crate::security::auth::{check_user_link_quota, get_ban_status, LinkQuotaCheck};
 use crate::security::client_ip::get_client_ip;
 use crate::security::file_validator::{
-    extract_mp3_metadata, quarantine_file_from_path, sanitize_metadata_value, save_mp3_from_path,
-    validate_streamed_mp3, StreamingThreatScanner,
+    extract_mp3_metadata, quarantine_file_from_path, safe_audio_temp_suffix,
+    sanitize_metadata_value, save_mp3_from_path, validate_streamed_mp3, StreamingThreatScanner,
 };
 use crate::security::rbac::has_permission;
 use crate::web::app::{peer_ip_from_opt, ApiError, AppEvent, AppState};
@@ -1081,7 +1081,7 @@ async fn upload_request(
             "file" => {
                 filename = field.file_name().unwrap_or("upload.mp3").to_string();
                 let named_tmp = tempfile::Builder::new()
-                    .suffix(".mp3")
+                    .suffix(safe_audio_temp_suffix(&filename))
                     .tempfile()
                     .map_err(|e| ApiError::internal(format!("Failed to create upload temp file: {e}")))?;
                 let (std_file, temp_path) = named_tmp.into_parts();

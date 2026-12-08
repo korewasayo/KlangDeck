@@ -84,7 +84,7 @@
                 </div>
                 <div class="tabs-nav mt-2" role="tablist" aria-label="Request options">
                     <button type="button" class="tab-btn active" role="tab" aria-selected="true" aria-controls="tab-text" data-tab="text" data-i18n="tab_request">Search &amp; Request</button>
-                    <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-upload" data-tab="upload" data-i18n="tab_upload">Upload MP3</button>
+                    <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-upload" data-tab="upload" data-i18n="tab_upload">Upload Audio</button>
                     <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-mine" data-tab="mine" data-i18n="tab_mine">My Requests</button>
                 </div>
             </section>
@@ -133,11 +133,11 @@
                             <input type="text" id="up_dedication" class="form-control" maxlength="160" placeholder="e.g. For the dancefloor!" data-i18n-placeholder="placeholder_dedication">
                         </div>
 
-                        <div class="drop-zone" id="drop-zone" tabindex="0" role="button" aria-label="Choose an MP3 file to upload">
+                        <div class="drop-zone" id="drop-zone" tabindex="0" role="button" aria-label="Choose an audio file to upload">
                             <div class="drop-icon" aria-hidden="true">📁</div>
-                            <p data-i18n="drop_hint_main">Drag &amp; Drop an MP3 file here or click to browse</p>
-                            <p class="drop-hint" data-i18n="drop_hint_size">(Max 50MB)</p>
-                            <input type="file" id="file_input" accept="audio/mpeg,audio/mp3,.mp3">
+                            <p data-i18n="drop_hint_main">Drag &amp; Drop an audio file here or click to browse</p>
+                            <p class="drop-hint" data-i18n="drop_hint_size">MP3, FLAC, WAV, OGG, Opus, M4A, AAC (Max 50MB)</p>
+                            <input type="file" id="file_input" accept="audio/mpeg,audio/mp3,audio/flac,audio/wav,audio/x-wav,audio/ogg,audio/opus,audio/mp4,audio/x-m4a,audio/aac,.mp3,.flac,.wav,.ogg,.opus,.m4a,.aac">
                             <div id="file-name-display" class="file-name-display"></div>
                         </div>
 
