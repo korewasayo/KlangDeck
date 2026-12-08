@@ -2245,6 +2245,8 @@ async fn restore_backup_json(
         "auto_dj_enabled",
         "max_duration_secs",
         "duplicate_window_minutes",
+        "artist_cooldown_minutes",
+        "auto_dj_playlist_id",
         "blocked_keywords",
         "library_max_mb",
         "skip_vote_threshold",
@@ -2290,6 +2292,27 @@ async fn restore_backup_json(
                 .map_err(|_| ApiError::bad_request("Invalid duplicate_window_minutes in backup"))?
                 .clamp(0, 1440)
                 .to_string(),
+            "artist_cooldown_minutes" => value
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| ApiError::bad_request("Invalid artist_cooldown_minutes in backup"))?
+                .clamp(0, 1440)
+                .to_string(),
+            "auto_dj_playlist_id" => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    String::new()
+                } else {
+                    let parsed = trimmed
+                        .parse::<i64>()
+                        .map_err(|_| ApiError::bad_request("Invalid auto_dj_playlist_id in backup"))?;
+                    if parsed > 0 {
+                        parsed.to_string()
+                    } else {
+                        String::new()
+                    }
+                }
+            }
             "library_max_mb" => value
                 .trim()
                 .parse::<i64>()

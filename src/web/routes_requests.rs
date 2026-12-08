@@ -164,12 +164,24 @@ struct ReorderRequestsPayload {
     ids: Vec<i64>,
 }
 
+fn deserialize_optional_nullable_i64<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<i64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<i64>::deserialize(deserializer)?))
+}
+
 #[derive(Deserialize)]
 struct StationRulesPatch {
     auto_approve: Option<bool>,
     auto_dj_enabled: Option<bool>,
     max_duration_secs: Option<i64>,
     duplicate_window_minutes: Option<i64>,
+    artist_cooldown_minutes: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_i64")]
+    auto_dj_playlist_id: Option<Option<i64>>,
     blocked_keywords: Option<Vec<String>>,
     library_max_mb: Option<i64>,
     skip_vote_threshold: Option<i64>,
@@ -2506,6 +2518,30 @@ async fn update_station_rules(
     if let Some(v) = patch.duplicate_window_minutes {
         rules.duplicate_window_minutes = v;
     }
+    if let Some(v) = patch.artist_cooldown_minutes {
+        rules.artist_cooldown_minutes = v;
+    }
+    if let Some(opt_pid) = patch.auto_dj_playlist_id {
+        match opt_pid.filter(|id| *id > 0) {
+            Some(pid) => {
+                let exists: i64 =
+                    sqlx::query_scalar("SELECT COUNT(*) FROM library_playlists WHERE id = ?")
+                        .bind(pid)
+                        .fetch_one(&state.db)
+                        .await
+                        .map_err(|e| ApiError::internal(e.to_string()))?;
+                if exists == 0 {
+                    return Err(ApiError::bad_request(
+                        "Selected Auto-DJ playlist does not exist",
+                    ));
+                }
+                rules.auto_dj_playlist_id = Some(pid);
+            }
+            None => {
+                rules.auto_dj_playlist_id = None;
+            }
+        }
+    }
     if let Some(v) = patch.blocked_keywords {
         rules.blocked_keywords = v;
     }
@@ -2526,11 +2562,13 @@ async fn update_station_rules(
 
     let ip = get_client_ip(peer, &headers);
     let detail = format!(
-        "Updated station rules (auto_approve={}, auto_dj={}, max_dur={}s, dup_win={}m, blocked={})",
+        "Updated station rules (auto_approve={}, auto_dj={}, max_dur={}s, dup_win={}m, artist_cd={}m, playlist={:?}, blocked={})",
         saved.auto_approve,
         saved.auto_dj_enabled,
         saved.max_duration_secs,
         saved.duplicate_window_minutes,
+        saved.artist_cooldown_minutes,
+        saved.auto_dj_playlist_id,
         saved.blocked_keywords.len()
     );
     let _ = add_audit_log(

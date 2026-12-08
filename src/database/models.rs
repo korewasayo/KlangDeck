@@ -336,6 +336,10 @@ pub struct StationRules {
     pub auto_dj_enabled: bool,
     pub max_duration_secs: i64,
     pub duplicate_window_minutes: i64,
+    #[serde(default)]
+    pub artist_cooldown_minutes: i64,
+    #[serde(default)]
+    pub auto_dj_playlist_id: Option<i64>,
     pub blocked_keywords: Vec<String>,
     #[serde(default)]
     pub library_max_mb: i64,
@@ -350,6 +354,8 @@ impl Default for StationRules {
             auto_dj_enabled: false,
             max_duration_secs: 600,
             duplicate_window_minutes: 60,
+            artist_cooldown_minutes: 0,
+            auto_dj_playlist_id: None,
             blocked_keywords: Vec::new(),
             library_max_mb: 0,
             skip_vote_threshold: 0,
@@ -361,6 +367,8 @@ impl StationRules {
     pub fn normalized(mut self) -> Self {
         self.max_duration_secs = self.max_duration_secs.clamp(0, 7200);
         self.duplicate_window_minutes = self.duplicate_window_minutes.clamp(0, 1440);
+        self.artist_cooldown_minutes = self.artist_cooldown_minutes.clamp(0, 1440);
+        self.auto_dj_playlist_id = self.auto_dj_playlist_id.filter(|id| *id > 0);
         self.library_max_mb = self.library_max_mb.clamp(0, 1_048_576);
         self.skip_vote_threshold = self.skip_vote_threshold.clamp(0, 100);
         let mut seen = std::collections::HashSet::new();
@@ -421,6 +429,19 @@ pub async fn load_station_rules(pool: &SqlitePool) -> StationRules {
                     rules.duplicate_window_minutes = n;
                 }
             }
+            "artist_cooldown_minutes" => {
+                if let Ok(n) = v.parse::<i64>() {
+                    rules.artist_cooldown_minutes = n;
+                }
+            }
+            "auto_dj_playlist_id" => {
+                let trimmed = v.trim();
+                if trimmed.is_empty() {
+                    rules.auto_dj_playlist_id = None;
+                } else if let Ok(n) = trimmed.parse::<i64>() {
+                    rules.auto_dj_playlist_id = if n > 0 { Some(n) } else { None };
+                }
+            }
             "blocked_keywords" => {
                 if let Ok(list) = serde_json::from_str::<Vec<String>>(&v) {
                     rules.blocked_keywords = list;
@@ -448,11 +469,19 @@ pub async fn save_station_rules(
 ) -> Result<StationRules, sqlx::Error> {
     let clean = rules.clone().normalized();
     let blocked_json = serde_json::to_string(&clean.blocked_keywords).unwrap_or_else(|_| "[]".to_string());
-    let pairs: [(&str, String); 7] = [
+    let pairs: [(&str, String); 9] = [
         ("auto_approve", if clean.auto_approve { "1" } else { "0" }.to_string()),
         ("auto_dj_enabled", if clean.auto_dj_enabled { "1" } else { "0" }.to_string()),
         ("max_duration_secs", clean.max_duration_secs.to_string()),
         ("duplicate_window_minutes", clean.duplicate_window_minutes.to_string()),
+        ("artist_cooldown_minutes", clean.artist_cooldown_minutes.to_string()),
+        (
+            "auto_dj_playlist_id",
+            clean
+                .auto_dj_playlist_id
+                .map(|id| id.to_string())
+                .unwrap_or_default(),
+        ),
         ("blocked_keywords", blocked_json),
         ("library_max_mb", clean.library_max_mb.to_string()),
         ("skip_vote_threshold", clean.skip_vote_threshold.to_string()),
@@ -852,5 +881,64 @@ mod tests {
         assert!((gain - 1.0).abs() < f64::EPSILON);
         assert_eq!(muted, 0);
         assert!(!updated_at.is_empty());
+    }
+
+    #[tokio::test]
+    async fn migration_0009_creates_automation_tables_and_station_rules_roundtrip() {
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+
+        for table in [
+            "library_playlists",
+            "library_playlist_items",
+            "auto_dj_schedules",
+            "jingle_schedules",
+            "play_history",
+        ] {
+            let exists: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+            )
+            .bind(table)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(exists, 1, "expected table {table} from migration 0009");
+        }
+
+        let saved = save_station_rules(
+            &pool,
+            &StationRules {
+                auto_approve: true,
+                auto_dj_enabled: true,
+                max_duration_secs: 420,
+                duplicate_window_minutes: 45,
+                artist_cooldown_minutes: 25,
+                auto_dj_playlist_id: Some(7),
+                blocked_keywords: vec!["spam".to_string()],
+                library_max_mb: 512,
+                skip_vote_threshold: 3,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved.artist_cooldown_minutes, 25);
+        assert_eq!(saved.auto_dj_playlist_id, Some(7));
+
+        let loaded = load_station_rules(&pool).await;
+        assert_eq!(loaded, saved);
+
+        // Zero or negative playlist ID normalizes cleanly to None
+        let cleared = save_station_rules(
+            &pool,
+            &StationRules {
+                artist_cooldown_minutes: 9999,
+                auto_dj_playlist_id: Some(0),
+                ..loaded
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(cleared.artist_cooldown_minutes, 1440);
+        assert_eq!(cleared.auto_dj_playlist_id, None);
     }
 }
