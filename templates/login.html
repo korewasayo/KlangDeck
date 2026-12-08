@@ -3,17 +3,25 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>VBAN Bridge - Access</title>
+    <title>KlangDeck — Guest Access</title>
+    <meta name="theme-color" content="#0a0a0d">
+    <link rel="manifest" href="/manifest.webmanifest">
+    <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
     <link rel="icon" type="image/x-icon" href="/favicon.ico">
-    <link rel="stylesheet" href="/static/css/style.css?v=12">
+    <link rel="stylesheet" href="/static/css/style.css?v=17">
 </head>
 <body>
+    <div class="auth-toolbar">
+        <button type="button" id="btn-lang-toggle" class="btn btn-secondary btn-sm">EN / DE</button>
+        <button type="button" id="btn-theme-toggle" class="btn btn-secondary btn-sm">🌑 Midnight</button>
+    </div>
+
     <div class="login-wrapper">
         <div class="card login-card">
             <div class="text-center mb-2">
                 <h1 style="font-size: 3rem; margin-bottom: 10px;">🎵</h1>
-                <h2>VBAN Bridge</h2>
-                <p style="color: var(--text-secondary);">Enter your access token or invite code to request music</p>
+                <h2 data-venue-brand>KlangDeck</h2>
+                <p style="color: var(--text-secondary);" data-i18n="login_subtitle">Enter your access token or invite code to request music</p>
             </div>
 
             {% if error %}
@@ -24,16 +32,18 @@
 
             <form action="/login" method="POST">
                 <div class="form-group">
-                    <label for="token">Access Token or Invite Code</label>
-                    <input type="text" id="token" name="token" class="form-control" placeholder="e.g. ABC-123 or ACCESS-42" required autofocus>
+                    <label for="token" data-i18n="login_token_label">Access Token or Invite Code</label>
+                    <input type="text" id="token" name="token" class="form-control" placeholder="e.g. ABC-123 or ACCESS-42" data-i18n-placeholder="login_token_placeholder" required autofocus>
                 </div>
-                <button type="submit" class="btn btn-primary" style="width: 100%;">Enter</button>
+                <button type="submit" class="btn btn-primary" style="width: 100%;" data-i18n="login_enter_btn">Enter</button>
             </form>
 
             <div class="text-center mt-2">
-                <a href="/admin/login" style="font-size: 0.9rem;">Admin? Login here</a>
+                <a href="/admin/login" style="font-size: 0.9rem;" data-i18n="login_admin_link">Admin or DJ? Sign in here</a>
             </div>
         </div>
     </div>
+
+    <script src="/static/js/i18n_theme.js" defer></script>
 </body>
 </html>

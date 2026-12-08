@@ -3,17 +3,25 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>VBAN Bridge - Admin Login</title>
+    <title>KlangDeck — Admin &amp; DJ Login</title>
+    <meta name="theme-color" content="#0a0a0d">
+    <link rel="manifest" href="/manifest.webmanifest">
+    <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
     <link rel="icon" type="image/x-icon" href="/favicon.ico">
-    <link rel="stylesheet" href="/static/css/style.css?v=12">
+    <link rel="stylesheet" href="/static/css/style.css?v=17">
 </head>
 <body>
+    <div class="auth-toolbar">
+        <button type="button" id="btn-lang-toggle" class="btn btn-secondary btn-sm">EN / DE</button>
+        <button type="button" id="btn-theme-toggle" class="btn btn-secondary btn-sm">🌑 Midnight</button>
+    </div>
+
     <div class="login-wrapper">
         <div class="card login-card">
             <div class="text-center mb-2">
                 <h1 style="font-size: 3rem; margin-bottom: 10px;">🛡️</h1>
-                <h2>Admin Control</h2>
-                <p style="color: var(--text-secondary);">Sign in to manage requests and system</p>
+                <h2 data-i18n="admin_login_title">Admin &amp; DJ Control</h2>
+                <p style="color: var(--text-secondary);" data-i18n="admin_login_subtitle">Sign in to manage requests, DJ console, and broadcast settings</p>
             </div>
 
             {% if error %}
@@ -24,24 +32,26 @@
 
             <form action="/admin/login" method="POST">
                 <div class="form-group">
-                    <label for="username">Username</label>
+                    <label for="username" data-i18n="admin_login_user">Username</label>
                     <input type="text" id="username" name="username" class="form-control" value="{{ prefill_username if prefill_username else '' }}" required {% if not needs_totp %}autofocus{% endif %}>
                 </div>
                 <div class="form-group">
-                    <label for="password">Password</label>
+                    <label for="password" data-i18n="admin_login_pass">Password</label>
                     <input type="password" id="password" name="password" class="form-control" required>
                 </div>
                 <div class="form-group">
                     <label for="totp_code">Authenticator Code (2FA{% if needs_totp %} — required{% else %}, if enabled{% endif %})</label>
                     <input type="text" id="totp_code" name="totp_code" class="form-control" inputmode="numeric" pattern="[0-9\s\-]*" maxlength="10" autocomplete="one-time-code" placeholder="6-digit code" {% if needs_totp %}required autofocus{% endif %}>
                 </div>
-                <button type="submit" class="btn btn-primary" style="width: 100%;">Login</button>
+                <button type="submit" class="btn btn-primary" style="width: 100%;" data-i18n="admin_login_btn">Sign In</button>
             </form>
 
             <div class="text-center mt-2">
-                <a href="/login" style="font-size: 0.9rem;">Back to user login</a>
+                <a href="/login" style="font-size: 0.9rem;" data-i18n="admin_login_back">Back to guest access</a>
             </div>
         </div>
     </div>
+
+    <script src="/static/js/i18n_theme.js" defer></script>
 </body>
 </html>

@@ -7,6 +7,15 @@
     const subtitlePreview = document.getElementById('poster-subtitle-preview');
     const printBtn = document.getElementById('btn-print-poster');
     const copyBtn = document.getElementById('btn-copy-poster-url');
+    const posterThemeBtn = document.getElementById('btn-poster-theme');
+    const posterSheet = document.getElementById('poster-sheet');
+
+    if (posterThemeBtn && posterSheet) {
+        posterThemeBtn.addEventListener('click', () => {
+            const isDark = posterSheet.classList.toggle('poster-dark');
+            posterThemeBtn.textContent = isDark ? '☀️ Light Poster' : '🌙 Dark Poster';
+        });
+    }
 
     if (titleInput && titlePreview) {
         titleInput.addEventListener('input', () => {

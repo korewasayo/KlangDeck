@@ -4,8 +4,9 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>KlangDeck — Event QR Poster</title>
+    <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
     <link rel="icon" type="image/x-icon" href="/favicon.ico">
-    <link rel="stylesheet" href="/static/css/style.css?v=13">
+    <link rel="stylesheet" href="/static/css/style.css?v=17">
     <style>
         body {
             padding-bottom: 40px;
@@ -21,6 +22,7 @@
             justify-content: space-between;
         }
         .poster-sheet {
+            --poster-accent: #1db954;
             max-width: 720px;
             margin: 0 auto 32px;
             background: #ffffff;
@@ -29,14 +31,33 @@
             padding: 48px 40px;
             text-align: center;
             box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+            border-top: 8px solid var(--poster-accent);
+        }
+        .poster-sheet.poster-dark {
+            background: #0d1017;
+            color: #f5f7fb;
+        }
+        .poster-sheet.poster-dark .poster-title {
+            color: #ffffff;
+        }
+        .poster-sheet.poster-dark .poster-subtitle,
+        .poster-sheet.poster-dark .poster-steps {
+            color: #b4bccd;
+        }
+        .poster-sheet.poster-dark .poster-url {
+            background: #1b202e;
+            color: #e5e7eb;
+        }
+        .poster-sheet.poster-dark .poster-qr-frame {
+            border-color: var(--poster-accent);
         }
         .poster-brand {
             display: inline-block;
             font-size: 0.9rem;
-            font-weight: 700;
+            font-weight: 800;
             letter-spacing: 0.16em;
             text-transform: uppercase;
-            color: #1db954;
+            color: var(--poster-accent);
             margin-bottom: 12px;
         }
         .poster-title {
@@ -117,6 +138,7 @@
             </div>
         </div>
         <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button type="button" id="btn-poster-theme" class="btn btn-secondary btn-sm">🌙 Dark Poster</button>
             <button type="button" id="btn-print-poster" class="btn btn-primary btn-sm">🖨️ Print</button>
             {% if join_url %}
             <button type="button" id="btn-copy-poster-url" class="btn btn-secondary btn-sm" data-url="{{ join_url }}">📋 Copy Link</button>
@@ -125,8 +147,8 @@
         </div>
     </div>
 
-    <main class="poster-sheet">
-        <div class="poster-brand">KLANGDECK LIVE JUKEBOX</div>
+    <main id="poster-sheet" class="poster-sheet" style="--poster-accent: {{ accent_color if accent_color else '#1db954' }};">
+        <div class="poster-brand">{{ venue_name if venue_name else 'KlangDeck' }} · LIVE JUKEBOX</div>
         <h1 class="poster-title" id="poster-title-preview">{{ poster_title }}</h1>
         <p class="poster-subtitle" id="poster-subtitle-preview">{{ poster_subtitle }}</p>
 
