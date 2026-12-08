@@ -86,13 +86,34 @@ pub fn safe_audio_temp_suffix(filename: &str) -> &'static str {
         .unwrap_or(".audio")
 }
 
+/// Multi-byte structural executable, archive, and script polyglot headers scanned
+/// after byte 128. Intentionally avoids short 2–4 byte sequences (such as bare
+/// `MZ` or `#!`) that appear by pure chance in every real compressed/PCM audio file.
 const DANGEROUS_SIGNATURES: &[&[u8]] = &[
-    b"MZ",
-    b"\x7fELF",
-    b"#!",
-    b"PK\x03\x04",
-    b"\xca\xfe\xba\xbe",
+    b"MZ\x90\x00\x03\x00\x00\x00",
+    b"This program cannot be run in DOS mode",
+    b"\x7fELF\x02\x01\x01\x00",
+    b"\x7fELF\x01\x01\x01\x00",
+    b"\x7fELF\x02\x02\x01\x00",
+    b"#!/bin/sh",
+    b"#!/bin/bash",
+    b"#!/usr/bin/env ",
+    b"PK\x03\x04\x14\x00",
+    b"PK\x03\x04\x0a\x00",
+    b"\xca\xfe\xba\xbe\x00\x00\x00",
 ];
+
+const fn max_threat_sig_len() -> usize {
+    let mut max_len = 0;
+    let mut i = 0;
+    while i < DANGEROUS_SIGNATURES.len() {
+        if DANGEROUS_SIGNATURES[i].len() > max_len {
+            max_len = DANGEROUS_SIGNATURES[i].len();
+        }
+        i += 1;
+    }
+    max_len
+}
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct Mp3Metadata {
@@ -310,7 +331,7 @@ pub fn validate_mime_type_for_format(format: AudioFormat, file_data: &[u8]) -> R
 }
 
 const THREAT_SCAN_START_OFFSET: usize = 128;
-const MAX_THREAT_SIG_LEN: usize = 4;
+const MAX_THREAT_SIG_LEN: usize = max_threat_sig_len();
 
 /// Incremental scanner detecting embedded executable/archive headers after byte 128
 /// across arbitrarily chunked multipart uploads using O(1) memory.
@@ -557,10 +578,18 @@ mod tests {
         assert!(validate_mp3("disguised.mp3", &fake_wav, 1024 * 1024).is_err());
         assert!(validate_mp3("disguised.flac", b"\x89PNG\r\n\x1a\n\x00\x00", 1024 * 1024).is_err());
 
-        // Embedded PE header after byte 128 must be rejected
+        // Embedded Windows PE polyglot header after byte 128 must be rejected
         let mut polyglot = fake_mp3.clone();
-        polyglot[140..142].copy_from_slice(b"MZ");
+        polyglot[140..148].copy_from_slice(b"MZ\x90\x00\x03\x00\x00\x00");
         assert!(validate_mp3("song.mp3", &polyglot, 1024 * 1024).is_err());
+
+        // Random 2-byte `MZ` or `#!` pairs inside legitimate compressed/PCM audio must NOT false-trigger
+        let mut real_audio = b"ID3\x03\x00\x00\x00\x00\x00\x00".to_vec();
+        real_audio.resize(512 * 1024, 0x55);
+        real_audio[140..142].copy_from_slice(b"MZ");
+        real_audio[2048..2050].copy_from_slice(b"#!");
+        real_audio[65536..65540].copy_from_slice(b"MZ#!");
+        assert!(validate_mp3("real_song.mp3", &real_audio, 1024 * 1024).is_ok());
 
         // Non-MP3 header must be rejected for MP3
         assert!(validate_magic_bytes_for_format(AudioFormat::Mp3, b"RIFF\x00\x00\x00\x00WAVE").is_err());
@@ -598,22 +627,28 @@ mod tests {
         // Signature inside the first 128 bytes is ignored (valid ID3/header bytes)
         let mut benign = [0u8; 200];
         benign[0..3].copy_from_slice(b"ID3");
-        benign[10..14].copy_from_slice(b"PK\x03\x04");
+        benign[10..16].copy_from_slice(b"PK\x03\x04\x14\x00");
         let mut s_ok = StreamingThreatScanner::new();
         for b in benign.chunks(1) {
             s_ok.feed(b);
         }
         assert!(s_ok.finish().is_ok());
 
-        // 4-byte ZIP signature split across 1-byte chunks at offset 129 must be caught
-        let mut malicious = [0u8; 200];
-        malicious[0..3].copy_from_slice(b"ID3");
-        malicious[129..133].copy_from_slice(b"PK\x03\x04");
-        let mut s_bad = StreamingThreatScanner::new();
-        for b in malicious.chunks(1) {
-            s_bad.feed(b);
+        // Multi-byte ZIP & shell polyglot signatures split across 1-byte chunks at offset 129 must be caught
+        for sig in [
+            &b"PK\x03\x04\x14\x00"[..],
+            &b"#!/bin/sh"[..],
+            &b"\x7fELF\x02\x01\x01\x00"[..],
+        ] {
+            let mut malicious = [0u8; 200];
+            malicious[0..3].copy_from_slice(b"ID3");
+            malicious[129..129 + sig.len()].copy_from_slice(sig);
+            let mut s_bad = StreamingThreatScanner::new();
+            for b in malicious.chunks(1) {
+                s_bad.feed(b);
+            }
+            assert!(s_bad.finish().is_err(), "expected signature {sig:?} to be rejected");
         }
-        assert!(s_bad.finish().is_err());
     }
 
     #[test]
