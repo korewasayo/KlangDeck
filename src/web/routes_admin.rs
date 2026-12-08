@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use crate::audio::icecast::{load_icecast_config, save_icecast_config};
 use crate::audio::mixer::MixerConfig;
+use crate::database::guest::{DisplayConfig, DISPLAY_SETTINGS_KEY};
 use crate::database::library::enforce_library_disk_quota;
 use crate::database::models::{
     add_audit_log, load_runtime_settings, load_station_rules, save_runtime_settings,
@@ -2297,6 +2298,7 @@ async fn restore_backup_json(
         "rt_silence_detect_enabled",
         "rt_silence_threshold_db",
         "rt_silence_timeout_secs",
+        DISPLAY_SETTINGS_KEY,
     ];
     let mut validated_settings: Vec<(String, String)> = Vec::new();
     for (key, value) in payload.station_settings {
@@ -2464,6 +2466,15 @@ async fn restore_backup_json(
                 .map_err(|_| ApiError::bad_request("Invalid rt_silence_timeout_secs in backup"))?
                 .clamp(5, 120)
                 .to_string(),
+            DISPLAY_SETTINGS_KEY => {
+                let parsed: DisplayConfig = serde_json::from_str(&value)
+                    .map_err(|_| ApiError::bad_request("Invalid display_config JSON in backup"))?;
+                parsed
+                    .validate()
+                    .map_err(|e| ApiError::bad_request(format!("Invalid display_config in backup: {e}")))?;
+                serde_json::to_string(&parsed.normalized())
+                    .map_err(|e| ApiError::internal(e.to_string()))?
+            }
             _ => continue,
         };
         validated_settings.push((key, clean_value));
@@ -2522,6 +2533,7 @@ async fn restore_backup_json(
         let _ = enforce_library_disk_quota(&state.db, restored_rules.library_max_mb).await;
     }
     state.emit_event(AppEvent::RoutesUpdated);
+    state.emit_event(AppEvent::DisplayUpdated);
 
     let ip = get_client_ip(peer, &headers);
     let detail = format!(

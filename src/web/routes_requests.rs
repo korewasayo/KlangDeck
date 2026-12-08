@@ -39,6 +39,10 @@ use crate::database::automation::{
     check_request_cooldowns, get_library_playlist_memberships, mark_request_history_skipped,
     record_request_play_history,
 };
+use crate::database::guest::{
+    get_track_reactions, is_request_favorited_by_user, load_display_config,
+    resolve_public_tv_qr_link, ReactionCounts,
+};
 use crate::database::library::{
     enforce_library_disk_quota, find_library_by_source_url, get_library_usage,
     record_library_play_by_path, register_or_dedup_media, remove_mp3_if_unreferenced,
@@ -356,6 +360,12 @@ struct NowPlayingResponse {
     skip_votes: i64,
     skip_threshold: i64,
     user_voted_skip: bool,
+    reactions: ReactionCounts,
+    user_favorited: bool,
+    dj_live: Option<String>,
+    public_guest_library_browse: bool,
+    venue_name: String,
+    accent_color: String,
 }
 
 #[derive(Serialize, FromRow)]
@@ -363,6 +373,7 @@ struct PublicUpNextItem {
     title: String,
     artist: Option<String>,
     dedication: Option<String>,
+    vote_count: i64,
 }
 
 #[derive(Serialize)]
@@ -376,6 +387,18 @@ struct PublicNowPlayingTrack {
 }
 
 #[derive(Serialize)]
+struct PublicDisplayMeta {
+    venue_name: String,
+    accent_color: String,
+    ticker_text: String,
+    show_qr_on_tv: bool,
+    has_public_qr: bool,
+    show_visualizer: bool,
+    show_reactions_on_tv: bool,
+    show_dj_banner: bool,
+}
+
+#[derive(Serialize)]
 struct PublicNowPlayingResponse {
     is_playing: bool,
     is_paused: bool,
@@ -384,6 +407,9 @@ struct PublicNowPlayingResponse {
     duration: f64,
     track: Option<PublicNowPlayingTrack>,
     up_next: Vec<PublicUpNextItem>,
+    display: PublicDisplayMeta,
+    dj_live: Option<String>,
+    reactions: ReactionCounts,
 }
 
 #[derive(Serialize, FromRow)]
@@ -507,7 +533,7 @@ async fn get_public_now_playing(
                FROM music_requests r
                WHERE r.status = 'approved'
            )
-           SELECT title, artist, dedication
+           SELECT title, artist, dedication, vote_count
            FROM ranked
            ORDER BY
                CASE WHEN queue_position IS NOT NULL THEN 0 ELSE 1 END ASC,
@@ -528,6 +554,33 @@ async fn get_public_now_playing(
     })
     .collect();
 
+    let display_cfg = load_display_config(&state.db).await;
+    let has_public_qr = if display_cfg.show_qr_on_tv {
+        resolve_public_tv_qr_link(&state.db, display_cfg.qr_link_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some()
+    } else {
+        false
+    };
+    let dj_live = if display_cfg.show_dj_banner {
+        state
+            .active_dj
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|u| u.username.clone()))
+    } else {
+        None
+    };
+    let reactions = if let Some(ref t) = track {
+        get_track_reactions(&state.db, t.id)
+            .await
+            .unwrap_or_default()
+    } else {
+        ReactionCounts::default()
+    };
+
     Ok(Json(PublicNowPlayingResponse {
         is_playing: status.is_playing || track.is_some(),
         is_paused: status.is_paused,
@@ -536,6 +589,18 @@ async fn get_public_now_playing(
         duration: status.duration,
         track,
         up_next,
+        display: PublicDisplayMeta {
+            venue_name: display_cfg.venue_name,
+            accent_color: display_cfg.accent_color,
+            ticker_text: display_cfg.ticker_text,
+            show_qr_on_tv: display_cfg.show_qr_on_tv,
+            has_public_qr,
+            show_visualizer: display_cfg.show_visualizer,
+            show_reactions_on_tv: display_cfg.show_reactions_on_tv,
+            show_dj_banner: display_cfg.show_dj_banner,
+        },
+        dj_live,
+        reactions,
     }))
 }
 
@@ -1396,7 +1461,13 @@ async fn sse_events(
                     match recv {
                         Ok(ev) => {
                             if !is_staff
-                                && !matches!(ev, AppEvent::QueueUpdated | AppEvent::PlayerUpdated)
+                                && !matches!(
+                                    ev,
+                                    AppEvent::QueueUpdated
+                                        | AppEvent::PlayerUpdated
+                                        | AppEvent::ReactionPosted
+                                        | AppEvent::DisplayUpdated
+                                )
                             {
                                 continue;
                             }
@@ -1721,7 +1792,8 @@ async fn get_now_playing(
     });
 
     let rules = load_station_rules(&state.db).await;
-    let (skip_votes, user_voted_skip) = if let Some(ref t) = track {
+    let display_cfg = load_display_config(&state.db).await;
+    let (skip_votes, user_voted_skip, reactions, user_favorited) = if let Some(ref t) = track {
         let count: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM skip_votes WHERE request_id = ?")
                 .bind(t.id)
@@ -1736,9 +1808,22 @@ async fn get_now_playing(
         .fetch_one(&state.db)
         .await
         .unwrap_or(0);
-        (count, voted > 0)
+        let rx = get_track_reactions(&state.db, t.id)
+            .await
+            .unwrap_or_default();
+        let fav = is_request_favorited_by_user(&state.db, user.id, t.id).await;
+        (count, voted > 0, rx, fav)
     } else {
-        (0, false)
+        (0, false, ReactionCounts::default(), false)
+    };
+    let dj_live = if display_cfg.show_dj_banner {
+        state
+            .active_dj
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|u| u.username.clone()))
+    } else {
+        None
     };
 
     Ok(Json(NowPlayingResponse {
@@ -1751,6 +1836,12 @@ async fn get_now_playing(
         skip_votes,
         skip_threshold: rules.skip_vote_threshold,
         user_voted_skip,
+        reactions,
+        user_favorited,
+        dj_live,
+        public_guest_library_browse: display_cfg.public_guest_library_browse,
+        venue_name: display_cfg.venue_name,
+        accent_color: display_cfg.accent_color,
     }))
 }
 

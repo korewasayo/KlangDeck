@@ -827,6 +827,7 @@ async fn handle_dj_socket(
         user.username,
         requested_codec.as_str()
     );
+    state.emit_event(crate::web::app::AppEvent::PlayerUpdated);
     spawn_webhook_dispatch(
         state.db.clone(),
         WebhookNotification::DjLive {
@@ -1034,6 +1035,9 @@ async fn handle_dj_socket(
     let (was_owner, promoted) = state
         .dj_coordinator
         .release_live_checked(session_id, &state.active_dj);
+    if was_owner {
+        state.emit_event(crate::web::app::AppEvent::PlayerUpdated);
+    }
     if was_owner && promoted.is_none() {
         state.player.mixer().on_dj_disconnect();
     }

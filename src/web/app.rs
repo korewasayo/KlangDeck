@@ -23,6 +23,7 @@ use crate::audio::icecast::IcecastRelay;
 use crate::audio::live_stream::LiveStreamHub;
 use crate::audio::player::AudioPlayer;
 use crate::config::AppConfig;
+use crate::database::guest::ReactionHub;
 use crate::database::models::{add_audit_log, RuntimeSettings};
 use crate::security::api_keys::{authenticate_api_key, extract_api_key};
 use crate::security::auth::safe_log_field;
@@ -34,7 +35,7 @@ use crate::security::rbac::{
 use crate::security::tokens::get_session_user;
 use crate::vban_engine::VbanEngine;
 use crate::web::{
-    openapi, routes_admin, routes_auth, routes_automation, routes_dj, routes_links,
+    openapi, routes_admin, routes_auth, routes_automation, routes_dj, routes_guest, routes_links,
     routes_requests, routes_soundboard, routes_vban,
 };
 use crate::web::routes_dj::DjCoordinator;
@@ -50,6 +51,8 @@ pub enum AppEvent {
     QueueUpdated,
     PlayerUpdated,
     RoutesUpdated,
+    ReactionPosted,
+    DisplayUpdated,
 }
 
 impl AppEvent {
@@ -58,6 +61,8 @@ impl AppEvent {
             Self::QueueUpdated => "queue_updated",
             Self::PlayerUpdated => "player_updated",
             Self::RoutesUpdated => "routes_updated",
+            Self::ReactionPosted => "reaction_posted",
+            Self::DisplayUpdated => "display_updated",
         }
     }
 }
@@ -90,6 +95,8 @@ pub struct AppState {
     pub queued_downloads: Arc<AtomicUsize>,
     pub advance_lock: Arc<AsyncMutex<()>>,
     pub events: broadcast::Sender<AppEvent>,
+    pub reactions: Arc<ReactionHub>,
+    pub public_sse_clients: Arc<AtomicUsize>,
 }
 
 impl AppState {
@@ -137,6 +144,8 @@ impl AppState {
             queued_downloads: Arc::new(AtomicUsize::new(0)),
             advance_lock: Arc::new(AsyncMutex::new(())),
             events,
+            reactions: Arc::new(ReactionHub::default()),
+            public_sse_clients: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -416,6 +425,7 @@ pub fn create_application(state: Arc<AppState>) -> Router {
         .merge(routes_links::router())
         .merge(routes_vban::router())
         .merge(routes_requests::router())
+        .merge(routes_guest::router())
         .merge(routes_automation::router())
         .merge(routes_soundboard::router())
         .merge(routes_dj::router())
@@ -460,10 +470,13 @@ async fn rate_limit_middleware(
     next: Next,
 ) -> Response {
     let path = req.uri().path();
+    let is_get_meter_telemetry = *req.method() == Method::GET
+        && (path == "/admin/api/audio/meters" || path == "/api/public/meters");
     if path == "/static"
         || path.starts_with("/static/")
         || path == "/favicon.ico"
         || path == "/health"
+        || is_get_meter_telemetry
     {
         return next.run(req).await;
     }

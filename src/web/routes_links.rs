@@ -253,7 +253,7 @@ async fn delete_link(
     Ok(Json(json!({"status": "success"})))
 }
 
-fn build_join_url(state: &AppState, headers: &HeaderMap, token: &str) -> String {
+pub(crate) fn build_join_url(state: &AppState, headers: &HeaderMap, token: &str) -> String {
     if state.config.domain != "localhost" && !state.config.domain.trim().is_empty() {
         format!("https://{}/login?token={token}", state.config.domain.trim())
     } else if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
