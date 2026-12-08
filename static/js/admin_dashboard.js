@@ -197,7 +197,10 @@
             fetchChannels();
             fetchIcecastSettings();
         }
-        if (tabId === 'links') fetchLinks();
+        if (tabId === 'links') {
+            fetchLinks();
+            fetchDisplaySettings();
+        }
         if (tabId === 'invite') fetchInviteCodes();
         if (tabId === 'users') fetchUsers();
         if (tabId === 'bans') fetchBans();
@@ -2319,6 +2322,162 @@
         refreshChannelsBtn.addEventListener('click', fetchChannels);
     }
 
+    // ---- Venue Display & OBS Overlay Manager ----
+    function buildObsOverlayUrl() {
+        const pos = (document.getElementById('obs-pos') || {}).value || 'bottom-left';
+        const layout = (document.getElementById('obs-layout') || {}).value || 'card';
+        const scale = (document.getElementById('obs-scale') || {}).value || '1';
+        const upnext = Boolean((document.getElementById('obs-upnext') || {}).checked);
+        const hideIdle = Boolean((document.getElementById('obs-hide-idle') || {}).checked);
+        const accentHex = ((document.getElementById('disp-accent-hex') || {}).value || '').trim().replace(/^#/, '');
+
+        const qs = new URLSearchParams();
+        if (pos !== 'bottom-left') qs.set('pos', pos);
+        if (layout !== 'card') qs.set('layout', layout);
+        if (scale !== '1') qs.set('scale', scale);
+        if (upnext) qs.set('upnext', '1');
+        if (!hideIdle) qs.set('hide_idle', '0');
+        if (/^[0-9a-fA-F]{6}$/.test(accentHex)) qs.set('accent', accentHex.toLowerCase());
+
+        const queryStr = qs.toString();
+        return `${window.location.origin}/overlay/obs${queryStr ? '?' + queryStr : ''}`;
+    }
+
+    function updateObsBuilderUrl() {
+        const url = buildObsOverlayUrl();
+        const outEl = document.getElementById('obs-url-output');
+        const previewEl = document.getElementById('btn-open-obs-preview');
+        if (outEl) outEl.value = url;
+        if (previewEl) previewEl.href = url;
+    }
+
+    function renderDisplayConfigUI(data) {
+        const cfg = (data && data.config) || {};
+        const setVal = (id, v) => {
+            const el = document.getElementById(id);
+            if (el && v !== undefined && v !== null) el.value = String(v);
+        };
+        const setChk = (id, v) => {
+            const el = document.getElementById(id);
+            if (el) el.checked = Boolean(v);
+        };
+
+        setVal('disp-venue-name', cfg.venue_name || 'KlangDeck');
+        const color = /^#[0-9a-fA-F]{6}$/.test(cfg.accent_color || '') ? cfg.accent_color.toLowerCase() : '#1db954';
+        setVal('disp-accent-color', color);
+        setVal('disp-accent-hex', color);
+        setVal('disp-ticker-text', cfg.ticker_text || '');
+        setChk('disp-show-qr', cfg.show_qr_on_tv !== false);
+        setChk('disp-show-visualizer', cfg.show_visualizer !== false);
+        setChk('disp-show-reactions', cfg.show_reactions_on_tv !== false);
+        setChk('disp-show-dj-banner', cfg.show_dj_banner !== false);
+        setChk('disp-guest-catalog', cfg.public_guest_library_browse !== false);
+
+        const sel = document.getElementById('disp-qr-link-id');
+        if (sel) {
+            const frag = document.createDocumentFragment();
+            const autoOpt = document.createElement('option');
+            autoOpt.value = '';
+            autoOpt.textContent = 'Auto (Latest Active Public Link)';
+            frag.appendChild(autoOpt);
+            const links = Array.isArray(data && data.public_links) ? data.public_links : [];
+            links.forEach((lk) => {
+                const opt = document.createElement('option');
+                opt.value = String(lk.id);
+                opt.textContent = `#${lk.id} · ${lk.purpose} (expires ${lk.expires_at})`;
+                frag.appendChild(opt);
+            });
+            sel.replaceChildren(frag);
+            sel.value = cfg.qr_link_id ? String(cfg.qr_link_id) : '';
+        }
+
+        const badge = document.getElementById('display-qr-status-badge');
+        if (badge) {
+            if (data && data.has_public_qr) {
+                badge.className = 'badge badge-playing';
+                badge.textContent = `TV QR: ACTIVE (#${data.public_qr_link_id})`;
+            } else if (cfg.show_qr_on_tv === false) {
+                badge.className = 'badge badge-played';
+                badge.textContent = 'TV QR: HIDDEN';
+            } else {
+                badge.className = 'badge badge-pending';
+                badge.textContent = 'TV QR: NO PUBLIC LINK';
+            }
+        }
+        updateObsBuilderUrl();
+    }
+
+    async function fetchDisplaySettings() {
+        try {
+            const data = await fetchAPI('/admin/api/display');
+            renderDisplayConfigUI(data);
+        } catch (err) {
+            console.error('Failed to fetch display settings', err);
+        }
+    }
+
+    const dispColorPicker = document.getElementById('disp-accent-color');
+    const dispColorHex = document.getElementById('disp-accent-hex');
+    if (dispColorPicker && dispColorHex) {
+        dispColorPicker.addEventListener('input', () => {
+            dispColorHex.value = dispColorPicker.value.toLowerCase();
+            updateObsBuilderUrl();
+        });
+        dispColorHex.addEventListener('input', () => {
+            const v = dispColorHex.value.trim();
+            if (/^#[0-9a-fA-F]{6}$/.test(v)) {
+                dispColorPicker.value = v.toLowerCase();
+                updateObsBuilderUrl();
+            }
+        });
+    }
+
+    ['obs-pos', 'obs-layout', 'obs-scale', 'obs-upnext', 'obs-hide-idle'].forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) el.addEventListener('change', updateObsBuilderUrl);
+    });
+
+    const btnCopyObsUrl = document.getElementById('btn-copy-obs-url');
+    if (btnCopyObsUrl) {
+        btnCopyObsUrl.addEventListener('click', async () => {
+            const out = document.getElementById('obs-url-output');
+            const val = out ? out.value : buildObsOverlayUrl();
+            try {
+                await navigator.clipboard.writeText(val);
+                showToast('OBS overlay URL copied to clipboard');
+            } catch (_) {
+                showToast(val, 'info');
+            }
+        });
+    }
+
+    const displaySettingsForm = document.getElementById('display-settings-form');
+    if (displaySettingsForm) {
+        displaySettingsForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            try {
+                const rawLinkId = (document.getElementById('disp-qr-link-id') || {}).value || '';
+                const payload = {
+                    venue_name: document.getElementById('disp-venue-name').value.trim(),
+                    accent_color: document.getElementById('disp-accent-hex').value.trim(),
+                    ticker_text: document.getElementById('disp-ticker-text').value.trim(),
+                    show_qr_on_tv: document.getElementById('disp-show-qr').checked,
+                    qr_link_id: rawLinkId ? parseInt(rawLinkId, 10) : null,
+                    show_visualizer: document.getElementById('disp-show-visualizer').checked,
+                    show_reactions_on_tv: document.getElementById('disp-show-reactions').checked,
+                    show_dj_banner: document.getElementById('disp-show-dj-banner').checked,
+                    public_guest_library_browse: document.getElementById('disp-guest-catalog').checked
+                };
+                const saved = await fetchAPI('/admin/api/display', 'PATCH', payload);
+                renderDisplayConfigUI(saved);
+                showToast('Venue display settings saved');
+            } catch (err) {
+                showToast(err.message, 'error');
+            }
+        });
+    }
+    updateObsBuilderUrl();
+
     // ---- Access Links ----
     async function fetchLinks() {
         try {
@@ -2412,6 +2571,7 @@
             await fetchAPI(`/admin/api/links/${encodeURIComponent(id)}`, 'DELETE');
             showToast('Link revoked');
             fetchLinks();
+            fetchDisplaySettings();
         } catch (e) {
             showToast(e.message, 'error');
         }
@@ -2481,6 +2641,7 @@
                 }
                 showToast(`${(res.urls || []).length} links generated`);
                 fetchLinks();
+                fetchDisplaySettings();
             } catch (err) {
                 showToast(err.message, 'error');
             }

@@ -1025,3 +1025,86 @@ select:focus-visible,
     outline: 2px solid var(--accent-blue);
     outline-offset: 2px;
 }
+
+/* ---- Guest Live Reactions, Favorites & Venue Catalog ---- */
+.pill-live-dj {
+    background: rgba(239, 68, 68, 0.18);
+    border: 1px solid rgba(239, 68, 68, 0.55);
+    color: var(--accent-red);
+    font-weight: 700;
+}
+
+.reactions-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 12px;
+}
+
+.reaction-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 11px;
+    border-radius: 999px;
+    border: 1px solid var(--border-color);
+    background: var(--bg-element);
+    color: var(--text-primary);
+    font-size: 0.88rem;
+    font-weight: 600;
+    cursor: pointer;
+    font-variant-numeric: tabular-nums;
+    transition: transform 0.12s ease, border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.reaction-btn:hover {
+    border-color: var(--accent-green);
+    transform: translateY(-1px);
+}
+
+.reaction-btn:active {
+    transform: scale(0.94);
+}
+
+.fav-btn {
+    min-width: 34px;
+    font-size: 1rem;
+    line-height: 1;
+}
+
+.fav-btn.active {
+    color: #ef4444;
+    border-color: rgba(239, 68, 68, 0.55);
+    background: rgba(239, 68, 68, 0.14);
+}
+
+.catalog-toolbar {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.catalog-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.catalog-pill {
+    padding: 5px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--border-color);
+    background: var(--bg-element);
+    color: var(--text-secondary);
+    font-size: 0.84rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.catalog-pill.active,
+.catalog-pill:hover {
+    background: var(--accent-green);
+    border-color: var(--accent-green);
+    color: #09110c;
+}

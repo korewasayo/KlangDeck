@@ -90,6 +90,12 @@
         if (tabId === 'mine') {
             fetchMyRequests();
         }
+        if (tabId === 'catalog') {
+            fetchCatalogPlaylists().then(fetchCatalog);
+        }
+        if (tabId === 'favorites') {
+            fetchFavorites();
+        }
     }
 
     document.querySelectorAll('.tab-btn[data-tab]').forEach(btn => {
@@ -121,6 +127,25 @@
     let npIsLive = false;
     let npTrackId = null;
 
+    const REACTION_KEYS = ['fire', 'heart', 'party', 'clap', 'dance', 'hands'];
+
+    function updateReactionCountsUI(counts) {
+        const src = counts || {};
+        REACTION_KEYS.forEach((key) => {
+            const el = document.getElementById(`rx-count-${key}`);
+            if (el) el.textContent = String(Number(src[key]) || 0);
+        });
+    }
+
+    function updateNowPlayingFavButton(isFav) {
+        const btn = document.getElementById('btn-np-favorite');
+        if (!btn) return;
+        const active = Boolean(isFav);
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+        btn.textContent = active ? '♥' : '♡';
+    }
+
     function renderNowPlayingTime() {
         const timeEl = document.getElementById('np-time');
         const fillEl = document.getElementById('np-progress-fill');
@@ -143,10 +168,21 @@
             const card = document.getElementById('now-playing-card');
             if (!card) return;
 
+            const venueNameEl = document.getElementById('guest-venue-name');
+            if (venueNameEl && data.venue_name) {
+                venueNameEl.textContent = data.venue_name;
+            }
+            const catalogTabBtn = document.getElementById('tab-btn-catalog');
+            if (catalogTabBtn && typeof data.public_guest_library_browse === 'boolean') {
+                catalogTabBtn.style.display = data.public_guest_library_browse ? '' : 'none';
+            }
+
             if (!data.track) {
                 card.style.display = 'none';
                 npIsPlaying = false;
                 npTrackId = null;
+                updateReactionCountsUI(null);
+                updateNowPlayingFavButton(false);
                 return;
             }
 
@@ -156,6 +192,19 @@
             npIsLive = Boolean(data.is_live);
             npElapsed = Number(data.elapsed) || 0;
             npDuration = Number(data.duration) || 0;
+
+            const djPill = document.getElementById('np-dj-pill');
+            if (djPill) {
+                if (data.dj_live) {
+                    djPill.textContent = `🎙️ ON AIR: ${data.dj_live}`;
+                    djPill.style.display = '';
+                } else {
+                    djPill.style.display = 'none';
+                }
+            }
+
+            updateReactionCountsUI(data.reactions);
+            updateNowPlayingFavButton(data.user_favorited);
 
             const pill = document.getElementById('np-status-pill');
             if (pill) {
@@ -207,6 +256,62 @@
         } catch (err) {
             console.error('Failed to fetch now playing', err);
         }
+    }
+
+    const npFavBtn = document.getElementById('btn-np-favorite');
+    if (npFavBtn) {
+        npFavBtn.addEventListener('click', async () => {
+            if (!npTrackId) return;
+            try {
+                const res = await fetch('/api/requests/favorites/toggle', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ request_id: npTrackId })
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                    showToast(data.detail || 'Could not update favorite', 'error');
+                    return;
+                }
+                updateNowPlayingFavButton(data.favorited);
+                showToast(
+                    data.favorited
+                        ? t('toast_fav_added', 'Saved to Favorites!')
+                        : t('toast_fav_removed', 'Removed from Favorites.'),
+                    'info'
+                );
+                const favPane = document.getElementById('tab-favorites');
+                if (favPane && favPane.classList.contains('active')) {
+                    fetchFavorites();
+                }
+            } catch (_) {
+                showToast(t('network_error', 'Network error occurred'), 'error');
+            }
+        });
+    }
+
+    const reactionsBar = document.getElementById('np-reactions-bar');
+    if (reactionsBar) {
+        reactionsBar.addEventListener('click', async (e) => {
+            const btn = e.target.closest('[data-react]');
+            if (!btn) return;
+            const reaction = btn.dataset.react;
+            try {
+                const res = await fetch('/api/requests/now-playing/react', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ reaction })
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                    showToast(data.detail || 'Could not send reaction', 'error');
+                    return;
+                }
+                updateReactionCountsUI(data.counts);
+            } catch (_) {
+                showToast(t('network_error', 'Network error occurred'), 'error');
+            }
+        });
     }
 
     const voteSkipBtn = document.getElementById('btn-vote-skip');
@@ -797,6 +902,324 @@
         refreshMineBtn.addEventListener('click', fetchMyRequests);
     }
 
+    // ---- Browse Venue Catalog Panel ----
+    let selectedCatalogPlaylistId = null;
+
+    async function fetchCatalogPlaylists() {
+        const wrap = document.getElementById('catalog-playlists');
+        if (!wrap) return;
+        try {
+            const res = await fetch('/api/requests/catalog/playlists');
+            if (!res.ok) {
+                wrap.replaceChildren();
+                return;
+            }
+            const data = await res.json();
+            const playlists = Array.isArray(data.playlists) ? data.playlists : [];
+            const frag = document.createDocumentFragment();
+
+            const allBtn = document.createElement('button');
+            allBtn.type = 'button';
+            allBtn.className = `catalog-pill${selectedCatalogPlaylistId === null ? ' active' : ''}`;
+            allBtn.dataset.catalogPlaylist = '';
+            allBtn.textContent = t('catalog_all_playlists', 'All Tracks');
+            frag.appendChild(allBtn);
+
+            playlists.forEach((pl) => {
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = `catalog-pill${selectedCatalogPlaylistId === pl.id ? ' active' : ''}`;
+                btn.dataset.catalogPlaylist = String(pl.id);
+                btn.textContent = `${pl.name} (${pl.track_count})`;
+                frag.appendChild(btn);
+            });
+            wrap.replaceChildren(frag);
+        } catch (_) {}
+    }
+
+    async function fetchCatalog() {
+        const listEl = document.getElementById('catalog-list');
+        if (!listEl) return;
+        const searchEl = document.getElementById('catalog-search');
+        const q = searchEl ? searchEl.value.trim() : '';
+        const qs = new URLSearchParams();
+        if (q) qs.set('q', q);
+        if (selectedCatalogPlaylistId !== null) qs.set('playlist_id', String(selectedCatalogPlaylistId));
+        qs.set('limit', '40');
+
+        try {
+            const res = await fetch(`/api/requests/catalog?${qs.toString()}`);
+            if (res.status === 403) {
+                const msg = document.createElement('p');
+                msg.className = 'queue-empty';
+                msg.textContent = t('catalog_disabled', 'Venue catalog browsing is currently disabled.');
+                listEl.replaceChildren(msg);
+                return;
+            }
+            if (!res.ok) return;
+            const data = await res.json();
+            const items = Array.isArray(data.items) ? data.items : [];
+            if (items.length === 0) {
+                const empty = document.createElement('p');
+                empty.className = 'queue-empty';
+                empty.textContent = t('catalog_empty', 'No matching tracks in the venue catalog.');
+                listEl.replaceChildren(empty);
+                return;
+            }
+
+            const frag = document.createDocumentFragment();
+            items.forEach((item) => {
+                const row = document.createElement('div');
+                row.className = 'queue-item';
+
+                row.appendChild(buildThumbEl(item.thumbnail_url, 'queue-thumb'));
+
+                const details = document.createElement('div');
+                details.className = 'queue-details';
+                const titleEl = document.createElement('div');
+                titleEl.className = 'queue-title';
+                titleEl.textContent = item.title || 'Unknown Title';
+                const artistEl = document.createElement('div');
+                artistEl.className = 'queue-artist';
+                const dur = item.duration_seconds > 0 ? ` · ${formatDuration(item.duration_seconds)}` : '';
+                const plays = item.play_count > 0 ? ` · ${item.play_count}×` : '';
+                artistEl.textContent = `${item.artist || 'Unknown Artist'}${dur}${plays}`;
+                details.append(titleEl, artistEl);
+
+                const meta = document.createElement('div');
+                meta.className = 'queue-meta';
+
+                const favBtn = document.createElement('button');
+                favBtn.type = 'button';
+                favBtn.className = `btn btn-secondary btn-sm fav-btn${item.is_favorite ? ' active' : ''}`;
+                favBtn.dataset.catalogFavId = String(item.id);
+                favBtn.setAttribute('aria-pressed', item.is_favorite ? 'true' : 'false');
+                favBtn.textContent = item.is_favorite ? '♥' : '♡';
+                meta.appendChild(favBtn);
+
+                if (item.in_queue) {
+                    const queuedBadge = document.createElement('span');
+                    queuedBadge.className = 'badge badge-approved';
+                    queuedBadge.textContent = t('catalog_in_queue', 'In Queue');
+                    meta.appendChild(queuedBadge);
+                } else {
+                    const reqBtn = document.createElement('button');
+                    reqBtn.type = 'button';
+                    reqBtn.className = 'btn btn-primary btn-sm';
+                    reqBtn.dataset.catalogReqId = String(item.id);
+                    reqBtn.textContent = t('btn_quick_request', 'Request');
+                    meta.appendChild(reqBtn);
+                }
+
+                row.append(details, meta);
+                frag.appendChild(row);
+            });
+            listEl.replaceChildren(frag);
+        } catch (err) {
+            console.error('Failed to load catalog', err);
+        }
+    }
+
+    async function requestCatalogTrack(mediaId) {
+        const dedEl = document.getElementById('catalog-dedication');
+        const dedication = dedEl ? dedEl.value.trim() : '';
+        try {
+            const res = await fetch(`/api/requests/catalog/${encodeURIComponent(mediaId)}/request`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ dedication })
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                showToast(data.detail || t('toast_submit_failed', 'Failed to submit request'), 'error');
+                return;
+            }
+            showToast(t('toast_submitted', 'Request submitted successfully!'));
+            if (dedEl) dedEl.value = '';
+            fetchQueue();
+            fetchCatalog();
+        } catch (_) {
+            showToast(t('network_error', 'Network error occurred'), 'error');
+        }
+    }
+
+    const catalogPlaylistsEl = document.getElementById('catalog-playlists');
+    if (catalogPlaylistsEl) {
+        catalogPlaylistsEl.addEventListener('click', (e) => {
+            const pill = e.target.closest('[data-catalog-playlist]');
+            if (!pill) return;
+            const raw = pill.dataset.catalogPlaylist;
+            selectedCatalogPlaylistId = raw ? parseInt(raw, 10) : null;
+            catalogPlaylistsEl.querySelectorAll('.catalog-pill').forEach(p => p.classList.remove('active'));
+            pill.classList.add('active');
+            fetchCatalog();
+        });
+    }
+
+    const catalogSearchBtn = document.getElementById('btn-catalog-search');
+    const catalogSearchInput = document.getElementById('catalog-search');
+    if (catalogSearchBtn) {
+        catalogSearchBtn.addEventListener('click', fetchCatalog);
+    }
+    if (catalogSearchInput) {
+        let catalogSearchTimer = null;
+        catalogSearchInput.addEventListener('input', () => {
+            clearTimeout(catalogSearchTimer);
+            catalogSearchTimer = setTimeout(fetchCatalog, 260);
+        });
+        catalogSearchInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                e.preventDefault();
+                clearTimeout(catalogSearchTimer);
+                fetchCatalog();
+            }
+        });
+    }
+
+    const catalogListEl = document.getElementById('catalog-list');
+    if (catalogListEl) {
+        catalogListEl.addEventListener('click', async (e) => {
+            const reqBtn = e.target.closest('[data-catalog-req-id]');
+            if (reqBtn) {
+                reqBtn.disabled = true;
+                await requestCatalogTrack(reqBtn.dataset.catalogReqId);
+                reqBtn.disabled = false;
+                return;
+            }
+            const favBtn = e.target.closest('[data-catalog-fav-id]');
+            if (favBtn) {
+                const libId = parseInt(favBtn.dataset.catalogFavId, 10);
+                try {
+                    const res = await fetch('/api/requests/favorites/toggle', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ media_library_id: libId })
+                    });
+                    const data = await res.json().catch(() => ({}));
+                    if (!res.ok) {
+                        showToast(data.detail || 'Could not update favorite', 'error');
+                        return;
+                    }
+                    favBtn.classList.toggle('active', Boolean(data.favorited));
+                    favBtn.setAttribute('aria-pressed', data.favorited ? 'true' : 'false');
+                    favBtn.textContent = data.favorited ? '♥' : '♡';
+                    showToast(
+                        data.favorited
+                            ? t('toast_fav_added', 'Saved to Favorites!')
+                            : t('toast_fav_removed', 'Removed from Favorites.'),
+                        'info'
+                    );
+                } catch (_) {
+                    showToast(t('network_error', 'Network error occurred'), 'error');
+                }
+            }
+        });
+    }
+
+    // ---- Guest Favorites Panel ----
+    async function fetchFavorites() {
+        const listEl = document.getElementById('favorites-list');
+        if (!listEl) return;
+        try {
+            const res = await fetch('/api/requests/favorites');
+            if (!res.ok) return;
+            const data = await res.json();
+            const items = Array.isArray(data.items) ? data.items : [];
+            if (items.length === 0) {
+                const empty = document.createElement('p');
+                empty.className = 'queue-empty';
+                empty.textContent = t('favorites_empty', 'Tap ♡ on any song to save it to your favorites.');
+                listEl.replaceChildren(empty);
+                return;
+            }
+
+            const frag = document.createDocumentFragment();
+            items.forEach((item) => {
+                const row = document.createElement('div');
+                row.className = 'queue-item';
+
+                row.appendChild(buildThumbEl(item.thumbnail_url, 'queue-thumb'));
+
+                const details = document.createElement('div');
+                details.className = 'queue-details';
+                const titleEl = document.createElement('div');
+                titleEl.className = 'queue-title';
+                titleEl.textContent = item.title || 'Unknown Title';
+                const artistEl = document.createElement('div');
+                artistEl.className = 'queue-artist';
+                artistEl.textContent = item.artist || 'Unknown Artist';
+                details.append(titleEl, artistEl);
+
+                const meta = document.createElement('div');
+                meta.className = 'queue-meta';
+
+                const reqBtn = document.createElement('button');
+                reqBtn.type = 'button';
+                reqBtn.className = 'btn btn-primary btn-sm';
+                reqBtn.textContent = t('btn_quick_request', 'Request');
+                if (item.can_instant_request && item.media_library_id) {
+                    reqBtn.dataset.favInstantId = String(item.media_library_id);
+                } else {
+                    reqBtn.dataset.favQuery = item.source_url || `${item.title} ${item.artist}`.trim();
+                    reqBtn.dataset.favArtist = item.artist || '';
+                }
+                meta.appendChild(reqBtn);
+
+                const delBtn = document.createElement('button');
+                delBtn.type = 'button';
+                delBtn.className = 'btn btn-danger btn-sm';
+                delBtn.dataset.favDeleteId = String(item.id);
+                delBtn.textContent = t('btn_remove', 'Remove');
+                meta.appendChild(delBtn);
+
+                row.append(details, meta);
+                frag.appendChild(row);
+            });
+            listEl.replaceChildren(frag);
+        } catch (err) {
+            console.error('Failed to load favorites', err);
+        }
+    }
+
+    const favoritesListEl = document.getElementById('favorites-list');
+    if (favoritesListEl) {
+        favoritesListEl.addEventListener('click', async (e) => {
+            const instBtn = e.target.closest('[data-fav-instant-id]');
+            if (instBtn) {
+                instBtn.disabled = true;
+                await requestCatalogTrack(instBtn.dataset.favInstantId);
+                instBtn.disabled = false;
+                return;
+            }
+            const qBtn = e.target.closest('[data-fav-query]');
+            if (qBtn) {
+                await submitTextTrack(qBtn.dataset.favQuery || '', qBtn.dataset.favArtist || '', '');
+                return;
+            }
+            const delBtn = e.target.closest('[data-fav-delete-id]');
+            if (delBtn) {
+                try {
+                    const res = await fetch(
+                        `/api/requests/favorites/${encodeURIComponent(delBtn.dataset.favDeleteId)}`,
+                        { method: 'DELETE' }
+                    );
+                    if (res.ok) {
+                        showToast(t('toast_fav_removed', 'Removed from Favorites.'), 'info');
+                        fetchFavorites();
+                        fetchNowPlaying();
+                    }
+                } catch (_) {
+                    showToast(t('network_error', 'Network error occurred'), 'error');
+                }
+            }
+        });
+    }
+
+    const refreshFavoritesBtn = document.getElementById('btn-refresh-favorites');
+    if (refreshFavoritesBtn) {
+        refreshFavoritesBtn.addEventListener('click', fetchFavorites);
+    }
+
     // ---- Opt-in HTTP Listen-Along Stream ----
     const listenToggleBtn = document.getElementById('btn-listen-along');
     const listenBar = document.getElementById('listen-along-bar');
@@ -881,6 +1304,12 @@
             }
         });
         eventSource.addEventListener('player_updated', () => {
+            fetchNowPlaying();
+        });
+        eventSource.addEventListener('reaction_posted', () => {
+            fetchNowPlaying();
+        });
+        eventSource.addEventListener('display_updated', () => {
             fetchNowPlaying();
         });
     }

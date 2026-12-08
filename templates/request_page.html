@@ -8,7 +8,7 @@
     <link rel="manifest" href="/static/manifest.webmanifest">
     <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
     <link rel="icon" type="image/x-icon" href="/favicon.ico">
-    <link rel="stylesheet" href="/static/css/style.css?v=15">
+    <link rel="stylesheet" href="/static/css/style.css?v=16">
 </head>
 <body>
     <a href="#main-content" class="skip-link" data-i18n="skip_to_main">Skip to main content</a>
@@ -17,7 +17,7 @@
             <div class="brand-wrap">
                 <div class="brand-mark" aria-hidden="true">K</div>
                 <div>
-                    <div class="brand-title">KlangDeck</div>
+                    <div class="brand-title" id="guest-venue-name">KlangDeck</div>
                     <div class="brand-subtitle" data-i18n="subtitle">Music Requests</div>
                 </div>
             </div>
@@ -61,8 +61,12 @@
                     <div class="np-art" id="np-art" aria-hidden="true"></div>
                     <div class="np-info">
                         <div class="np-top-row">
-                            <span class="pill" id="np-status-pill" data-i18n="now_playing">Now Playing</span>
-                            <div style="display:flex; align-items:center; gap:8px;">
+                            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                                <span class="pill" id="np-status-pill" data-i18n="now_playing">Now Playing</span>
+                                <span class="pill pill-live-dj" id="np-dj-pill" style="display:none;">🎙️ ON AIR</span>
+                            </div>
+                            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                                <button type="button" id="btn-np-favorite" class="btn btn-secondary btn-sm fav-btn" aria-pressed="false" title="Save to Favorites">♡</button>
                                 <button type="button" id="btn-vote-skip" class="btn btn-secondary btn-sm" style="display:none;">⏭️ Skip (0/0)</button>
                                 <span class="np-time" id="np-time">0:00 / 0:00</span>
                             </div>
@@ -72,6 +76,14 @@
                         <p class="np-dedication" id="np-dedication" style="display:none;"></p>
                         <div class="np-progress-track" aria-hidden="true">
                             <div class="np-progress-fill" id="np-progress-fill"></div>
+                        </div>
+                        <div class="reactions-bar" id="np-reactions-bar" aria-label="Live crowd reactions">
+                            <button type="button" class="reaction-btn" data-react="fire" aria-label="React Fire">🔥 <span id="rx-count-fire">0</span></button>
+                            <button type="button" class="reaction-btn" data-react="heart" aria-label="React Heart">❤️ <span id="rx-count-heart">0</span></button>
+                            <button type="button" class="reaction-btn" data-react="party" aria-label="React Party">🎉 <span id="rx-count-party">0</span></button>
+                            <button type="button" class="reaction-btn" data-react="clap" aria-label="React Clap">👏 <span id="rx-count-clap">0</span></button>
+                            <button type="button" class="reaction-btn" data-react="dance" aria-label="React Dance">💃 <span id="rx-count-dance">0</span></button>
+                            <button type="button" class="reaction-btn" data-react="hands" aria-label="React Hands Up">🙌 <span id="rx-count-hands">0</span></button>
                         </div>
                     </div>
                 </div>
@@ -84,8 +96,10 @@
                 </div>
                 <div class="tabs-nav mt-2" role="tablist" aria-label="Request options">
                     <button type="button" class="tab-btn active" role="tab" aria-selected="true" aria-controls="tab-text" data-tab="text" data-i18n="tab_request">Search &amp; Request</button>
+                    <button type="button" id="tab-btn-catalog" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-catalog" data-tab="catalog" data-i18n="tab_catalog">Browse Catalog</button>
                     <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-upload" data-tab="upload" data-i18n="tab_upload">Upload Audio</button>
                     <button type="button" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-mine" data-tab="mine" data-i18n="tab_mine">My Requests</button>
+                    <button type="button" id="tab-btn-favorites" class="tab-btn" role="tab" aria-selected="false" aria-controls="tab-favorites" data-tab="favorites" data-i18n="tab_favorites">Favorites</button>
                 </div>
             </section>
 
@@ -145,6 +159,21 @@
                     </form>
                 </div>
 
+                <!-- Browse Venue Catalog Panel -->
+                <div id="tab-catalog" class="tab-pane" role="tabpanel">
+                    <div class="catalog-toolbar">
+                        <div class="search-input-row">
+                            <input type="text" id="catalog-search" class="form-control" placeholder="Filter venue library by title or artist..." data-i18n-placeholder="catalog_search_placeholder">
+                            <button type="button" id="btn-catalog-search" class="btn btn-secondary" data-i18n="btn_search">🔍 Search</button>
+                        </div>
+                        <input type="text" id="catalog-dedication" class="form-control" maxlength="160" placeholder="Optional dedication attached to catalog requests..." data-i18n-placeholder="label_catalog_dedication">
+                        <div class="catalog-pills" id="catalog-playlists" aria-label="Catalog playlists"></div>
+                    </div>
+                    <div class="queue-list mt-2" id="catalog-list">
+                        <div class="queue-empty" data-i18n="loading_catalog">Loading venue catalog...</div>
+                    </div>
+                </div>
+
                 <!-- My Requests Panel -->
                 <div id="tab-mine" class="tab-pane" role="tabpanel">
                     <div class="queue-header">
@@ -153,6 +182,17 @@
                     </div>
                     <div class="queue-list mt-2" id="my-requests-list">
                         <div class="queue-empty" data-i18n="loading_mine">Loading your requests...</div>
+                    </div>
+                </div>
+
+                <!-- Guest Favorites Panel -->
+                <div id="tab-favorites" class="tab-pane" role="tabpanel">
+                    <div class="queue-header">
+                        <h3 style="margin-bottom:0;" data-i18n="favorites_heading">Saved Favorites</h3>
+                        <button type="button" id="btn-refresh-favorites" class="btn btn-secondary btn-sm" data-i18n="btn_refresh">Refresh</button>
+                    </div>
+                    <div class="queue-list mt-2" id="favorites-list">
+                        <div class="queue-empty" data-i18n="loading_favorites">Loading your favorites...</div>
                     </div>
                 </div>
             </section>

@@ -915,6 +915,89 @@
                     </tbody>
                 </table>
             </div>
+
+            <!-- Venue Display, TV QR & OBS Overlay Manager -->
+            <div class="card" style="background-color: var(--bg-element); margin-top: 20px;">
+                <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:10px;">
+                    <h4 style="margin:0;">📺 Venue Display &amp; Guest Experience</h4>
+                    <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+                        <span id="display-qr-status-badge" class="badge badge-played">TV QR: CHECKING</span>
+                        <a href="/now-playing" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-sm">📺 Open TV Display</a>
+                        <a href="/admin/poster" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-sm">🖨️ QR Poster</a>
+                    </div>
+                </div>
+                <form id="display-settings-form" style="display:flex; flex-direction:column; gap:10px;">
+                    <div class="flex-row" style="align-items: flex-end; flex-wrap: wrap; gap: 12px;">
+                        <div class="form-group" style="margin-bottom:0; flex:1; min-width:180px;">
+                            <label for="disp-venue-name">Venue / Event Name</label>
+                            <input type="text" id="disp-venue-name" class="form-control" maxlength="64" value="KlangDeck">
+                        </div>
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label for="disp-accent-color">Accent Color</label>
+                            <div style="display:flex; gap:6px; align-items:center;">
+                                <input type="color" id="disp-accent-color" value="#1db954" style="width:42px; height:36px; padding:2px; border-radius:6px; border:1px solid var(--border-color); background:var(--bg-main);">
+                                <input type="text" id="disp-accent-hex" class="form-control" value="#1db954" maxlength="7" style="width:94px; font-family:monospace;">
+                            </div>
+                        </div>
+                        <div class="form-group" style="margin-bottom:0; flex:1; min-width:200px;">
+                            <label for="disp-qr-link-id">TV QR Public Access Link</label>
+                            <select id="disp-qr-link-id" class="form-control">
+                                <option value="">Auto (Latest Active Public Link)</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label for="disp-ticker-text">TV Announcement / Ticker Banner (Optional)</label>
+                        <input type="text" id="disp-ticker-text" class="form-control" maxlength="200" placeholder="e.g. Welcome to Friday Night Live! Scan the QR code to add your song.">
+                    </div>
+                    <div class="flex-row" style="align-items: center; flex-wrap: wrap; gap: 14px;">
+                        <label><input type="checkbox" id="disp-show-qr" checked> Show QR on TV</label>
+                        <label><input type="checkbox" id="disp-show-visualizer" checked> Audio Visualizer</label>
+                        <label><input type="checkbox" id="disp-show-reactions" checked> Live Guest Reactions</label>
+                        <label><input type="checkbox" id="disp-show-dj-banner" checked> Live DJ ON AIR Banner</label>
+                        <label><input type="checkbox" id="disp-guest-catalog" checked> Guest Catalog Browsing</label>
+                        <button type="submit" class="btn btn-primary btn-sm" style="margin-left:auto;">💾 Save Display Settings</button>
+                    </div>
+                </form>
+
+                <hr style="border:none; border-top:1px solid var(--border-color); margin:16px 0 12px;">
+                <h5 style="margin:0 0 8px;">🎥 OBS Browser Source URL Builder</h5>
+                <div class="flex-row" style="align-items: flex-end; flex-wrap: wrap; gap: 10px; margin-bottom:10px;">
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label for="obs-pos">Corner</label>
+                        <select id="obs-pos" class="form-control" style="width:140px;">
+                            <option value="bottom-left" selected>Bottom Left</option>
+                            <option value="bottom-right">Bottom Right</option>
+                            <option value="top-left">Top Left</option>
+                            <option value="top-right">Top Right</option>
+                        </select>
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label for="obs-layout">Layout</label>
+                        <select id="obs-layout" class="form-control" style="width:120px;">
+                            <option value="card" selected>Card</option>
+                            <option value="compact">Compact</option>
+                            <option value="bar">Full Bar</option>
+                        </select>
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label for="obs-scale">Scale</label>
+                        <select id="obs-scale" class="form-control" style="width:92px;">
+                            <option value="0.75">0.75×</option>
+                            <option value="1" selected>1.0×</option>
+                            <option value="1.25">1.25×</option>
+                            <option value="1.5">1.5×</option>
+                        </select>
+                    </div>
+                    <label style="margin-bottom:6px;"><input type="checkbox" id="obs-upnext" checked> Show Up Next</label>
+                    <label style="margin-bottom:6px;"><input type="checkbox" id="obs-hide-idle" checked> Hide When Idle</label>
+                </div>
+                <div class="flex-row" style="align-items: center; gap: 8px; flex-wrap: wrap;">
+                    <input type="text" id="obs-url-output" class="form-control" readonly style="flex:1; min-width:240px; font-family:monospace; font-size:0.86rem;">
+                    <button type="button" id="btn-copy-obs-url" class="btn btn-secondary btn-sm">📋 Copy OBS URL</button>
+                    <a id="btn-open-obs-preview" href="/overlay/obs" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-sm">↗ Preview</a>
+                </div>
+            </div>
         </div>
 
         <!-- Invite Codes Tab -->
