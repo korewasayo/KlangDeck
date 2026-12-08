@@ -556,6 +556,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/dj", get(dj_page))
         .route("/api/dj/status", get(dj_status))
         .route("/api/dj/handover", post(dj_handover))
+        .route("/api/dj/talkover", post(dj_talkover))
         .merge(ws_router)
 }
 
@@ -623,6 +624,9 @@ async fn dj_status(
         "stream_name": state.runtime_settings_snapshot().dj_stream_name,
         "queue": snap.queue,
         "queue_len": snap.queue.len(),
+        "talkover_active": state.player.mixer().manual_talkover(),
+        "listeners": state.live_stream.listener_count(),
+        "icecast_state": state.icecast.status().state,
     })))
 }
 
@@ -668,9 +672,48 @@ async fn dj_handover(
     )
     .await;
 
+    state.player.mixer().set_manual_talkover(false);
+    state.emit_event(crate::web::app::AppEvent::PlayerUpdated);
+
     Ok(Json(json!({
         "status": "success",
         "promoted_username": promoted,
+    })))
+}
+
+#[derive(Deserialize, Default)]
+struct DjTalkoverPayload {
+    active: Option<bool>,
+}
+
+async fn dj_talkover(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    payload: Option<Json<DjTalkoverPayload>>,
+) -> Result<Json<Value>, ApiError> {
+    let user = state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "live_mic")
+        .await?;
+
+    let snap = state.dj_coordinator.snapshot();
+    let is_admin = has_permission(&user.role, "manage_users");
+    if let Some(live_uid) = snap.live_user_id {
+        if live_uid != user.id && !is_admin {
+            return Err(ApiError::forbidden(
+                "Only the currently live DJ or an administrator can toggle Talkover while a DJ is on air.",
+            ));
+        }
+    }
+
+    let next_state = match payload.and_then(|Json(p)| p.active) {
+        Some(v) => v,
+        None => !state.player.mixer().manual_talkover(),
+    };
+    let active = state.player.mixer().set_manual_talkover(next_state);
+    Ok(Json(json!({
+        "status": "success",
+        "talkover_active": active,
     })))
 }
 
@@ -961,21 +1004,48 @@ async fn handle_dj_socket(
                 match msg_res {
                     Ok(Message::Text(text)) => {
                         if let Ok(ctrl) = serde_json::from_str::<Value>(&text) {
-                            if ctrl.get("type").and_then(|v| v.as_str()) == Some("pass_mic") {
-                                let target = ctrl.get("target_user_id").and_then(|v| v.as_i64());
-                                if state
-                                    .dj_coordinator
-                                    .handover_for_session(session_id, target, &state.active_dj)
-                                    .is_ok()
-                                {
-                                    let _ = socket
-                                        .send(Message::Close(Some(CloseFrame {
-                                            code: 1000,
-                                            reason: "Mic passed to next DJ".into(),
-                                        })))
-                                        .await;
-                                    break;
+                            match ctrl.get("type").and_then(|v| v.as_str()) {
+                                Some("pass_mic") => {
+                                    let target = ctrl.get("target_user_id").and_then(|v| v.as_i64());
+                                    if state
+                                        .dj_coordinator
+                                        .handover_for_session(session_id, target, &state.active_dj)
+                                        .is_ok()
+                                    {
+                                        state.player.mixer().set_manual_talkover(false);
+                                        state.emit_event(crate::web::app::AppEvent::PlayerUpdated);
+                                        let _ = socket
+                                            .send(Message::Close(Some(CloseFrame {
+                                                code: 1000,
+                                                reason: "Mic passed to next DJ".into(),
+                                            })))
+                                            .await;
+                                        break;
+                                    }
                                 }
+                                Some("talkover") => {
+                                    let snap = state.dj_coordinator.snapshot();
+                                    if snap.live_user_id == Some(user.id) {
+                                        let next = ctrl
+                                            .get("active")
+                                            .and_then(|v| v.as_bool())
+                                            .unwrap_or_else(|| {
+                                                !state.player.mixer().manual_talkover()
+                                            });
+                                        let active =
+                                            state.player.mixer().set_manual_talkover(next);
+                                        let _ = socket
+                                            .send(Message::Text(
+                                                json!({
+                                                    "type": "talkover_state",
+                                                    "active": active,
+                                                })
+                                                .to_string(),
+                                            ))
+                                            .await;
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -1396,5 +1466,184 @@ mod tests {
         assert!(args.contains(&"webm".to_string()));
         assert!(args.contains(&"pcm_s16le".to_string()));
         assert!(args.contains(&"48000".to_string()));
+    }
+
+    #[tokio::test]
+    async fn dj_talkover_endpoint_enforces_rbac_live_ownership_and_updates_mixer() {
+        use crate::audio::player::AudioPlayer;
+        use crate::config::AppConfig;
+        use crate::database::db::connect_in_memory;
+        use crate::database::models::{init_db, seed_super_admin};
+        use crate::security::tokens::generate_session_token;
+        use crate::vban_engine::VbanEngine;
+        use crate::web::app::create_application;
+        use axum::http::Method;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::load();
+        cfg.static_dir = dir.path().join("static");
+        cfg.templates_dir = dir.path().join("templates");
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+        seed_super_admin(&pool, "admin", "hash").await.unwrap();
+
+        let admin_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let admin_tok = generate_session_token(&pool, admin_id, "unknown", 30)
+            .await
+            .unwrap();
+
+        let mod1_id = sqlx::query(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('dj_mod1', 'h', 'moderator', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        let mod1_tok = generate_session_token(&pool, mod1_id, "unknown", 30)
+            .await
+            .unwrap();
+
+        let mod2_id = sqlx::query(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('dj_mod2', 'h', 'moderator', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        let mod2_tok = generate_session_token(&pool, mod2_id, "unknown", 30)
+            .await
+            .unwrap();
+
+        let guest_id = sqlx::query(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('guest1', 'h', 'guest', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        let guest_tok = generate_session_token(&pool, guest_id, "unknown", 30)
+            .await
+            .unwrap();
+
+        let vban = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        let player = AudioPlayer::new(
+            Arc::clone(&vban),
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            6980,
+            vec![],
+        );
+        let state = Arc::new(AppState::new(cfg, pool, vban, player));
+        let app = create_application(Arc::clone(&state));
+
+        // Guest cannot toggle talkover
+        let guest_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/dj/talkover")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={guest_tok}"))
+                    .body(Body::from(json!({ "active": true }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(guest_res.status(), StatusCode::FORBIDDEN);
+
+        // When dj_mod1 is live on air, dj_mod1 can enable talkover, dj_mod2 is forbidden, admin can override
+        let dj1 = AuthenticatedUser {
+            id: mod1_id,
+            username: "dj_mod1".to_string(),
+            role: "moderator".to_string(),
+            source_link_id: None,
+            is_api_key: false,
+        };
+        let _ = state.dj_coordinator.join(dj1, &state.active_dj);
+
+        let mod1_on = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/dj/talkover")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={mod1_tok}"))
+                    .body(Body::from(json!({ "active": true }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mod1_on.status(), StatusCode::OK);
+        assert!(state.player.mixer().manual_talkover());
+
+        let mod2_hijack = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/dj/talkover")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={mod2_tok}"))
+                    .body(Body::from(json!({ "active": false }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mod2_hijack.status(), StatusCode::FORBIDDEN);
+        assert!(state.player.mixer().manual_talkover());
+
+        let admin_off = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/dj/talkover")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={admin_tok}"))
+                    .body(Body::from(json!({ "active": false }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admin_off.status(), StatusCode::OK);
+        assert!(!state.player.mixer().manual_talkover());
+
+        // /api/dj/status includes talkover_active, listeners, and icecast_state
+        let status_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/dj/status")
+                    .header(header::COOKIE, format!("session_token={mod1_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status_res.status(), StatusCode::OK);
+        let st_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(status_res.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(st_json["talkover_active"], false);
+        assert_eq!(st_json["listeners"], 0);
+        assert_eq!(st_json["icecast_state"], "disabled");
     }
 }

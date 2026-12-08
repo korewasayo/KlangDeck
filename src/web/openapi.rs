@@ -192,7 +192,7 @@ const ENDPOINTS: &[EndpointSpec] = &[
         path: "/api/dj/status",
         method: "get",
         tag: "DJ",
-        summary: "Active live DJ and FIFO handover queue snapshot",
+        summary: "Active live DJ, FIFO handover queue, talkover state, listener count, and Icecast status",
         secured: true,
     },
     EndpointSpec {
@@ -200,6 +200,13 @@ const ENDPOINTS: &[EndpointSpec] = &[
         method: "post",
         tag: "DJ",
         summary: "Pass live mic to the next queued DJ or specified target user",
+        secured: true,
+    },
+    EndpointSpec {
+        path: "/api/dj/talkover",
+        method: "post",
+        tag: "DJ",
+        summary: "Latch, release, or toggle manual DJ Talkover (smooth background music ducking)",
         secured: true,
     },
     EndpointSpec {

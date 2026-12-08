@@ -429,14 +429,12 @@ impl AudioMixer {
     }
 
     /// Latch or release manual DJ Talkover (smoothly ducks background music even before speech).
-    #[allow(dead_code)]
     pub fn set_manual_talkover(&self, active: bool) -> bool {
         let mut guard = self.inner.lock().expect("mixer lock poisoned");
         guard.manual_talkover = active;
         guard.manual_talkover
     }
 
-    #[allow(dead_code)]
     pub fn manual_talkover(&self) -> bool {
         self.inner
             .lock()
