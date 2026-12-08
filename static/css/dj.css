@@ -532,3 +532,209 @@
         flex-wrap: wrap;
     }
 }
+
+/* Interactive seekable deck progress bar */
+.dj-deck-seekable {
+    cursor: pointer;
+    height: 10px;
+    transition: transform 0.12s ease;
+}
+
+.dj-deck-seekable:hover {
+    transform: scaleY(1.22);
+}
+
+/* Program Cue Monitor row */
+.dj-program-cue-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border-color);
+}
+
+/* Up Next / Pending Queue Switcher & Quick Moderation */
+.dj-queue-tabs {
+    display: flex;
+    gap: 6px;
+    margin-bottom: 10px;
+}
+
+.dj-qtab {
+    flex: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: 7px;
+    border: 1px solid var(--border-color);
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 0.78rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    cursor: pointer;
+}
+
+.dj-qtab.active {
+    background: var(--accent-green);
+    border-color: var(--accent-green);
+    color: #09110c;
+}
+
+.dj-pending-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--accent-red);
+    color: #ffffff;
+    font-size: 0.72rem;
+    font-weight: 800;
+}
+
+.dj-upnext-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+}
+
+.dj-mini-btn {
+    padding: 2px 7px;
+    font-size: 0.76rem;
+    border-radius: 5px;
+    border: 1px solid var(--border-color);
+    background: var(--bg-main);
+    color: var(--text-primary);
+    cursor: pointer;
+}
+
+.dj-mini-btn:hover {
+    border-color: var(--accent-green);
+}
+
+.dj-mini-btn-danger:hover {
+    border-color: var(--accent-red);
+    color: var(--accent-red);
+}
+
+/* Studio Vocal Channel Strip (EQ Preset + Noise Gate) */
+.dj-channel-strip {
+    display: grid;
+    grid-template-columns: minmax(150px, 0.9fr) minmax(180px, 1.1fr);
+    gap: 12px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--bg-element);
+    border: 1px solid var(--border-color);
+    margin-bottom: 14px;
+}
+
+.dj-strip-item,
+.dj-strip-gate {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.dj-gate-led {
+    font-size: 0.7rem;
+    font-weight: 800;
+    letter-spacing: 0.08em;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(163, 169, 184, 0.14);
+    color: var(--text-secondary);
+}
+
+.dj-gate-led.open {
+    background: rgba(29, 185, 84, 0.18);
+    color: var(--accent-green);
+}
+
+.dj-gate-led.closed {
+    background: rgba(241, 91, 91, 0.18);
+    color: var(--accent-red);
+}
+
+/* Soundboard Gain & TV Announcement Push */
+.dj-sfx-vol-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 10px;
+}
+
+.dj-announce-form {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    margin-top: 8px;
+}
+
+.dj-announce-form input {
+    flex: 1;
+}
+
+/* Custom Hotkey Remapper */
+.dj-hotkey-config {
+    margin-top: 12px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border-color);
+}
+
+.dj-hotkey-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    font-size: 0.8rem;
+    color: var(--text-secondary);
+}
+
+.dj-hotkey-grid label {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    margin: 0;
+}
+
+.dj-key-input {
+    width: 34px !important;
+    padding: 3px 4px !important;
+    text-align: center;
+    text-transform: uppercase;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-weight: 700;
+    font-size: 0.84rem !important;
+}
+
+/* Compact Mode Toggle */
+body.dj-compact .dj-visualizer-wrap,
+body.dj-compact .dj-meta-strip,
+body.dj-compact .dj-helper-hint {
+    display: none;
+}
+
+body.dj-compact .dj-card {
+    padding: 12px 14px;
+}
+
+body.dj-compact .dj-deck-art {
+    width: 52px;
+    height: 52px;
+    min-width: 52px;
+}
+
+@media (max-width: 600px) {
+    .dj-channel-strip {
+        grid-template-columns: 1fr;
+    }
+}

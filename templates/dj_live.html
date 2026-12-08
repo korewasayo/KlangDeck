@@ -8,7 +8,7 @@
     <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
     <link rel="icon" type="image/x-icon" href="/favicon.ico">
     <link rel="stylesheet" href="/static/css/style.css?v=16">
-    <link rel="stylesheet" href="/static/css/dj.css?v=2">
+    <link rel="stylesheet" href="/static/css/dj.css?v=3">
 </head>
 <body data-sample-rate="{{ sample_rate }}">
     <a href="#dj-main" class="skip-link" data-i18n="skip_to_main">Skip to main content</a>
@@ -27,6 +27,7 @@
                 <span class="pill dj-pill-off" id="dj-icecast-pill" style="display:none;">📡 Relay</span>
                 <a href="/admin/dashboard" class="btn btn-secondary btn-sm" data-i18n="admin_page">Admin Page</a>
                 <a href="/now-playing" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-sm">📺 TV</a>
+                <button type="button" id="btn-dj-compact" class="btn btn-secondary btn-sm" aria-pressed="false" data-i18n="dj_compact_btn">📐 Compact</button>
                 <button type="button" id="btn-lang-toggle" class="btn btn-secondary btn-sm">EN / DE</button>
                 <button type="button" id="btn-theme-toggle" class="btn btn-secondary btn-sm">☀️ Light</button>
                 <span class="user-badge">{{ user.username }} · {{ user.role }}</span>
@@ -64,7 +65,7 @@
                         </div>
 
                         <div class="dj-deck-progress-wrap">
-                            <div class="dj-deck-progress-track">
+                            <div class="dj-deck-progress-track dj-deck-seekable" id="dj-deck-progress-track" role="slider" tabindex="0" aria-label="Seek playback position" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" title="Click to seek">
                                 <div class="dj-deck-progress-fill" id="dj-deck-fill"></div>
                             </div>
                             <div class="dj-deck-times">
@@ -76,18 +77,35 @@
                         <div class="dj-deck-transport">
                             <button type="button" id="btn-dj-pause" class="btn btn-secondary btn-sm">⏯️ Pause</button>
                             <button type="button" id="btn-dj-next" class="btn btn-primary btn-sm">⏭️ Next Track</button>
+                            <button type="button" id="btn-dj-loop" class="btn btn-secondary btn-sm" aria-pressed="false" title="Toggle loop on active track">🔁 Loop</button>
                             <div class="dj-deck-vol-wrap">
                                 <label for="dj-music-volume" class="dj-meter-label" style="min-width:auto;">🔊 Music</label>
                                 <input type="range" id="dj-music-volume" min="0" max="100" value="80" class="dj-slider">
                                 <span class="dj-meter-db" id="dj-music-volume-val">80%</span>
                             </div>
                         </div>
+
+                        <div class="dj-program-cue-row">
+                            <button type="button" id="btn-dj-program-cue" class="btn btn-secondary btn-sm" aria-pressed="false" data-i18n="dj_program_cue">🎧 Program Cue</button>
+                            <input type="range" id="dj-program-vol" min="0" max="100" value="70" class="dj-slider" disabled>
+                            <span class="dj-meter-db" id="dj-program-vol-val">Off</span>
+                            <audio id="dj-program-audio" preload="none"></audio>
+                        </div>
                     </div>
 
                     <div class="dj-upnext-panel">
-                        <div class="dj-info-label" style="margin-bottom:8px;" data-i18n="dj_up_next">Up Next</div>
+                        <div class="dj-queue-tabs">
+                            <button type="button" id="btn-dj-tab-upnext" class="dj-qtab active" data-i18n="dj_up_next">Up Next</button>
+                            <button type="button" id="btn-dj-tab-pending" class="dj-qtab">
+                                <span data-i18n="dj_pending_tab">Pending</span>
+                                <span id="dj-pending-count" class="dj-pending-badge" style="display:none;">0</span>
+                            </button>
+                        </div>
                         <div class="dj-upnext-list" id="dj-upnext-list">
                             <div class="dj-upnext-empty">No upcoming approved tracks.</div>
+                        </div>
+                        <div class="dj-upnext-list" id="dj-pending-list" style="display:none;">
+                            <div class="dj-upnext-empty">No pending guest requests.</div>
                         </div>
                     </div>
                 </div>
@@ -143,6 +161,31 @@
                         <label class="dj-fx-chip dj-fx-ptt"><input type="checkbox" id="chk-ptt-mode"> Push-to-Talk [Space]</label>
                     </div>
 
+                    <!-- Studio Vocal EQ Preset & Noise Gate -->
+                    <div class="dj-channel-strip">
+                        <div class="dj-strip-item">
+                            <label for="voice-eq-preset" class="dj-info-label" data-i18n="dj_voice_eq_label">Voice EQ Preset</label>
+                            <select id="voice-eq-preset" class="form-control" style="padding:4px 8px; font-size:0.84rem;">
+                                <option value="flat">Flat / Natural</option>
+                                <option value="warm" selected>Broadcast Warmth</option>
+                                <option value="crisp">Crisp Podcast</option>
+                                <option value="radio">FM Radio Punch</option>
+                            </select>
+                        </div>
+                        <div class="dj-strip-gate">
+                            <div style="display:flex; align-items:center; justify-content:space-between; gap:8px;">
+                                <label class="dj-info-label" style="display:flex; align-items:center; gap:6px; cursor:pointer;">
+                                    <input type="checkbox" id="chk-voice-gate"> <span data-i18n="dj_noise_gate">Noise Gate</span>
+                                </label>
+                                <span id="voice-gate-led" class="dj-gate-led" title="Noise Gate Status">BYPASS</span>
+                            </div>
+                            <div style="display:flex; align-items:center; gap:8px; margin-top:4px;">
+                                <input type="range" id="voice-gate-threshold" min="-60" max="-20" step="1" value="-45" class="dj-slider" disabled>
+                                <span class="dj-meter-db" id="voice-gate-val">-45 dB</span>
+                            </div>
+                        </div>
+                    </div>
+
                     <!-- Visualizer -->
                     <div class="dj-visualizer-wrap">
                         <canvas id="visualizer" width="800" height="120"></canvas>
@@ -195,11 +238,11 @@
                         <button id="btn-go-live" class="btn dj-btn-live" type="button">
                             🎙️ Go Live
                         </button>
-                        <button id="btn-mic-mute" class="btn btn-secondary" type="button" title="Toggle mic cough mute (M)">
-                            🔇 Mute <kbd class="dj-kbd">M</kbd>
+                        <button id="btn-mic-mute" class="btn btn-secondary" type="button" title="Toggle mic cough mute">
+                            🔇 Mute <kbd class="dj-kbd" id="kbd-mute">M</kbd>
                         </button>
-                        <button id="btn-talkover" class="btn btn-secondary" type="button" title="Latch/release background music ducking (T)">
-                            🗣️ Talkover <kbd class="dj-kbd">T</kbd>
+                        <button id="btn-talkover" class="btn btn-secondary" type="button" title="Latch/release background music ducking">
+                            🗣️ Talkover <kbd class="dj-kbd" id="kbd-talkover">T</kbd>
                         </button>
                         <button id="btn-pass-mic" class="btn btn-warning" type="button" style="display:none;">
                             🤝 Pass Mic
@@ -228,6 +271,11 @@
                         <p class="dj-helper-hint" data-i18n="dj_soundboard_hint">
                             Click a pad or press keys 1–9 to fire clips live over the broadcast.
                         </p>
+                        <div class="dj-sfx-vol-row">
+                            <label for="dj-sfx-gain" class="dj-meter-label" style="min-width:auto;" data-i18n="dj_sfx_vol">SFX Vol</label>
+                            <input type="range" id="dj-sfx-gain" min="10" max="150" step="5" value="100" class="dj-slider">
+                            <span class="dj-meter-db" id="dj-sfx-gain-val">100%</span>
+                        </div>
                         <div id="dj-soundboard-pads" class="dj-soundboard-grid">
                             <span style="color:var(--text-secondary); font-size:0.9rem;">Loading soundboard...</span>
                         </div>
@@ -235,13 +283,32 @@
 
                     <section class="card dj-card">
                         <div class="card-header">
+                            <h3 style="margin:0;" data-i18n="dj_tv_announce_heading">📺 Live TV Banner</h3>
+                            <button id="btn-dj-announce-clear" class="btn btn-secondary btn-sm" type="button" data-i18n="dj_clear_btn">Clear</button>
+                        </div>
+                        <form id="dj-announce-form" class="dj-announce-form">
+                            <input type="text" id="dj-announce-input" class="form-control" maxlength="200" placeholder="Push live announcement to venue TV ticker..." data-i18n-placeholder="dj_tv_announce_placeholder">
+                            <button type="submit" class="btn btn-primary btn-sm" data-i18n="dj_push_btn">Push</button>
+                        </form>
+                    </section>
+
+                    <section class="card dj-card">
+                        <div class="card-header">
                             <h3 style="margin:0;" data-i18n="dj_notes_heading">📝 On-Air Cue Notes</h3>
                             <button id="btn-dj-clear-notes" class="btn btn-secondary btn-sm" type="button">Clear</button>
                         </div>
-                        <textarea id="dj-notes" class="form-control dj-notes-box" rows="5" placeholder="Shoutouts, announcements, station IDs, or setlist cues (saved locally in this browser)..."></textarea>
+                        <textarea id="dj-notes" class="form-control dj-notes-box" rows="4" placeholder="Shoutouts, announcements, station IDs, or setlist cues (saved locally in this browser)..."></textarea>
+                        <div class="dj-hotkey-config">
+                            <div class="dj-info-label" style="margin-bottom:6px;" data-i18n="dj_custom_hotkeys">Custom Hotkeys</div>
+                            <div class="dj-hotkey-grid">
+                                <label>Mute <input type="text" id="dj-hotkey-mute" class="form-control dj-key-input" maxlength="1" value="m"></label>
+                                <label>Talkover <input type="text" id="dj-hotkey-talkover" class="form-control dj-key-input" maxlength="1" value="t"></label>
+                                <label>Pause <input type="text" id="dj-hotkey-pause" class="form-control dj-key-input" maxlength="1" value="p"></label>
+                                <label>Next <input type="text" id="dj-hotkey-next" class="form-control dj-key-input" maxlength="1" value="n"></label>
+                                <button type="button" id="btn-dj-reset-hotkeys" class="btn btn-secondary btn-sm">Reset</button>
+                            </div>
+                        </div>
                         <div class="dj-hotkey-legend">
-                            <span><kbd class="dj-kbd">M</kbd> Mic Mute</span>
-                            <span><kbd class="dj-kbd">T</kbd> Talkover Duck</span>
                             <span><kbd class="dj-kbd">Space</kbd> Push-to-Talk</span>
                             <span><kbd class="dj-kbd">1</kbd>–<kbd class="dj-kbd">9</kbd> SFX Pads</span>
                             <span><kbd class="dj-kbd">0</kbd> / <kbd class="dj-kbd">Esc</kbd> Stop SFX</span>
