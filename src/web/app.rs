@@ -19,6 +19,7 @@ use tokio::sync::{broadcast, Mutex as AsyncMutex, Semaphore};
 use tower_http::services::{ServeDir, ServeFile};
 use tracing::{error, warn};
 
+use crate::audio::icecast::IcecastRelay;
 use crate::audio::live_stream::LiveStreamHub;
 use crate::audio::player::AudioPlayer;
 use crate::config::AppConfig;
@@ -80,6 +81,7 @@ pub struct AppState {
     pub vban: Arc<VbanEngine>,
     pub player: AudioPlayer,
     pub live_stream: Arc<LiveStreamHub>,
+    pub icecast: Arc<IcecastRelay>,
     pub rate_limiter: Arc<RateLimiter>,
     pub templates: Arc<Environment<'static>>,
     pub active_dj: Arc<Mutex<Option<AuthenticatedUser>>>,
@@ -111,6 +113,10 @@ impl AppState {
             config.ffmpeg_path.clone(),
             player.clone(),
         ));
+        let icecast = Arc::new(IcecastRelay::new(
+            config.ffmpeg_path.clone(),
+            player.clone(),
+        ));
         let runtime_settings = Arc::new(std::sync::RwLock::new(
             RuntimeSettings::from_app_config(&config),
         ));
@@ -122,6 +128,7 @@ impl AppState {
             vban,
             player,
             live_stream,
+            icecast,
             rate_limiter,
             templates: Arc::new(env),
             active_dj: Arc::new(Mutex::new(None)),

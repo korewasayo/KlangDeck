@@ -151,6 +151,11 @@ async fn main() -> anyhow::Result<()> {
     app_state
         .rate_limiter
         .set_max_requests(rt_settings.max_requests_per_minute);
+    let icecast_cfg = audio::icecast::load_icecast_config(&db_pool).await;
+    if icecast_cfg.enabled {
+        app_state.icecast.apply_config(icecast_cfg);
+    }
+    let icecast_for_shutdown = Arc::clone(&app_state.icecast);
     let station_handle = audio::station::spawn_station_task(
         db_pool.clone(),
         player.clone(),
@@ -176,6 +181,7 @@ async fn main() -> anyhow::Result<()> {
 
     cleanup_handle.abort();
     station_handle.abort();
+    icecast_for_shutdown.stop();
     player.stop();
     tunnel::stop_tunnel();
     db_pool.close().await;

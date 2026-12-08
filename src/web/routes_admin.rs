@@ -18,6 +18,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::audio::icecast::{load_icecast_config, save_icecast_config};
 use crate::audio::mixer::MixerConfig;
 use crate::database::library::enforce_library_disk_quota;
 use crate::database::models::{
@@ -95,6 +96,11 @@ pub fn router() -> Router<Arc<AppState>> {
         )
         .route("/admin/api/backup", get(export_backup_json))
         .route("/admin/api/backup/restore", post(restore_backup_json))
+        .route(
+            "/admin/api/icecast",
+            get(get_icecast_settings).patch(update_icecast_settings),
+        )
+        .route("/admin/api/icecast/reconnect", post(reconnect_icecast_relay))
         .route("/admin/api/system/update-ytdlp", post(update_ytdlp_binary))
         .route(
             "/admin/api/api-keys",
@@ -2143,8 +2149,11 @@ async fn export_backup_json(
 
     let mut settings_map = std::collections::HashMap::new();
     for (k, v) in rows {
-        // Exclude secret webhook tokens and internal one-time migration markers
-        if k == "webhooks_config" || k == "vban_routes_migrated_from_json" {
+        // Exclude secret webhook/Icecast credentials and internal one-time migration markers
+        if k == "webhooks_config"
+            || k == "icecast_config"
+            || k == "vban_routes_migrated_from_json"
+        {
             continue;
         }
         settings_map.insert(k, v);
@@ -2470,7 +2479,7 @@ async fn restore_backup_json(
 
     // Prune stale non-protected settings absent from the restored snapshot
     sqlx::query(
-        "DELETE FROM station_settings WHERE key NOT IN ('webhooks_config', 'vban_routes_migrated_from_json')",
+        "DELETE FROM station_settings WHERE key NOT IN ('webhooks_config', 'icecast_config', 'vban_routes_migrated_from_json')",
     )
     .execute(&mut *tx)
     .await
@@ -2535,6 +2544,159 @@ async fn restore_backup_json(
         "status": "restored",
         "settings_restored": restored_settings,
         "routes_restored": route_count,
+    })))
+}
+
+#[derive(Deserialize)]
+struct IcecastSettingsPatch {
+    enabled: Option<bool>,
+    host: Option<String>,
+    port: Option<u16>,
+    mount: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
+    clear_password: Option<bool>,
+    format: Option<String>,
+    bitrate_kbps: Option<u16>,
+    stream_name: Option<String>,
+    stream_description: Option<String>,
+    stream_genre: Option<String>,
+    public: Option<bool>,
+}
+
+async fn get_icecast_settings(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .require_permission(&headers, peer_ip_from_opt(connect_info), "view_dashboard")
+        .await?;
+    let cfg = load_icecast_config(&state.db).await;
+    Ok(Json(json!({
+        "config": cfg.to_public(),
+        "status": state.icecast.status(),
+    })))
+}
+
+async fn update_icecast_settings(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Json(patch): Json<IcecastSettingsPatch>,
+) -> Result<Json<Value>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let user = state
+        .require_permission(&headers, peer, "manage_users")
+        .await?;
+
+    let mut cfg = load_icecast_config(&state.db).await;
+    if let Some(v) = patch.enabled {
+        cfg.enabled = v;
+    }
+    if let Some(v) = patch.host {
+        cfg.host = v;
+    }
+    if let Some(v) = patch.port {
+        cfg.port = v;
+    }
+    if let Some(v) = patch.mount {
+        cfg.mount = v;
+    }
+    if let Some(v) = patch.username {
+        cfg.username = v;
+    }
+    if patch.clear_password.unwrap_or(false) {
+        cfg.password.clear();
+    } else if let Some(pw) = patch.password {
+        if !pw.is_empty() {
+            cfg.password = pw;
+        }
+    }
+    if let Some(v) = patch.format {
+        cfg.format = v;
+    }
+    if let Some(v) = patch.bitrate_kbps {
+        cfg.bitrate_kbps = v;
+    }
+    if let Some(v) = patch.stream_name {
+        cfg.stream_name = v;
+    }
+    if let Some(v) = patch.stream_description {
+        cfg.stream_description = v;
+    }
+    if let Some(v) = patch.stream_genre {
+        cfg.stream_genre = v;
+    }
+    if let Some(v) = patch.public {
+        cfg.public = v;
+    }
+
+    let validated = cfg
+        .validate_and_normalize()
+        .map_err(ApiError::bad_request)?;
+    save_icecast_config(&state.db, &validated)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    state.icecast.apply_config(validated.clone());
+
+    let ip = get_client_ip(peer, &headers);
+    let detail = format!(
+        "Updated Icecast relay (enabled={}, host={}, port={}, mount={}, format={} {}k)",
+        validated.enabled,
+        validated.host,
+        validated.port,
+        validated.mount,
+        validated.format,
+        validated.bitrate_kbps
+    );
+    let _ = add_audit_log(
+        &state.db,
+        Some(user.id),
+        "update_icecast_settings",
+        Some(&detail),
+        Some(&ip),
+        Some("administration"),
+        Some("PATCH"),
+        Some("/admin/api/icecast"),
+        None,
+    )
+    .await;
+
+    Ok(Json(json!({
+        "config": validated.to_public(),
+        "status": state.icecast.status(),
+    })))
+}
+
+async fn reconnect_icecast_relay(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let user = state
+        .require_permission(&headers, peer, "manage_users")
+        .await?;
+
+    state.icecast.reconnect().map_err(ApiError::bad_request)?;
+    let ip = get_client_ip(peer, &headers);
+    let _ = add_audit_log(
+        &state.db,
+        Some(user.id),
+        "reconnect_icecast_relay",
+        Some("Triggered Icecast relay reconnect"),
+        Some(&ip),
+        Some("administration"),
+        Some("POST"),
+        Some("/admin/api/icecast/reconnect"),
+        None,
+    )
+    .await;
+
+    Ok(Json(json!({
+        "status": "reconnecting",
+        "relay": state.icecast.status(),
     })))
 }
 
@@ -4036,5 +4198,138 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(used_count, 0);
+    }
+
+    #[tokio::test]
+    async fn icecast_relay_admin_api_enforces_rbac_redacts_secrets_and_preserves_password() {
+        let (app, pool, admin_token, _dir) = build_admin_test_app().await;
+
+        let mod_id: i64 = sqlx::query_scalar(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('ice_mod', 'h', 'moderator', 1) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let mod_token = generate_session_token(&pool, mod_id, "unknown", 30)
+            .await
+            .unwrap();
+
+        // Moderator can read status (view_dashboard) but cannot mutate (manage_users)
+        let mod_get = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/api/icecast")
+                    .header(header::COOKIE, format!("session_token={mod_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mod_get.status(), StatusCode::OK);
+
+        let mod_patch = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/admin/api/icecast")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={mod_token}"))
+                    .body(Body::from(r#"{"host":"radio.example.com"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mod_patch.status(), StatusCode::FORBIDDEN);
+
+        // Admin saves disabled config with password -> password redacted in response & backup
+        let save_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/admin/api/icecast")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::from(
+                        r#"{"enabled":false,"host":"radio.example.com","port":8000,"mount":"/live.mp3","password":"super-secret-icecast-pw","format":"ogg","bitrate_kbps":128}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save_res.status(), StatusCode::OK);
+        let save_bytes = axum::body::to_bytes(save_res.into_body(), 8192).await.unwrap();
+        let save_text = String::from_utf8_lossy(&save_bytes);
+        assert!(!save_text.contains("super-secret-icecast-pw"));
+        let save_json: Value = serde_json::from_slice(&save_bytes).unwrap();
+        assert_eq!(save_json["config"]["password_configured"], true);
+        assert_eq!(save_json["config"]["format"], "ogg");
+        assert_eq!(save_json["status"]["state"], "disabled");
+
+        // Subsequent partial PATCH omitting password preserves the existing password
+        let patch2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/admin/api/icecast")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::from(r#"{"stream_name":"Venue Live"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patch2.status(), StatusCode::OK);
+        let stored = load_icecast_config(&pool).await;
+        assert_eq!(stored.password, "super-secret-icecast-pw");
+        assert_eq!(stored.stream_name, "Venue Live");
+
+        // Exported backup JSON must never leak icecast_config / password
+        let bak_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/api/backup")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bak_res.status(), StatusCode::OK);
+        let bak_text = String::from_utf8(
+            axum::body::to_bytes(bak_res.into_body(), 64 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!bak_text.contains("super-secret-icecast-pw"));
+        assert!(!bak_text.contains("icecast_config"));
+
+        // Reconnect while disabled returns 400
+        let recon_res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/admin/api/icecast/reconnect")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recon_res.status(), StatusCode::BAD_REQUEST);
     }
 }
