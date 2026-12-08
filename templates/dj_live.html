@@ -3,160 +3,258 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>DJ Live Mic — VBAN Bridge</title>
+    <title>KlangDeck — Broadcast DJ Console</title>
+    <meta name="theme-color" content="#0a0a0d">
+    <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
     <link rel="icon" type="image/x-icon" href="/favicon.ico">
-    <link rel="stylesheet" href="/static/css/style.css">
-    <link rel="stylesheet" href="/static/css/dj.css">
+    <link rel="stylesheet" href="/static/css/style.css?v=16">
+    <link rel="stylesheet" href="/static/css/dj.css?v=2">
 </head>
 <body data-sample-rate="{{ sample_rate }}">
+    <a href="#dj-main" class="skip-link" data-i18n="skip_to_main">Skip to main content</a>
     <div class="page-shell">
         <!-- Top bar -->
         <header class="topbar">
             <div class="brand-wrap">
-                <div class="brand-mark">🎤</div>
+                <div class="brand-mark" aria-hidden="true">🎛️</div>
                 <div>
-                    <div class="brand-title">DJ Live</div>
-                    <div class="brand-subtitle">Stream your mic to VR speakers</div>
+                    <div class="brand-title">KlangDeck</div>
+                    <div class="brand-subtitle" data-i18n="dj_console_subtitle">Broadcast DJ Console</div>
                 </div>
             </div>
             <div class="user-panel">
+                <span class="pill" id="dj-listeners-pill" title="Listen-Along listeners">🎧 0</span>
+                <span class="pill dj-pill-off" id="dj-icecast-pill" style="display:none;">📡 Relay</span>
+                <a href="/admin/dashboard" class="btn btn-secondary btn-sm" data-i18n="admin_page">Admin Page</a>
+                <a href="/now-playing" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-sm">📺 TV</a>
+                <button type="button" id="btn-lang-toggle" class="btn btn-secondary btn-sm">EN / DE</button>
+                <button type="button" id="btn-theme-toggle" class="btn btn-secondary btn-sm">☀️ Light</button>
                 <span class="user-badge">{{ user.username }} · {{ user.role }}</span>
                 <form action="/logout" method="POST" style="display: inline; margin: 0;">
-                    <button type="submit" class="btn btn-secondary btn-sm">Logout</button>
+                    <button type="submit" class="btn btn-secondary btn-sm" data-i18n="logout">Logout</button>
                 </form>
             </div>
         </header>
 
-        <div class="container">
-            <!-- Status card -->
-            <div class="card hero-card">
-                <div class="hero-copy">
-                    <p class="eyebrow">Live Microphone</p>
-                    <h2>Stream to <span style="color:var(--accent-green)">VBAN</span></h2>
-                    <p style="color:var(--text-secondary); margin-top:6px;">
-                        Accept mic permissions, hit Go Live, and your audio streams directly to all connected VR speakers.
-                    </p>
-                </div>
-            </div>
-
-            <!-- DJ Controls -->
-            <div class="card dj-card">
+        <main id="dj-main" class="container dj-studio-container">
+            <!-- Live Broadcast Deck & Up Next -->
+            <section class="card dj-card dj-deck-card" id="dj-deck-card" aria-live="polite">
                 <div class="card-header">
-                    <h3 style="margin:0;">🎛️ Controls</h3>
-                    <span id="status-pill" class="pill dj-pill-off">OFFLINE</span>
-                </div>
-
-                <!-- Stream info -->
-                <div class="dj-info-row">
-                    <div class="dj-info-item">
-                        <span class="dj-info-label">Stream Name</span>
-                        <span class="dj-info-value" id="stream-name">{{ stream_name }}</span>
-                    </div>
-                    <div class="dj-info-item">
-                        <span class="dj-info-label">Sample Rate</span>
-                        <span class="dj-info-value">{{ sample_rate }} Hz</span>
-                    </div>
-                    <div class="dj-info-item">
-                        <span class="dj-info-label">Format</span>
-                        <span class="dj-info-value" id="format-display">PCM s16le · Stereo</span>
-                    </div>
-                    <div class="dj-info-item">
-                        <span class="dj-info-label">Codec</span>
-                        <select id="codec-select" class="form-control" style="padding:2px 6px; font-size:0.85rem;">
-                            <option value="opus">Opus (~96 kbps · Low Bandwidth)</option>
-                            <option value="pcm">Raw PCM (1.5 Mbps · LAN)</option>
-                        </select>
-                    </div>
-                    <div class="dj-info-item">
-                        <span class="dj-info-label">Duration</span>
-                        <span class="dj-info-value" id="duration-display">00:00</span>
+                    <h3 style="margin:0;" data-i18n="dj_deck_heading">💿 On-Air Deck</h3>
+                    <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+                        <span id="dj-duck-badge" class="pill dj-pill-off">Ducking: Idle</span>
+                        <span id="dj-limiter-gr" class="pill dj-pill-off">Limiter: 0.0 dB</span>
+                        <span id="dj-deck-status-pill" class="pill dj-pill-off">STANDBY</span>
                     </div>
                 </div>
 
-                <!-- Visualizer -->
-                <div class="dj-visualizer-wrap">
-                    <canvas id="visualizer" width="800" height="120"></canvas>
-                </div>
+                <div class="dj-deck-grid">
+                    <div class="dj-deck-now">
+                        <div class="dj-deck-top">
+                            <div class="dj-deck-art" id="dj-deck-art" aria-hidden="true"></div>
+                            <div class="dj-deck-meta">
+                                <div class="dj-deck-title" id="dj-deck-title">Waiting for track...</div>
+                                <div class="dj-deck-artist" id="dj-deck-artist">Queue is currently idle</div>
+                                <div class="dj-deck-dedication" id="dj-deck-dedication" style="display:none;"></div>
+                            </div>
+                            <div class="dj-countdown-box">
+                                <span class="dj-info-label" data-i18n="dj_remaining">Remaining</span>
+                                <span class="dj-countdown-value" id="dj-deck-remaining">--:--</span>
+                            </div>
+                        </div>
 
-                <!-- Level meter -->
-                <div class="dj-meter-wrap">
-                    <div class="dj-meter-label">Mic</div>
-                    <div class="dj-meter-bar">
-                        <div class="dj-meter-fill" id="level-fill"></div>
+                        <div class="dj-deck-progress-wrap">
+                            <div class="dj-deck-progress-track">
+                                <div class="dj-deck-progress-fill" id="dj-deck-fill"></div>
+                            </div>
+                            <div class="dj-deck-times">
+                                <span id="dj-deck-elapsed">0:00</span>
+                                <span id="dj-deck-duration">0:00</span>
+                            </div>
+                        </div>
+
+                        <div class="dj-deck-transport">
+                            <button type="button" id="btn-dj-pause" class="btn btn-secondary btn-sm">⏯️ Pause</button>
+                            <button type="button" id="btn-dj-next" class="btn btn-primary btn-sm">⏭️ Next Track</button>
+                            <div class="dj-deck-vol-wrap">
+                                <label for="dj-music-volume" class="dj-meter-label" style="min-width:auto;">🔊 Music</label>
+                                <input type="range" id="dj-music-volume" min="0" max="100" value="80" class="dj-slider">
+                                <span class="dj-meter-db" id="dj-music-volume-val">80%</span>
+                            </div>
+                        </div>
                     </div>
-                    <div class="dj-meter-db" id="level-db">-∞ dB</div>
-                </div>
 
-                <!-- Master Broadcast Output VU Meters -->
-                <div class="dj-meter-wrap" style="margin-top:6px;">
-                    <div class="dj-meter-label">Out L</div>
-                    <div class="dj-meter-bar">
-                        <div class="dj-meter-fill" id="dj-master-l-fill"></div>
+                    <div class="dj-upnext-panel">
+                        <div class="dj-info-label" style="margin-bottom:8px;" data-i18n="dj_up_next">Up Next</div>
+                        <div class="dj-upnext-list" id="dj-upnext-list">
+                            <div class="dj-upnext-empty">No upcoming approved tracks.</div>
+                        </div>
                     </div>
-                    <div class="dj-meter-db" id="dj-master-l-db">-∞ dB</div>
                 </div>
-                <div class="dj-meter-wrap" style="margin-top:4px;">
-                    <div class="dj-meter-label">Out R</div>
-                    <div class="dj-meter-bar">
-                        <div class="dj-meter-fill" id="dj-master-r-fill"></div>
+            </section>
+
+            <div class="dj-console-grid">
+                <!-- Left Column: Live Microphone & Voice Processing -->
+                <section class="card dj-card">
+                    <div class="card-header">
+                        <h3 style="margin:0;" data-i18n="dj_mic_controls">🎙️ Live Mic &amp; Voice Chain</h3>
+                        <span id="status-pill" class="pill dj-pill-off">OFFLINE</span>
                     </div>
-                    <div class="dj-meter-db" id="dj-master-r-db">-∞ dB</div>
-                </div>
 
-                <!-- Gain slider -->
-                <div class="dj-gain-wrap">
-                    <label for="gain-slider" class="dj-meter-label">Gain</label>
-                    <input type="range" id="gain-slider" min="0" max="200" value="100"
-                           class="dj-slider">
-                    <span class="dj-meter-db" id="gain-display">100%</span>
-                </div>
+                    <!-- Stream info + Input Device -->
+                    <div class="dj-info-row">
+                        <div class="dj-info-item" style="flex:1; min-width:190px;">
+                            <span class="dj-info-label" data-i18n="dj_input_device">Input Microphone</span>
+                            <div style="display:flex; gap:6px; align-items:center;">
+                                <select id="mic-device-select" class="form-control" style="padding:4px 8px; font-size:0.85rem; flex:1;">
+                                    <option value="">System Default Microphone</option>
+                                </select>
+                                <button type="button" id="btn-refresh-mics" class="btn btn-secondary btn-sm" title="Refresh audio devices">🔄</button>
+                            </div>
+                        </div>
+                        <div class="dj-info-item">
+                            <span class="dj-info-label">Codec</span>
+                            <select id="codec-select" class="form-control" style="padding:4px 8px; font-size:0.85rem;">
+                                <option value="opus">Opus (~96 kbps · Low Bandwidth)</option>
+                                <option value="pcm">Raw PCM (1.5 Mbps · LAN)</option>
+                            </select>
+                        </div>
+                        <div class="dj-info-item" style="min-width:92px;">
+                            <span class="dj-info-label">Stream</span>
+                            <span class="dj-info-value" id="stream-name">{{ stream_name }}</span>
+                        </div>
+                        <div class="dj-info-item" style="min-width:74px;">
+                            <span class="dj-info-label">On Air</span>
+                            <span class="dj-info-value" id="duration-display">00:00</span>
+                        </div>
+                    </div>
+                    <div class="dj-meta-strip">
+                        <span>{{ sample_rate }} Hz</span>
+                        <span>·</span>
+                        <span id="format-display">PCM s16le · Stereo</span>
+                    </div>
 
-                <!-- Local headphone monitor & preview controls -->
-                <div class="dj-gain-wrap" style="margin-top:8px;">
-                    <label for="chk-mic-monitor" class="dj-meter-label" style="width:auto; min-width:140px;">
-                        <input type="checkbox" id="chk-mic-monitor"> 🎧 Monitor Mic
-                    </label>
-                    <input type="range" id="monitor-slider" min="0" max="100" value="50"
-                           class="dj-slider" disabled>
-                    <span class="dj-meter-db" id="monitor-display">Off</span>
-                </div>
+                    <!-- Voice FX & PTT Rack -->
+                    <div class="dj-fx-rack">
+                        <label class="dj-fx-chip"><input type="checkbox" id="chk-voice-hpf" checked> 80 Hz HPF</label>
+                        <label class="dj-fx-chip"><input type="checkbox" id="chk-voice-comp" checked> Voice Comp</label>
+                        <label class="dj-fx-chip"><input type="checkbox" id="chk-voice-ns"> Noise Suppr.</label>
+                        <label class="dj-fx-chip"><input type="checkbox" id="chk-voice-aec"> Echo Cancel</label>
+                        <label class="dj-fx-chip dj-fx-ptt"><input type="checkbox" id="chk-ptt-mode"> Push-to-Talk [Space]</label>
+                    </div>
 
-                <!-- Big buttons -->
-                <div class="dj-btn-row" style="gap:10px; flex-wrap:wrap;">
-                    <button id="btn-mic-preview" class="btn btn-secondary" type="button">
-                        🎧 Test Mic (Off-Air)
-                    </button>
-                    <button id="btn-go-live" class="btn dj-btn-live" type="button">
-                        🎙️ Go Live
-                    </button>
-                    <button id="btn-pass-mic" class="btn btn-warning" type="button" style="display:none;">
-                        🤝 Pass Mic to Next DJ
-                    </button>
-                </div>
+                    <!-- Visualizer -->
+                    <div class="dj-visualizer-wrap">
+                        <canvas id="visualizer" width="800" height="120"></canvas>
+                    </div>
 
-                <!-- Multi-DJ Handover Queue status -->
-                <div id="dj-handover-panel" style="margin-top:14px; padding:10px 12px; border-radius:8px; background:rgba(255,255,255,0.04); font-size:0.88rem; color:var(--text-secondary);">
-                    <div id="dj-on-air-line">On Air: Nobody</div>
-                    <div id="dj-queue-line" style="margin-top:4px;">Handover Queue: Empty</div>
-                </div>
+                    <!-- Level meters -->
+                    <div class="dj-meter-wrap">
+                        <div class="dj-meter-label">Mic</div>
+                        <div class="dj-meter-bar">
+                            <div class="dj-meter-fill" id="level-fill"></div>
+                        </div>
+                        <div class="dj-meter-db" id="level-db">-∞ dB</div>
+                    </div>
+                    <div class="dj-meter-wrap" style="margin-top:6px;">
+                        <div class="dj-meter-label">Out L</div>
+                        <div class="dj-meter-bar">
+                            <div class="dj-meter-fill" id="dj-master-l-fill"></div>
+                        </div>
+                        <div class="dj-meter-db" id="dj-master-l-db">-∞ dB</div>
+                    </div>
+                    <div class="dj-meter-wrap" style="margin-top:4px;">
+                        <div class="dj-meter-label">Out R</div>
+                        <div class="dj-meter-bar">
+                            <div class="dj-meter-fill" id="dj-master-r-fill"></div>
+                        </div>
+                        <div class="dj-meter-db" id="dj-master-r-db">-∞ dB</div>
+                    </div>
 
-                <!-- Error area -->
-                <div id="error-box" class="error-message" style="display:none;"></div>
+                    <!-- Gain slider -->
+                    <div class="dj-gain-wrap" style="margin-bottom:12px;">
+                        <label for="gain-slider" class="dj-meter-label">Gain</label>
+                        <input type="range" id="gain-slider" min="0" max="200" value="100" class="dj-slider">
+                        <span class="dj-meter-db" id="gain-display">100%</span>
+                    </div>
+
+                    <!-- Local headphone monitor -->
+                    <div class="dj-gain-wrap" style="margin-top:0; margin-bottom:18px;">
+                        <label for="chk-mic-monitor" class="dj-meter-label" style="width:auto; min-width:130px;">
+                            <input type="checkbox" id="chk-mic-monitor"> 🎧 Monitor
+                        </label>
+                        <input type="range" id="monitor-slider" min="0" max="100" value="50" class="dj-slider" disabled>
+                        <span class="dj-meter-db" id="monitor-display">Off</span>
+                    </div>
+
+                    <!-- Primary Action Buttons -->
+                    <div class="dj-btn-row" style="gap:10px; flex-wrap:wrap;">
+                        <button id="btn-mic-preview" class="btn btn-secondary" type="button">
+                            🎧 Test Mic (Off-Air)
+                        </button>
+                        <button id="btn-go-live" class="btn dj-btn-live" type="button">
+                            🎙️ Go Live
+                        </button>
+                        <button id="btn-mic-mute" class="btn btn-secondary" type="button" title="Toggle mic cough mute (M)">
+                            🔇 Mute <kbd class="dj-kbd">M</kbd>
+                        </button>
+                        <button id="btn-talkover" class="btn btn-secondary" type="button" title="Latch/release background music ducking (T)">
+                            🗣️ Talkover <kbd class="dj-kbd">T</kbd>
+                        </button>
+                        <button id="btn-pass-mic" class="btn btn-warning" type="button" style="display:none;">
+                            🤝 Pass Mic
+                        </button>
+                    </div>
+
+                    <!-- Multi-DJ Handover Queue status -->
+                    <div id="dj-handover-panel" class="dj-handover-panel">
+                        <div id="dj-on-air-line">On Air: Nobody</div>
+                        <div id="dj-queue-line" style="margin-top:4px;">Handover Queue: Empty</div>
+                    </div>
+
+                    <!-- Error area -->
+                    <div id="error-box" class="error-message" style="display:none;"></div>
+                </section>
+
+                <!-- Right Column: Soundboard Pads + Hotkeys + On-Air Notes -->
+                <div class="dj-side-column">
+                    <section class="card dj-card">
+                        <div class="card-header">
+                            <h3 style="margin:0;" data-i18n="dj_soundboard_heading">🔊 Soundboard</h3>
+                            <button id="btn-dj-stop-sfx" class="btn btn-secondary btn-sm" type="button">
+                                🔇 Stop SFX <kbd class="dj-kbd">0</kbd>
+                            </button>
+                        </div>
+                        <p class="dj-helper-hint" data-i18n="dj_soundboard_hint">
+                            Click a pad or press keys 1–9 to fire clips live over the broadcast.
+                        </p>
+                        <div id="dj-soundboard-pads" class="dj-soundboard-grid">
+                            <span style="color:var(--text-secondary); font-size:0.9rem;">Loading soundboard...</span>
+                        </div>
+                    </section>
+
+                    <section class="card dj-card">
+                        <div class="card-header">
+                            <h3 style="margin:0;" data-i18n="dj_notes_heading">📝 On-Air Cue Notes</h3>
+                            <button id="btn-dj-clear-notes" class="btn btn-secondary btn-sm" type="button">Clear</button>
+                        </div>
+                        <textarea id="dj-notes" class="form-control dj-notes-box" rows="5" placeholder="Shoutouts, announcements, station IDs, or setlist cues (saved locally in this browser)..."></textarea>
+                        <div class="dj-hotkey-legend">
+                            <span><kbd class="dj-kbd">M</kbd> Mic Mute</span>
+                            <span><kbd class="dj-kbd">T</kbd> Talkover Duck</span>
+                            <span><kbd class="dj-kbd">Space</kbd> Push-to-Talk</span>
+                            <span><kbd class="dj-kbd">1</kbd>–<kbd class="dj-kbd">9</kbd> SFX Pads</span>
+                            <span><kbd class="dj-kbd">0</kbd> / <kbd class="dj-kbd">Esc</kbd> Stop SFX</span>
+                        </div>
+                    </section>
+                </div>
             </div>
-
-            <!-- Soundboard Pads -->
-            <div class="card dj-card" style="margin-top: 18px;">
-                <div class="card-header">
-                    <h3 style="margin:0;">🔊 Soundboard</h3>
-                    <button id="btn-dj-stop-sfx" class="btn btn-secondary btn-sm" type="button">🔇 Stop SFX</button>
-                </div>
-                <div id="dj-soundboard-pads" style="display:flex; flex-wrap:wrap; gap:10px; margin-top:10px;">
-                    <span style="color:var(--text-secondary); font-size:0.9rem;">Loading soundboard...</span>
-                </div>
-            </div>
-        </div>
+        </main>
     </div>
 
+    <div id="toast-container" aria-live="polite" aria-atomic="true"></div>
+
+    <script src="/static/js/i18n_theme.js" defer></script>
     <script src="/static/js/dj_live.js" defer></script>
 </body>
 </html>
