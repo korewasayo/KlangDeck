@@ -5,10 +5,10 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>KlangDeck - Admin Dashboard</title>
     <meta name="theme-color" content="#0a0a0d">
-    <link rel="manifest" href="/static/manifest.webmanifest">
+    <link rel="manifest" href="/manifest.webmanifest">
     <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
     <link rel="icon" type="image/x-icon" href="/favicon.ico">
-    <link rel="stylesheet" href="/static/css/style.css?v=15">
+    <link rel="stylesheet" href="/static/css/style.css?v=17">
     <style>
         .dashboard-header {
             display: flex;
@@ -60,15 +60,15 @@
             left: 0;
             width: 100%;
             height: 90px;
-            background: rgba(15, 16, 20, 0.95);
+            background: var(--bg-card);
             backdrop-filter: blur(20px);
-            border-top: 1px solid rgba(255,255,255,0.05);
+            border-top: 1px solid var(--border-color);
             padding: 0 32px;
             display: flex;
             align-items: center;
             justify-content: space-between;
             z-index: 1000;
-            box-shadow: 0 -10px 40px rgba(0, 0, 0, 0.6);
+            box-shadow: 0 -10px 40px rgba(0, 0, 0, 0.35);
         }
         .sc-track-info {
             display: flex;
@@ -188,10 +188,19 @@
 </head>
 <body>
     <div class="dashboard-header">
-        <h2>VBAN Bridge Admin 🎛️</h2>
+        <h2><span data-venue-brand>KlangDeck</span> Admin 🎛️</h2>
         <div class="user-info">
-            <button type="button" id="btn-theme-toggle" class="btn btn-secondary btn-sm">☀️ Light</button>
+            <button type="button" id="btn-cmd-palette" class="btn btn-secondary btn-sm" title="Quick Jump &amp; Actions (Ctrl+K)">⌘K Jump</button>
+            <select id="theme-preset-select" class="form-control" aria-label="Color theme" style="width:auto; padding:4px 8px; font-size:0.84rem;">
+                <option value="dark">🌙 Dark</option>
+                <option value="midnight">🌑 Midnight OLED</option>
+                <option value="neon">🟣 Neon Club</option>
+                <option value="light">☀️ Light</option>
+            </select>
+            <button type="button" id="btn-motion-toggle" class="btn btn-secondary btn-sm" aria-pressed="false" title="Toggle Reduced Motion">✨ Motion: Full</button>
+            <button type="button" id="btn-lang-toggle" class="btn btn-secondary btn-sm">EN / DE</button>
             <button type="button" id="btn-desktop-alerts" class="btn btn-secondary btn-sm">🔕 Alerts Off</button>
+            <a href="/dj" class="btn btn-secondary btn-sm">🎙️ DJ Console</a>
             <a href="/now-playing" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-sm">📺 TV Display</a>
             <a href="/overlay/obs" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-sm">🎬 OBS Overlay</a>
             <a href="/admin/poster" target="_blank" rel="noopener noreferrer" class="btn btn-secondary btn-sm">🖨️ QR Poster</a>
@@ -1481,6 +1490,22 @@
         </div>
     </div>
     <audio id="local-monitor-audio" style="display: none;"></audio>
+
+    <!-- Admin Command Palette Modal (Ctrl+K) -->
+    <div id="cmd-palette-backdrop" class="cmd-palette-backdrop" style="display:none;" role="dialog" aria-modal="true" aria-label="Quick command palette">
+        <div class="cmd-palette-modal">
+            <div class="cmd-palette-header">
+                <span aria-hidden="true">⌘</span>
+                <input type="text" id="cmd-palette-input" class="cmd-palette-input" placeholder="Jump to tab or run action (e.g. Queue, Icecast, Pause, DJ)..." data-i18n-placeholder="cmd_placeholder" autocomplete="off">
+                <button type="button" id="btn-cmd-close" class="btn btn-secondary btn-sm">Esc</button>
+            </div>
+            <div id="cmd-palette-list" class="cmd-palette-list"></div>
+            <div class="cmd-palette-footer">
+                <span>↑↓ Navigate · Enter Run · Esc Close</span>
+                <span>Shift+P Pause · Shift+N Next</span>
+            </div>
+        </div>
+    </div>
 
     <div id="toast-container"></div>
 

@@ -3915,6 +3915,180 @@
         });
     }
 
+    // ---- Command Palette (Ctrl+K) & Admin Keyboard Shortcuts ----
+    const cmdBackdrop = document.getElementById('cmd-palette-backdrop');
+    const cmdInput = document.getElementById('cmd-palette-input');
+    const cmdList = document.getElementById('cmd-palette-list');
+    const btnCmdOpen = document.getElementById('btn-cmd-palette');
+    const btnCmdClose = document.getElementById('btn-cmd-close');
+    let cmdFiltered = [];
+    let cmdSelectedIdx = 0;
+
+    function switchTabById(tabId) {
+        const btn = document.querySelector(`.tab-btn[data-tab="${tabId}"]`);
+        switchAdminTab(btn, tabId);
+    }
+
+    const CMD_ITEMS = [
+        { label: 'Music Queue & Broadcast DSP', keywords: 'queue eq limiter vu silence requests', tag: 'Tab', run: () => switchTabById('queue') },
+        { label: 'Media Library & Playlists', keywords: 'library tracks import cache mp3', tag: 'Tab', run: () => switchTabById('library') },
+        { label: 'Soundboard Clips', keywords: 'soundboard sfx jingles pads', tag: 'Tab', run: () => switchTabById('soundboard') },
+        { label: 'Automation, Schedules & Play History', keywords: 'automation auto dj schedules jingles recap history export', tag: 'Tab', run: () => switchTabById('automation') },
+        { label: 'Audio Channels (VBAN) & Icecast2 Relay', keywords: 'vban channels routes icecast shoutcast relay stream', tag: 'Tab', run: () => switchTabById('channels') },
+        { label: 'Access Links, Venue Display & OBS Builder', keywords: 'links qr tv display obs branding venue ticker', tag: 'Tab', run: () => switchTabById('links') },
+        { label: 'Invite Codes', keywords: 'invite codes guests', tag: 'Tab', run: () => switchTabById('invite') },
+        { label: 'Users & Roles', keywords: 'users accounts roles password', tag: 'Tab', run: () => switchTabById('users') },
+        { label: 'Bans & Moderation', keywords: 'bans block unblock ip', tag: 'Tab', run: () => switchTabById('bans') },
+        { label: 'Audit Log', keywords: 'audit security logs', tag: 'Tab', run: () => switchTabById('audit') },
+        { label: 'System, Webhooks, 2FA, API Keys & Backup', keywords: 'system webhooks discord telegram 2fa totp api keys backup restore ytdlp', tag: 'Tab', run: () => switchTabById('system') },
+        { label: '⏯️ Pause / Resume Playback', keywords: 'pause play resume music deck', tag: 'Action', run: () => { const b = document.getElementById('player-pause-btn'); if (b) b.click(); } },
+        { label: '⏭️ Skip / Advance Next Track', keywords: 'next skip advance track', tag: 'Action', run: () => { const b = document.getElementById('player-next-btn'); if (b) b.click(); } },
+        { label: '🎙️ Open Broadcast DJ Console', keywords: 'dj mic live console', tag: 'Link', run: () => { window.location.href = '/dj'; } },
+        { label: '📺 Open Venue TV Display', keywords: 'tv now playing display screen', tag: 'Link', run: () => { window.open('/now-playing', '_blank', 'noopener,noreferrer'); } },
+        { label: '🎬 Open OBS Overlay', keywords: 'obs overlay stream', tag: 'Link', run: () => { window.open('/overlay/obs', '_blank', 'noopener,noreferrer'); } },
+        { label: '🖨️ Open Printable QR Poster', keywords: 'qr poster print', tag: 'Link', run: () => { window.open('/admin/poster', '_blank', 'noopener,noreferrer'); } },
+        { label: '🎨 Cycle Color Theme (Dark / Midnight / Neon / Light)', keywords: 'theme dark light midnight neon color', tag: 'UX', run: () => { if (window.KlangI18n && window.KlangI18n.cycleTheme) window.KlangI18n.cycleTheme(); } },
+        { label: '✨ Toggle Reduced Motion Accessibility', keywords: 'motion accessibility animation', tag: 'UX', run: () => { const b = document.getElementById('btn-motion-toggle'); if (b) b.click(); } },
+        { label: '🔔 Toggle Desktop Alerts', keywords: 'alerts notifications sound', tag: 'UX', run: () => { const b = document.getElementById('btn-desktop-alerts'); if (b) b.click(); } },
+        { label: '🔄 Refresh Music Queue', keywords: 'refresh reload queue', tag: 'Action', run: () => fetchQueue() }
+    ];
+
+    function renderCmdPaletteList() {
+        if (!cmdList) return;
+        const q = (cmdInput ? cmdInput.value : '').trim().toLowerCase();
+        cmdFiltered = !q
+            ? CMD_ITEMS.slice()
+            : CMD_ITEMS.filter(item =>
+                item.label.toLowerCase().includes(q)
+                || item.keywords.includes(q)
+                || item.tag.toLowerCase().includes(q)
+            );
+        if (cmdSelectedIdx >= cmdFiltered.length) cmdSelectedIdx = 0;
+
+        if (cmdFiltered.length === 0) {
+            const empty = document.createElement('div');
+            empty.style.padding = '16px';
+            empty.style.textAlign = 'center';
+            empty.style.color = 'var(--text-secondary)';
+            empty.textContent = (window.KlangI18n && window.KlangI18n.t('cmd_empty', 'No matching tabs or actions.'))
+                || 'No matching tabs or actions.';
+            cmdList.replaceChildren(empty);
+            return;
+        }
+
+        const frag = document.createDocumentFragment();
+        cmdFiltered.forEach((item, idx) => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = `cmd-palette-item${idx === cmdSelectedIdx ? ' active' : ''}`;
+            btn.dataset.cmdIdx = String(idx);
+
+            const labelSpan = document.createElement('span');
+            labelSpan.textContent = item.label;
+            const tagSpan = document.createElement('span');
+            tagSpan.className = 'cmd-palette-tag';
+            tagSpan.textContent = item.tag;
+
+            btn.append(labelSpan, tagSpan);
+            frag.appendChild(btn);
+        });
+        cmdList.replaceChildren(frag);
+    }
+
+    function openCmdPalette() {
+        if (!cmdBackdrop) return;
+        cmdBackdrop.style.display = 'flex';
+        if (cmdInput) {
+            cmdInput.value = '';
+            cmdSelectedIdx = 0;
+            renderCmdPaletteList();
+            setTimeout(() => cmdInput.focus(), 10);
+        }
+    }
+
+    function closeCmdPalette() {
+        if (cmdBackdrop) cmdBackdrop.style.display = 'none';
+    }
+
+    function executeCmdItem(idx) {
+        const item = cmdFiltered[idx];
+        closeCmdPalette();
+        if (item && typeof item.run === 'function') {
+            item.run();
+        }
+    }
+
+    if (btnCmdOpen) btnCmdOpen.addEventListener('click', openCmdPalette);
+    if (btnCmdClose) btnCmdClose.addEventListener('click', closeCmdPalette);
+    if (cmdBackdrop) {
+        cmdBackdrop.addEventListener('click', (e) => {
+            if (e.target === cmdBackdrop) closeCmdPalette();
+        });
+    }
+    if (cmdInput) {
+        cmdInput.addEventListener('input', () => {
+            cmdSelectedIdx = 0;
+            renderCmdPaletteList();
+        });
+        cmdInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') {
+                e.preventDefault();
+                closeCmdPalette();
+            } else if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                if (cmdFiltered.length > 0) {
+                    cmdSelectedIdx = (cmdSelectedIdx + 1) % cmdFiltered.length;
+                    renderCmdPaletteList();
+                }
+            } else if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                if (cmdFiltered.length > 0) {
+                    cmdSelectedIdx = (cmdSelectedIdx - 1 + cmdFiltered.length) % cmdFiltered.length;
+                    renderCmdPaletteList();
+                }
+            } else if (e.key === 'Enter') {
+                e.preventDefault();
+                if (cmdFiltered.length > 0) executeCmdItem(cmdSelectedIdx);
+            }
+        });
+    }
+    if (cmdList) {
+        cmdList.addEventListener('click', (e) => {
+            const btn = e.target.closest('[data-cmd-idx]');
+            if (!btn) return;
+            executeCmdItem(parseInt(btn.dataset.cmdIdx, 10));
+        });
+    }
+
+    document.addEventListener('keydown', (e) => {
+        if ((e.ctrlKey || e.metaKey) && (e.key || '').toLowerCase() === 'k') {
+            e.preventDefault();
+            if (cmdBackdrop && cmdBackdrop.style.display !== 'none') closeCmdPalette();
+            else openCmdPalette();
+            return;
+        }
+        if (cmdBackdrop && cmdBackdrop.style.display !== 'none') {
+            if (e.key === 'Escape') closeCmdPalette();
+            return;
+        }
+        const tag = (e.target && e.target.tagName || '').toUpperCase();
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable)) {
+            return;
+        }
+        if (e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+            const k = (e.key || '').toLowerCase();
+            if (k === 'p') {
+                e.preventDefault();
+                const b = document.getElementById('player-pause-btn');
+                if (b) b.click();
+            } else if (k === 'n') {
+                e.preventDefault();
+                const b = document.getElementById('player-next-btn');
+                if (b) b.click();
+            }
+        }
+    });
+
     // Init
     fetchQueue();
     fetchAudioSettings();
