@@ -12,6 +12,9 @@ use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
 use crate::audio::player::{AudioPlayer, PlaybackEvent};
+use crate::database::automation::{
+    record_play_history, record_request_play_history, PlayHistoryInsert,
+};
 use crate::database::library::{record_library_play_by_path, MediaLibraryRow};
 use crate::database::models::load_station_rules;
 use crate::web::app::AppEvent;
@@ -170,6 +173,7 @@ pub async fn advance_queue(
             if let Some(ref path) = next.mp3_path {
                 record_library_play_by_path(db, path).await;
             }
+            record_request_play_history(db, next.id, "queue", None).await;
             player.send_now_playing_text(&next.title, next.artist.as_deref().unwrap_or(""));
             let _ = events.send(AppEvent::QueueUpdated);
             let _ = events.send(AppEvent::PlayerUpdated);
@@ -274,6 +278,21 @@ async fn try_start_auto_dj(
             .map_err(StationAdvanceError::Db)?;
             let req_id = inserted.last_insert_rowid();
             record_library_play_by_path(db, &lib.mp3_path).await;
+            let _ = record_play_history(
+                db,
+                PlayHistoryInsert {
+                    request_id: Some(req_id),
+                    library_id: Some(lib.id),
+                    title: &lib.title,
+                    artist: &lib.artist,
+                    source_type: "auto_dj",
+                    requested_by: None,
+                    duration_seconds: lib.duration_seconds,
+                    play_origin: "auto_dj",
+                    playlist_name: None,
+                },
+            )
+            .await;
             player.send_now_playing_text(&lib.title, &lib.artist);
             let _ = events.send(AppEvent::QueueUpdated);
             let _ = events.send(AppEvent::PlayerUpdated);
@@ -332,6 +351,7 @@ async fn try_start_auto_dj(
                 .await
                 .map_err(StationAdvanceError::Db)?;
             record_library_play_by_path(db, path).await;
+            record_request_play_history(db, cand.id, "auto_dj", None).await;
             player.send_now_playing_text(&cand.title, cand.artist.as_deref().unwrap_or(""));
             let _ = events.send(AppEvent::QueueUpdated);
             let _ = events.send(AppEvent::PlayerUpdated);
@@ -424,6 +444,7 @@ pub async fn record_auto_transition(
         if let Some(path) = mp3_path {
             record_library_play_by_path(db, &path).await;
         }
+        record_request_play_history(db, to_request_id, "crossfade", None).await;
         player.send_now_playing_text(&title, artist.as_deref().unwrap_or(""));
     }
 

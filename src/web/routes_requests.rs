@@ -35,6 +35,9 @@ use crate::audio::metadata_enricher::{
 };
 use crate::audio::mixer::MixerConfig;
 use crate::audio::station::{advance_queue, StationAdvanceError};
+use crate::database::automation::{
+    check_request_cooldowns, mark_request_history_skipped, record_request_play_history,
+};
 use crate::database::library::{
     enforce_library_disk_quota, find_library_by_source_url, get_library_usage,
     record_library_play_by_path, register_or_dedup_media, remove_mp3_if_unreferenced,
@@ -812,26 +815,17 @@ async fn submit_request(
                 rules.max_duration_secs
             )));
         }
-        if rules.duplicate_window_minutes > 0 {
-            let dup_window = format!("-{} minutes", rules.duplicate_window_minutes);
-            let dup_count: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM music_requests \
-                 WHERE status != 'rejected' \
-                   AND (LOWER(TRIM(title)) = LOWER(TRIM(?)) OR library_id = ?) \
-                   AND (status IN ('pending', 'approved', 'playing') \
-                        OR datetime(created_at) >= datetime('now', ?))",
-            )
-            .bind(&cached.title)
-            .bind(cached.id)
-            .bind(&dup_window)
-            .fetch_one(&state.db)
-            .await
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-            if dup_count > 0 {
-                return Err(ApiError::conflict(
-                    "This track is already in the queue or was played recently.",
-                ));
-            }
+        if let Some(violation) = check_request_cooldowns(
+            &state.db,
+            &rules,
+            &cached.title,
+            &cached.artist,
+            Some(cached.id),
+        )
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        {
+            return Err(ApiError::conflict(violation.client_message()));
         }
 
         let initial_status = if rules.auto_approve { "approved" } else { "pending" };
@@ -913,25 +907,12 @@ async fn submit_request(
             "Request blocked by the station's content filter.",
         ));
     }
-    if rules.duplicate_window_minutes > 0 {
-        let dup_window = format!("-{} minutes", rules.duplicate_window_minutes);
-        let dup_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM music_requests \
-             WHERE status != 'rejected' \
-               AND LOWER(TRIM(title)) = LOWER(TRIM(?)) \
-               AND (status IN ('pending', 'approved', 'playing') \
-                    OR datetime(created_at) >= datetime('now', ?))",
-        )
-        .bind(&safe_title)
-        .bind(&dup_window)
-        .fetch_one(&state.db)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-        if dup_count > 0 {
-            return Err(ApiError::conflict(
-                "This track is already in the queue or was played recently.",
-            ));
-        }
+    if let Some(violation) =
+        check_request_cooldowns(&state.db, &rules, &safe_title, &safe_artist, None)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+    {
+        return Err(ApiError::conflict(violation.client_message()));
     }
 
     let initial_status = if rules.auto_approve { "approved" } else { "pending" };
@@ -1207,26 +1188,13 @@ async fn upload_request(
             rules.max_duration_secs
         )));
     }
-    if rules.duplicate_window_minutes > 0 {
-        let dup_window = format!("-{} minutes", rules.duplicate_window_minutes);
-        let dup_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM music_requests \
-             WHERE status != 'rejected' \
-               AND LOWER(TRIM(title)) = LOWER(TRIM(?)) \
-               AND (status IN ('pending', 'approved', 'playing') \
-                    OR datetime(created_at) >= datetime('now', ?))",
-        )
-        .bind(&safe_title)
-        .bind(&dup_window)
-        .fetch_one(&state.db)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-        if dup_count > 0 {
-            let _ = fs::remove_file(&saved_path);
-            return Err(ApiError::conflict(
-                "This track is already in the queue or was played recently.",
-            ));
-        }
+    if let Some(violation) =
+        check_request_cooldowns(&state.db, &rules, &safe_title, &safe_artist, None)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+    {
+        let _ = fs::remove_file(&saved_path);
+        return Err(ApiError::conflict(violation.client_message()));
     }
 
     let initial_status = if rules.auto_approve { "approved" } else { "pending" };
@@ -1846,6 +1814,7 @@ async fn toggle_skip_vote(
             .unwrap_or(false);
 
         if claimed {
+            mark_request_history_skipped(&state.db, req_id).await;
             let _ = advance_queue(
                 &state.db,
                 &state.player,
@@ -2717,6 +2686,7 @@ async fn play_request(
     if let Some(ref path) = req.mp3_path {
         record_library_play_by_path(&state.db, path).await;
     }
+    record_request_play_history(&state.db, request_id, "manual", None).await;
 
     let ip = get_client_ip(peer, &headers);
     let detail = format!("Playing request {request_id}");
@@ -3225,6 +3195,21 @@ async fn advance_player(
     state
         .require_permission(&headers, peer_ip_from_opt(connect_info), "manage_requests")
         .await?;
+
+    let cur_status = state.player.get_status();
+    if let Ok(Some(cur_playing_id)) = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM music_requests WHERE status = 'playing' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_optional(&state.db)
+    .await
+    {
+        let finished_naturally = !cur_status.is_live
+            && cur_status.duration > 0.0
+            && cur_status.elapsed >= cur_status.duration * 0.85;
+        if !finished_naturally {
+            mark_request_history_skipped(&state.db, cur_playing_id).await;
+        }
+    }
 
     match advance_queue(
         &state.db,
@@ -6286,5 +6271,121 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(new_pos, Some(0), "play_next from Media Library must jump ahead of position 1");
+    }
+
+    #[tokio::test]
+    async fn artist_cooldown_blocks_same_artist_and_vote_skip_marks_play_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::load();
+        cfg.static_dir = dir.path().join("static");
+        cfg.templates_dir = dir.path().join("templates");
+
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+        seed_super_admin(&pool, "admin", "hash").await.unwrap();
+
+        let admin_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'admin'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let guest_id: i64 = sqlx::query(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('cd_guest', '', 'guest', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        let admin_tok = generate_session_token(&pool, admin_id, "unknown", 30)
+            .await
+            .unwrap();
+        let guest_tok = generate_session_token(&pool, guest_id, "unknown", 30)
+            .await
+            .unwrap();
+
+        let vban = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        let player = AudioPlayer::new(
+            Arc::clone(&vban),
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            6980,
+            vec![],
+        );
+        let state = Arc::new(AppState::new(cfg, pool.clone(), vban, player));
+        let app = create_application(state);
+
+        // Configure 30-minute artist cooldown + 1-vote skip threshold
+        let rules_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri("/admin/api/station/rules")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={admin_tok}"))
+                    .body(Body::from(
+                        r#"{"artist_cooldown_minutes":30,"duplicate_window_minutes":60,"skip_vote_threshold":1}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rules_res.status(), StatusCode::OK);
+
+        // Seed a playing track by "Daft Punk" + corresponding play_history entry
+        let playing_id: i64 = sqlx::query(
+            "INSERT INTO music_requests (user_id, title, artist, status, source_type) VALUES (?, 'Around the World', 'Daft Punk', 'playing', 'text_request')",
+        )
+        .bind(guest_id)
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        record_request_play_history(&pool, playing_id, "queue", None).await;
+
+        // Submitting a different song by "Daft Punk" is blocked with 409 Conflict
+        let same_artist = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/requests/submit")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={guest_tok}"))
+                    .body(Body::from(r#"{"title":"Digital Love","artist":"daft punk"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(same_artist.status(), StatusCode::CONFLICT);
+
+        // Vote-skip marks the play_history row as skipped = 1
+        let skip_res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/requests/now-playing/skip-vote")
+                    .header(header::HOST, "localhost")
+                    .header(header::ORIGIN, "http://localhost")
+                    .header(header::COOKIE, format!("session_token={guest_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(skip_res.status(), StatusCode::OK);
+
+        let skipped: i64 =
+            sqlx::query_scalar("SELECT skipped FROM play_history WHERE request_id = ?")
+                .bind(playing_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(skipped, 1);
     }
 }
