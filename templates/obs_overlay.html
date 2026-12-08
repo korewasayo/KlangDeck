@@ -5,6 +5,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>KlangDeck — OBS Overlay</title>
     <style>
+        :root {
+            --obs-accent: #1db954;
+        }
         * { box-sizing: border-box; margin: 0; padding: 0; }
         html, body {
             background: transparent;
@@ -18,9 +21,9 @@
             bottom: 24px;
             max-width: 560px;
             min-width: 340px;
-            background: rgba(12, 14, 20, 0.88);
+            background: rgba(12, 14, 20, 0.9);
             border: 1px solid rgba(255, 255, 255, 0.14);
-            border-left: 5px solid #1db954;
+            border-left: 5px solid var(--obs-accent);
             border-radius: 14px;
             padding: 14px 18px;
             box-shadow: 0 14px 36px rgba(0, 0, 0, 0.5);
@@ -28,6 +31,45 @@
             align-items: center;
             gap: 16px;
             transition: opacity 0.35s ease, transform 0.35s ease;
+            transform-origin: bottom left;
+        }
+        .obs-wrap.pos-bottom-right {
+            left: auto;
+            right: 24px;
+            bottom: 24px;
+            transform-origin: bottom right;
+        }
+        .obs-wrap.pos-top-left {
+            top: 24px;
+            bottom: auto;
+            left: 24px;
+            transform-origin: top left;
+        }
+        .obs-wrap.pos-top-right {
+            top: 24px;
+            bottom: auto;
+            left: auto;
+            right: 24px;
+            transform-origin: top right;
+        }
+        .obs-wrap.layout-compact {
+            min-width: 280px;
+            max-width: 440px;
+            padding: 10px 14px;
+            gap: 12px;
+        }
+        .obs-wrap.layout-compact .obs-art {
+            width: 50px;
+            height: 50px;
+            min-width: 50px;
+        }
+        .obs-wrap.layout-bar {
+            left: 24px;
+            right: 24px;
+            max-width: none;
+            min-width: 0;
+            border-radius: 12px;
+            padding: 10px 18px;
         }
         .obs-wrap.hidden {
             opacity: 0;
@@ -63,17 +105,36 @@
             gap: 8px;
             margin-bottom: 4px;
         }
+        .obs-top-left {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            min-width: 0;
+        }
         .obs-badge {
             font-size: 0.72rem;
             font-weight: 800;
             letter-spacing: 0.12em;
             text-transform: uppercase;
-            color: #1db954;
+            color: var(--obs-accent);
+        }
+        .obs-dj-pill {
+            font-size: 0.68rem;
+            font-weight: 800;
+            letter-spacing: 0.06em;
+            text-transform: uppercase;
+            padding: 2px 7px;
+            border-radius: 999px;
+            background: rgba(239, 68, 68, 0.25);
+            border: 1px solid rgba(239, 68, 68, 0.65);
+            color: #fecaca;
+            white-space: nowrap;
         }
         .obs-time {
             font-size: 0.78rem;
             color: #b7becf;
             font-variant-numeric: tabular-nums;
+            white-space: nowrap;
         }
         .obs-title {
             font-size: 1.12rem;
@@ -98,6 +159,14 @@
             overflow: hidden;
             text-overflow: ellipsis;
         }
+        .obs-upnext {
+            margin-top: 5px;
+            font-size: 0.78rem;
+            color: #9aa3b8;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
         .obs-bar {
             margin-top: 8px;
             height: 4px;
@@ -108,7 +177,7 @@
         .obs-fill {
             height: 100%;
             width: 0%;
-            background: #1db954;
+            background: var(--obs-accent);
             transition: width 0.4s linear;
         }
     </style>
@@ -118,7 +187,10 @@
         <div class="obs-art" id="np-display-art" aria-hidden="true"></div>
         <div class="obs-body">
             <div class="obs-top">
-                <span class="obs-badge" id="np-display-badge">Now Playing</span>
+                <div class="obs-top-left">
+                    <span class="obs-badge" id="np-display-badge">Now Playing</span>
+                    <span class="obs-dj-pill" id="obs-dj-pill" style="display:none;">🎙️ ON AIR</span>
+                </div>
                 <span class="obs-time" id="np-display-elapsed">0:00</span>
             </div>
             <div class="obs-title" id="np-display-title">-</div>
@@ -127,6 +199,7 @@
             <div class="obs-bar">
                 <div class="obs-fill" id="np-display-fill"></div>
             </div>
+            <div class="obs-upnext" id="obs-upnext-line" style="display:none;"></div>
         </div>
     </div>
 

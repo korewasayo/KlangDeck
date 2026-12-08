@@ -6,59 +6,124 @@
     <title>KlangDeck — Now Playing</title>
     <link rel="icon" type="image/svg+xml" href="/static/icon.svg">
     <style>
+        :root {
+            --tv-accent: #1db954;
+        }
         * { box-sizing: border-box; margin: 0; padding: 0; }
         body {
+            position: relative;
             min-height: 100vh;
             background:
-                radial-gradient(circle at 20% 20%, rgba(29, 185, 84, 0.22), transparent 40%),
-                radial-gradient(circle at 80% 80%, rgba(45, 108, 223, 0.24), transparent 45%),
+                radial-gradient(circle at 20% 20%, color-mix(in srgb, var(--tv-accent) 26%, transparent), transparent 44%),
+                radial-gradient(circle at 82% 82%, rgba(45, 108, 223, 0.24), transparent 46%),
                 #08090d;
             color: #f5f7fb;
             font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
             display: flex;
             flex-direction: column;
             justify-content: space-between;
-            padding: 48px 56px;
+            padding: 40px 52px 32px;
             overflow: hidden;
+        }
+        .tv-backdrop {
+            position: fixed;
+            inset: -40px;
+            z-index: 0;
+            pointer-events: none;
+            opacity: 0;
+            transition: opacity 0.8s ease;
+        }
+        .tv-backdrop.visible {
+            opacity: 0.24;
+        }
+        .tv-backdrop img {
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            filter: blur(48px) saturate(1.35);
+            transform: scale(1.08);
+        }
+        .tv-header,
+        .tv-stage,
+        .tv-footer {
+            position: relative;
+            z-index: 2;
         }
         .tv-header {
             display: flex;
             align-items: center;
             justify-content: space-between;
+            gap: 16px;
+            flex-wrap: wrap;
         }
         .tv-brand {
-            font-size: 1.25rem;
+            font-size: 1.35rem;
             font-weight: 800;
             letter-spacing: 0.16em;
             text-transform: uppercase;
-            color: #1db954;
+            color: var(--tv-accent);
+        }
+        .tv-header-right {
+            display: flex;
+            align-items: center;
+            gap: 14px;
+            flex-wrap: wrap;
+        }
+        .tv-dj-banner {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            padding: 8px 18px;
+            border-radius: 999px;
+            background: rgba(239, 68, 68, 0.2);
+            border: 1px solid rgba(239, 68, 68, 0.65);
+            color: #fecaca;
+            font-weight: 800;
+            letter-spacing: 0.08em;
+            text-transform: uppercase;
+            font-size: 0.9rem;
+            animation: djPulse 1.8s ease-in-out infinite;
+        }
+        @keyframes djPulse {
+            0%, 100% { box-shadow: 0 0 0 0 rgba(239, 68, 68, 0.45); }
+            50% { box-shadow: 0 0 0 10px rgba(239, 68, 68, 0); }
         }
         .tv-badge {
             padding: 8px 18px;
             border-radius: 999px;
-            background: rgba(29, 185, 84, 0.16);
-            border: 1px solid rgba(29, 185, 84, 0.45);
-            color: #1db954;
+            background: color-mix(in srgb, var(--tv-accent) 18%, transparent);
+            border: 1px solid color-mix(in srgb, var(--tv-accent) 50%, transparent);
+            color: var(--tv-accent);
             font-weight: 700;
             letter-spacing: 0.1em;
             text-transform: uppercase;
             font-size: 0.9rem;
         }
+        .tv-clock {
+            font-size: 1.05rem;
+            font-weight: 700;
+            color: #c7cddb;
+            font-variant-numeric: tabular-nums;
+            padding: 6px 12px;
+            border-radius: 10px;
+            background: rgba(255, 255, 255, 0.06);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+        }
         .tv-stage {
             display: flex;
             align-items: center;
-            gap: 56px;
+            gap: 48px;
             margin: auto 0;
-            max-width: 1400px;
             width: 100%;
+            max-width: 1640px;
         }
         .tv-art {
-            width: 340px;
-            height: 340px;
-            min-width: 340px;
+            width: 330px;
+            height: 330px;
+            min-width: 330px;
             border-radius: 26px;
             background: rgba(255, 255, 255, 0.06);
-            border: 1px solid rgba(255, 255, 255, 0.12);
+            border: 1px solid rgba(255, 255, 255, 0.14);
             box-shadow: 0 32px 80px rgba(0, 0, 0, 0.55);
             display: flex;
             align-items: center;
@@ -77,29 +142,63 @@
             min-width: 0;
         }
         .tv-title {
-            font-size: clamp(2.4rem, 4.5vw, 4.4rem);
+            font-size: clamp(2.2rem, 4.2vw, 4.2rem);
             font-weight: 800;
             letter-spacing: -0.03em;
             line-height: 1.1;
-            margin-bottom: 14px;
+            margin-bottom: 12px;
             word-break: break-word;
         }
         .tv-artist {
-            font-size: clamp(1.4rem, 2.4vw, 2.2rem);
-            color: #a3a9b8;
+            font-size: clamp(1.3rem, 2.2vw, 2.1rem);
+            color: #b4bccd;
             font-weight: 500;
-            margin-bottom: 22px;
+            margin-bottom: 18px;
         }
         .tv-dedication {
             display: inline-block;
             background: rgba(247, 183, 49, 0.14);
-            border: 1px solid rgba(247, 183, 49, 0.35);
+            border: 1px solid rgba(247, 183, 49, 0.38);
             color: #ffd166;
             padding: 10px 18px;
             border-radius: 12px;
-            font-size: 1.25rem;
+            font-size: 1.2rem;
             font-style: italic;
-            margin-bottom: 26px;
+            margin-bottom: 18px;
+        }
+        .tv-reaction-pills {
+            display: flex;
+            gap: 10px;
+            flex-wrap: wrap;
+            margin-bottom: 18px;
+        }
+        .tv-reaction-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 5px 12px;
+            border-radius: 999px;
+            background: rgba(255, 255, 255, 0.08);
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            font-size: 1rem;
+            font-weight: 700;
+            font-variant-numeric: tabular-nums;
+        }
+        .tv-visualizer {
+            display: flex;
+            align-items: flex-end;
+            gap: 5px;
+            height: 44px;
+            margin-bottom: 16px;
+        }
+        .tv-vis-bar {
+            flex: 1;
+            min-height: 4px;
+            height: 12%;
+            border-radius: 999px;
+            background: linear-gradient(180deg, var(--tv-accent), rgba(45, 108, 223, 0.85));
+            transition: height 0.14s ease-out;
+            opacity: 0.9;
         }
         .tv-progress-track {
             width: 100%;
@@ -111,7 +210,7 @@
         .tv-progress-fill {
             height: 100%;
             width: 0%;
-            background: linear-gradient(90deg, #1db954, #2d6cdf);
+            background: linear-gradient(90deg, var(--tv-accent), #2d6cdf);
             transition: width 0.5s linear;
         }
         .tv-times {
@@ -122,16 +221,54 @@
             color: #a3a9b8;
             font-variant-numeric: tabular-nums;
         }
+        .tv-qr-card {
+            width: 230px;
+            min-width: 230px;
+            padding: 18px 16px;
+            border-radius: 22px;
+            background: rgba(15, 18, 27, 0.82);
+            border: 1px solid rgba(255, 255, 255, 0.16);
+            box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+            text-align: center;
+            backdrop-filter: blur(12px);
+        }
+        .tv-qr-frame {
+            background: #ffffff;
+            border-radius: 14px;
+            padding: 10px;
+            margin-bottom: 12px;
+            display: inline-block;
+        }
+        .tv-qr-frame img {
+            width: 168px;
+            height: 168px;
+            display: block;
+        }
+        .tv-qr-title {
+            font-size: 0.98rem;
+            font-weight: 800;
+            color: #f5f7fb;
+            margin-bottom: 4px;
+        }
+        .tv-qr-sub {
+            font-size: 0.82rem;
+            color: #a3a9b8;
+        }
+        .tv-footer {
+            display: flex;
+            flex-direction: column;
+            gap: 16px;
+        }
         .tv-upnext {
-            border-top: 1px solid rgba(255, 255, 255, 0.1);
-            padding-top: 22px;
+            border-top: 1px solid rgba(255, 255, 255, 0.12);
+            padding-top: 18px;
             display: flex;
             align-items: center;
-            gap: 24px;
+            gap: 20px;
             flex-wrap: wrap;
         }
         .tv-upnext-label {
-            font-size: 0.95rem;
+            font-size: 0.92rem;
             font-weight: 700;
             letter-spacing: 0.12em;
             text-transform: uppercase;
@@ -139,16 +276,19 @@
         }
         .tv-upnext-list {
             display: flex;
-            gap: 16px;
+            gap: 14px;
             flex-wrap: wrap;
             flex: 1;
         }
         .tv-upnext-chip {
-            background: rgba(255, 255, 255, 0.06);
-            border: 1px solid rgba(255, 255, 255, 0.1);
+            background: rgba(255, 255, 255, 0.07);
+            border: 1px solid rgba(255, 255, 255, 0.12);
             border-radius: 12px;
-            padding: 10px 16px;
-            font-size: 1.05rem;
+            padding: 9px 15px;
+            font-size: 1rem;
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
         }
         .tv-upnext-chip strong {
             color: #f5f7fb;
@@ -156,17 +296,79 @@
         .tv-upnext-chip span {
             color: #a3a9b8;
         }
-        @media (max-width: 900px) {
+        .tv-upnext-votes {
+            font-size: 0.85rem;
+            font-weight: 700;
+            color: var(--tv-accent) !important;
+            background: color-mix(in srgb, var(--tv-accent) 16%, transparent);
+            padding: 2px 8px;
+            border-radius: 999px;
+        }
+        .tv-ticker-wrap {
+            padding: 10px 18px;
+            border-radius: 12px;
+            background: color-mix(in srgb, var(--tv-accent) 14%, rgba(255, 255, 255, 0.05));
+            border: 1px solid color-mix(in srgb, var(--tv-accent) 36%, transparent);
+            color: #eef2ff;
+            font-size: 1.05rem;
+            font-weight: 600;
+            text-align: center;
+            letter-spacing: 0.01em;
+        }
+        .tv-reactions-stage {
+            position: fixed;
+            inset: 0;
+            pointer-events: none;
+            overflow: hidden;
+            z-index: 4;
+        }
+        .tv-reaction-float {
+            position: absolute;
+            bottom: 40px;
+            font-size: 2.6rem;
+            filter: drop-shadow(0 6px 14px rgba(0, 0, 0, 0.55));
+            animation: reactionFloatUp 3.2s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+            will-change: transform, opacity;
+        }
+        @keyframes reactionFloatUp {
+            0% {
+                opacity: 0;
+                transform: translateY(20px) scale(0.7);
+            }
+            12% {
+                opacity: 1;
+                transform: translateY(-24px) scale(1.15);
+            }
+            80% {
+                opacity: 0.9;
+                transform: translateY(-340px) scale(1);
+            }
+            100% {
+                opacity: 0;
+                transform: translateY(-430px) scale(0.85);
+            }
+        }
+        @media (max-width: 1100px) {
             body { padding: 24px; }
-            .tv-stage { flex-direction: column; text-align: center; gap: 28px; }
+            .tv-stage { flex-direction: column; text-align: center; gap: 24px; }
             .tv-art { width: 220px; height: 220px; min-width: 220px; }
+            .tv-qr-card { width: 200px; min-width: 200px; }
+            .tv-qr-frame img { width: 140px; height: 140px; }
+            .tv-reaction-pills { justify-content: center; }
         }
     </style>
 </head>
 <body data-mode="tv">
+    <div class="tv-backdrop" id="tv-backdrop" aria-hidden="true"></div>
+    <div class="tv-reactions-stage" id="tv-reactions-stage" aria-hidden="true"></div>
+
     <header class="tv-header">
-        <div class="tv-brand">KLANGDECK</div>
-        <div class="tv-badge" id="np-display-badge">Standby</div>
+        <div class="tv-brand" id="tv-venue-name">KLANGDECK</div>
+        <div class="tv-header-right">
+            <div class="tv-dj-banner" id="tv-dj-banner" style="display:none;">🎙️ ON AIR</div>
+            <div class="tv-badge" id="np-display-badge">Standby</div>
+            <div class="tv-clock" id="tv-clock">--:--</div>
+        </div>
     </header>
 
     <main class="tv-stage" aria-live="polite">
@@ -175,6 +377,8 @@
             <h1 class="tv-title" id="np-display-title">Waiting for music...</h1>
             <p class="tv-artist" id="np-display-artist">Submit a request to get the room started</p>
             <div class="tv-dedication" id="np-display-dedication" style="display:none;"></div>
+            <div class="tv-reaction-pills" id="tv-reaction-pills" style="display:none;"></div>
+            <div class="tv-visualizer" id="tv-visualizer" aria-hidden="true"></div>
             <div class="tv-progress-track">
                 <div class="tv-progress-fill" id="np-display-fill"></div>
             </div>
@@ -183,12 +387,24 @@
                 <span id="np-display-duration">0:00</span>
             </div>
         </div>
+        <aside class="tv-qr-card" id="tv-qr-card" style="display:none;">
+            <div class="tv-qr-frame">
+                <img id="tv-qr-img" src="/api/public/tv-qr.svg" alt="Scan QR code to request music">
+            </div>
+            <div class="tv-qr-title">Scan to Request</div>
+            <div class="tv-qr-sub">Pick songs &amp; vote live!</div>
+        </aside>
     </main>
 
-    <footer class="tv-upnext">
-        <div class="tv-upnext-label">Up Next</div>
-        <div class="tv-upnext-list" id="np-display-upnext">
-            <span style="color:#8b93a7;">Queue is empty</span>
+    <footer class="tv-footer">
+        <div class="tv-upnext">
+            <div class="tv-upnext-label">Up Next</div>
+            <div class="tv-upnext-list" id="np-display-upnext">
+                <span style="color:#8b93a7;">Queue is empty</span>
+            </div>
+        </div>
+        <div class="tv-ticker-wrap" id="tv-ticker-wrap" style="display:none;">
+            <span id="tv-ticker-text"></span>
         </div>
     </footer>
 
