@@ -210,6 +210,13 @@ const ENDPOINTS: &[EndpointSpec] = &[
         secured: true,
     },
     EndpointSpec {
+        path: "/api/dj/announcement",
+        method: "post",
+        tag: "DJ",
+        summary: "Push or clear a live DJ announcement banner on the venue TV display ticker",
+        secured: true,
+    },
+    EndpointSpec {
         path: "/api/vban/status",
         method: "get",
         tag: "VBAN",

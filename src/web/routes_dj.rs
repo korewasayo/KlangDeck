@@ -24,6 +24,7 @@ use tokio::process::Command as TokioCommand;
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tracing::{error, info, warn};
 
+use crate::database::guest::{load_display_config, save_display_config, MAX_TICKER_TEXT_LEN};
 use crate::database::models::add_audit_log;
 use crate::security::client_ip::get_client_ip;
 use crate::security::rbac::{has_permission, AuthenticatedUser};
@@ -557,6 +558,7 @@ pub fn router() -> Router<Arc<AppState>> {
         .route("/api/dj/status", get(dj_status))
         .route("/api/dj/handover", post(dj_handover))
         .route("/api/dj/talkover", post(dj_talkover))
+        .route("/api/dj/announcement", post(dj_announcement))
         .merge(ws_router)
 }
 
@@ -617,6 +619,7 @@ async fn dj_status(
         .await?;
 
     let snap = state.dj_coordinator.snapshot();
+    let display = load_display_config(&state.db).await;
     Ok(Json(json!({
         "is_live": snap.is_live,
         "dj_username": snap.live_username,
@@ -627,6 +630,7 @@ async fn dj_status(
         "talkover_active": state.player.mixer().manual_talkover(),
         "listeners": state.live_stream.listener_count(),
         "icecast_state": state.icecast.status().state,
+        "ticker_text": display.ticker_text,
     })))
 }
 
@@ -714,6 +718,70 @@ async fn dj_talkover(
     Ok(Json(json!({
         "status": "success",
         "talkover_active": active,
+    })))
+}
+
+#[derive(Deserialize)]
+struct DjAnnouncementPayload {
+    #[serde(default)]
+    message: String,
+}
+
+async fn dj_announcement(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+    Json(payload): Json<DjAnnouncementPayload>,
+) -> Result<Json<Value>, ApiError> {
+    let peer = peer_ip_from_opt(connect_info);
+    let user = state
+        .require_permission(&headers, peer, "live_mic")
+        .await?;
+
+    let cleaned: String = payload
+        .message
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if cleaned.chars().count() > MAX_TICKER_TEXT_LEN {
+        return Err(ApiError::bad_request(format!(
+            "Announcement must be at most {MAX_TICKER_TEXT_LEN} characters"
+        )));
+    }
+
+    let mut cfg = load_display_config(&state.db).await;
+    cfg.ticker_text = cleaned.clone();
+    let normalized = cfg.normalized();
+    save_display_config(&state.db, &normalized)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+
+    let ip = get_client_ip(peer, &headers);
+    let detail = if normalized.ticker_text.is_empty() {
+        "Cleared live TV ticker announcement from DJ console".to_string()
+    } else {
+        format!("Updated live TV ticker announcement: {}", normalized.ticker_text)
+    };
+    let _ = add_audit_log(
+        &state.db,
+        Some(user.id),
+        "dj_announcement",
+        Some(&detail),
+        Some(&ip),
+        Some("media"),
+        Some("POST"),
+        Some("/api/dj/announcement"),
+        None,
+    )
+    .await;
+
+    state.emit_event(crate::web::app::AppEvent::DisplayUpdated);
+
+    Ok(Json(json!({
+        "status": "success",
+        "ticker_text": normalized.ticker_text,
     })))
 }
 
@@ -1645,5 +1713,141 @@ mod tests {
         assert_eq!(st_json["talkover_active"], false);
         assert_eq!(st_json["listeners"], 0);
         assert_eq!(st_json["icecast_state"], "disabled");
+        assert_eq!(st_json["ticker_text"], "");
+    }
+
+    #[tokio::test]
+    async fn dj_announcement_endpoint_enforces_rbac_sanitizes_and_updates_display_ticker() {
+        use crate::audio::player::AudioPlayer;
+        use crate::config::AppConfig;
+        use crate::database::db::connect_in_memory;
+        use crate::database::models::{init_db, seed_super_admin};
+        use crate::security::tokens::generate_session_token;
+        use crate::vban_engine::VbanEngine;
+        use crate::web::app::create_application;
+        use axum::http::Method;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::load();
+        cfg.static_dir = dir.path().join("static");
+        cfg.templates_dir = dir.path().join("templates");
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+        seed_super_admin(&pool, "admin", "hash").await.unwrap();
+
+        let mod_id = sqlx::query(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('dj_host', 'h', 'moderator', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        let mod_tok = generate_session_token(&pool, mod_id, "unknown", 30)
+            .await
+            .unwrap();
+
+        let guest_id = sqlx::query(
+            "INSERT INTO users (username, password_hash, role, is_active) VALUES ('fan1', 'h', 'guest', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+        let guest_tok = generate_session_token(&pool, guest_id, "unknown", 30)
+            .await
+            .unwrap();
+
+        let vban = Arc::new(VbanEngine::new(dir.path().join("vban_config.json")));
+        let player = AudioPlayer::new(
+            Arc::clone(&vban),
+            "ffmpeg".to_string(),
+            "ffprobe".to_string(),
+            "yt-dlp".to_string(),
+            6980,
+            vec![],
+        );
+        let state = Arc::new(AppState::new(cfg, pool, vban, player));
+        let app = create_application(Arc::clone(&state));
+
+        // Guest forbidden
+        let g_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/dj/announcement")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={guest_tok}"))
+                    .body(Body::from(json!({ "message": "Hi!" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(g_res.status(), StatusCode::FORBIDDEN);
+
+        // Overlong announcement rejected
+        let too_long = "a".repeat(MAX_TICKER_TEXT_LEN + 5);
+        let bad_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/dj/announcement")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={mod_tok}"))
+                    .body(Body::from(json!({ "message": too_long }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_res.status(), StatusCode::BAD_REQUEST);
+
+        // DJ updates TV ticker cleanly (strips control chars)
+        let ok_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/dj/announcement")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={mod_tok}"))
+                    .body(Body::from(
+                        json!({ "message": "  Happy Birthday\r\nAlex!  " }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_res.status(), StatusCode::OK);
+        assert_eq!(
+            load_display_config(&state.db).await.ticker_text,
+            "Happy BirthdayAlex!"
+        );
+
+        // Clearing with empty message clears the TV ticker
+        let clr_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/dj/announcement")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={mod_tok}"))
+                    .body(Body::from(json!({ "message": "   " }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clr_res.status(), StatusCode::OK);
+        assert_eq!(load_display_config(&state.db).await.ticker_text, "");
     }
 }
