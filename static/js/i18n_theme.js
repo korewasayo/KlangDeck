@@ -71,7 +71,16 @@
             toast_cancelled: 'Request cancelled.',
             file_too_large: 'File is larger than 50MB limit',
             network_error: 'Network error occurred',
-            skip_to_main: 'Skip to main content'
+            skip_to_main: 'Skip to main content',
+            dj_console_subtitle: 'Broadcast DJ Console',
+            dj_deck_heading: '💿 On-Air Deck',
+            dj_remaining: 'Remaining',
+            dj_up_next: 'Up Next',
+            dj_mic_controls: '🎙️ Live Mic & Voice Chain',
+            dj_input_device: 'Input Microphone',
+            dj_soundboard_heading: '🔊 Soundboard',
+            dj_soundboard_hint: 'Click a pad or press keys 1–9 to fire clips live over the broadcast.',
+            dj_notes_heading: '📝 On-Air Cue Notes'
         },
         de: {
             subtitle: 'Musikwünsche',
@@ -142,7 +151,16 @@
             toast_cancelled: 'Wunsch abgebrochen.',
             file_too_large: 'Datei überschreitet das 50-MB-Limit',
             network_error: 'Netzwerkfehler aufgetreten',
-            skip_to_main: 'Zum Hauptinhalt springen'
+            skip_to_main: 'Zum Hauptinhalt springen',
+            dj_console_subtitle: 'Live-DJ-Konsole',
+            dj_deck_heading: '💿 On-Air-Deck',
+            dj_remaining: 'Restzeit',
+            dj_up_next: 'Als Nächstes',
+            dj_mic_controls: '🎙️ Live-Mikrofon & Sprachkette',
+            dj_input_device: 'Eingangsmikrofon',
+            dj_soundboard_heading: '🔊 Soundboard',
+            dj_soundboard_hint: 'Pad anklicken oder Tasten 1–9 drücken, um Clips live abzuspielen.',
+            dj_notes_heading: '📝 Moderationsnotizen'
         }
     };
 
