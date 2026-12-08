@@ -80,7 +80,18 @@
             dj_input_device: 'Input Microphone',
             dj_soundboard_heading: '🔊 Soundboard',
             dj_soundboard_hint: 'Click a pad or press keys 1–9 to fire clips live over the broadcast.',
-            dj_notes_heading: '📝 On-Air Cue Notes'
+            dj_notes_heading: '📝 On-Air Cue Notes',
+            dj_compact_btn: '📐 Compact',
+            dj_program_cue: '🎧 Program Cue',
+            dj_pending_tab: 'Pending',
+            dj_voice_eq_label: 'Voice EQ Preset',
+            dj_noise_gate: 'Noise Gate',
+            dj_sfx_vol: 'SFX Vol',
+            dj_tv_announce_heading: '📺 Live TV Banner',
+            dj_tv_announce_placeholder: 'Push live announcement to venue TV ticker...',
+            dj_push_btn: 'Push',
+            dj_clear_btn: 'Clear',
+            dj_custom_hotkeys: 'Custom Hotkeys'
         },
         de: {
             subtitle: 'Musikwünsche',
@@ -160,7 +171,18 @@
             dj_input_device: 'Eingangsmikrofon',
             dj_soundboard_heading: '🔊 Soundboard',
             dj_soundboard_hint: 'Pad anklicken oder Tasten 1–9 drücken, um Clips live abzuspielen.',
-            dj_notes_heading: '📝 Moderationsnotizen'
+            dj_notes_heading: '📝 Moderationsnotizen',
+            dj_compact_btn: '📐 Kompakt',
+            dj_program_cue: '🎧 Programm-Cue',
+            dj_pending_tab: 'Ausstehend',
+            dj_voice_eq_label: 'Stimm-EQ-Preset',
+            dj_noise_gate: 'Noise Gate',
+            dj_sfx_vol: 'SFX-Pegel',
+            dj_tv_announce_heading: '📺 Live-TV-Banner',
+            dj_tv_announce_placeholder: 'Live-Durchsage an den TV-Ticker senden...',
+            dj_push_btn: 'Senden',
+            dj_clear_btn: 'Leeren',
+            dj_custom_hotkeys: 'Eigene Hotkeys'
         }
     };
 

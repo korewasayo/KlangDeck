@@ -3,8 +3,9 @@
 
     // ============================================================
     // KlangDeck Broadcast DJ Console
-    // Live Mic (Opus/PCM WS) · Voice FX · Cough/PTT · Talkover ·
-    // On-Air Deck & Outro Countdown · Soundboard Hotkeys (1–9/0)
+    // Live Mic (Opus/PCM WS) · 3-Band Voice EQ & Pre-Gate RMS Gate ·
+    // Cough/PTT · Talkover · Seekable On-Air Deck & Loop · Program Cue ·
+    // Up Next & Pending Queue Moderation · TV Banner · Custom Hotkeys
     // ============================================================
 
     const SAMPLE_RATE = parseInt(document.body.dataset.sampleRate || '48000', 10) || 48000;
@@ -12,11 +13,30 @@
     const PREFS_KEY = 'klangdeck_dj_prefs_v1';
     const NOTES_KEY = 'klangdeck_dj_notes_v1';
 
+    const DEFAULT_HOTKEYS = {
+        mute: 'm',
+        talkover: 't',
+        pause: 'p',
+        next: 'n'
+    };
+
+    const VOICE_EQ_PRESETS = {
+        flat: { low: 0.0, mid: 0.0, high: 0.0 },
+        warm: { low: 3.0, mid: 1.5, high: 1.0 },
+        crisp: { low: -1.5, mid: 3.5, high: 3.0 },
+        radio: { low: 4.0, mid: 3.0, high: 2.5 }
+    };
+
     let ws = null;
     let audioCtx = null;
     let micStream = null;
     let hpfNode = null;
+    let eqLowNode = null;
+    let eqMidNode = null;
+    let eqHighNode = null;
     let compNode = null;
+    let preGateAnalyser = null;
+    let gateGainNode = null;
     let gainNode = null;
     let muteGainNode = null;
     let analyser = null;
@@ -35,9 +55,14 @@
     let isMicMuted = false;
     let isPttHeld = false;
     let isTalkoverActive = false;
+    let isProgramCueOn = false;
+    let gateLastOpenTs = 0;
+    let gateIsOpen = true;
     let startTime = 0;
     let durationTimer = null;
     let animFrameId = null;
+
+    let hotkeys = { ...DEFAULT_HOTKEYS };
 
     // Deck state
     let deckState = {
@@ -45,6 +70,7 @@
         isPlaying: false,
         isPaused: false,
         isLive: false,
+        isLooping: false,
         elapsed: 0,
         duration: 0
     };
@@ -53,6 +79,7 @@
     let soundboardClips = [];
 
     // ---- UI refs ----
+    const btnDjCompact = document.getElementById('btn-dj-compact');
     const btnGoLive = document.getElementById('btn-go-live');
     const btnMicPreview = document.getElementById('btn-mic-preview');
     const btnMicMute = document.getElementById('btn-mic-mute');
@@ -65,6 +92,11 @@
     const chkVoiceNs = document.getElementById('chk-voice-ns');
     const chkVoiceAec = document.getElementById('chk-voice-aec');
     const chkPttMode = document.getElementById('chk-ptt-mode');
+    const voiceEqPreset = document.getElementById('voice-eq-preset');
+    const chkVoiceGate = document.getElementById('chk-voice-gate');
+    const voiceGateThreshold = document.getElementById('voice-gate-threshold');
+    const voiceGateVal = document.getElementById('voice-gate-val');
+    const voiceGateLed = document.getElementById('voice-gate-led');
     const chkMicMonitor = document.getElementById('chk-mic-monitor');
     const monitorSlider = document.getElementById('monitor-slider');
     const monitorDisplay = document.getElementById('monitor-display');
@@ -92,27 +124,47 @@
     const djListenersPill = document.getElementById('dj-listeners-pill');
     const djIcecastPill = document.getElementById('dj-icecast-pill');
 
-    // Deck refs
+    // Deck & Queue refs
     const djDeckStatusPill = document.getElementById('dj-deck-status-pill');
     const djDeckArt = document.getElementById('dj-deck-art');
     const djDeckTitle = document.getElementById('dj-deck-title');
     const djDeckArtist = document.getElementById('dj-deck-artist');
     const djDeckDedication = document.getElementById('dj-deck-dedication');
+    const djDeckProgressTrack = document.getElementById('dj-deck-progress-track');
     const djDeckFill = document.getElementById('dj-deck-fill');
     const djDeckElapsed = document.getElementById('dj-deck-elapsed');
     const djDeckDuration = document.getElementById('dj-deck-duration');
     const djDeckRemaining = document.getElementById('dj-deck-remaining');
     const btnDjPause = document.getElementById('btn-dj-pause');
     const btnDjNext = document.getElementById('btn-dj-next');
+    const btnDjLoop = document.getElementById('btn-dj-loop');
     const djMusicVolume = document.getElementById('dj-music-volume');
     const djMusicVolumeVal = document.getElementById('dj-music-volume-val');
+    const btnDjProgramCue = document.getElementById('btn-dj-program-cue');
+    const djProgramVol = document.getElementById('dj-program-vol');
+    const djProgramVolVal = document.getElementById('dj-program-vol-val');
+    const djProgramAudio = document.getElementById('dj-program-audio');
+    const btnDjTabUpnext = document.getElementById('btn-dj-tab-upnext');
+    const btnDjTabPending = document.getElementById('btn-dj-tab-pending');
+    const djPendingCount = document.getElementById('dj-pending-count');
     const djUpNextList = document.getElementById('dj-upnext-list');
+    const djPendingList = document.getElementById('dj-pending-list');
 
-    // Soundboard & Notes refs
+    // Soundboard, TV Banner, Notes & Hotkeys refs
     const djSoundboardEl = document.getElementById('dj-soundboard-pads');
     const btnDjStopSfx = document.getElementById('btn-dj-stop-sfx');
+    const djSfxGain = document.getElementById('dj-sfx-gain');
+    const djSfxGainVal = document.getElementById('dj-sfx-gain-val');
+    const djAnnounceForm = document.getElementById('dj-announce-form');
+    const djAnnounceInput = document.getElementById('dj-announce-input');
+    const btnDjAnnounceClear = document.getElementById('btn-dj-announce-clear');
     const djNotesEl = document.getElementById('dj-notes');
     const btnDjClearNotes = document.getElementById('btn-dj-clear-notes');
+    const hotkeyMuteInput = document.getElementById('dj-hotkey-mute');
+    const hotkeyTalkoverInput = document.getElementById('dj-hotkey-talkover');
+    const hotkeyPauseInput = document.getElementById('dj-hotkey-pause');
+    const hotkeyNextInput = document.getElementById('dj-hotkey-next');
+    const btnDjResetHotkeys = document.getElementById('btn-dj-reset-hotkeys');
 
     // ---- Utilities ----
     function showToast(message, type = 'info') {
@@ -161,7 +213,13 @@
         return `${m}:${String(s).padStart(2, '0')}`;
     }
 
-    // ---- Persistent Preferences & Cue Notes ----
+    function sanitizeHotkey(raw, fallback) {
+        const ch = String(raw || '').trim().toLowerCase().slice(0, 1);
+        if (/^[a-z]$/.test(ch)) return ch;
+        return fallback;
+    }
+
+    // ---- Persistent Preferences, Compact Mode, Hotkeys & Cue Notes ----
     function loadPrefs() {
         try {
             const raw = localStorage.getItem(PREFS_KEY);
@@ -183,7 +241,14 @@
                 voiceComp: Boolean(chkVoiceComp && chkVoiceComp.checked),
                 voiceNs: Boolean(chkVoiceNs && chkVoiceNs.checked),
                 voiceAec: Boolean(chkVoiceAec && chkVoiceAec.checked),
-                pttMode: Boolean(chkPttMode && chkPttMode.checked)
+                voiceEqPreset: voiceEqPreset ? voiceEqPreset.value : 'warm',
+                voiceGate: Boolean(chkVoiceGate && chkVoiceGate.checked),
+                voiceGateThreshold: voiceGateThreshold ? parseInt(voiceGateThreshold.value, 10) : -45,
+                pttMode: Boolean(chkPttMode && chkPttMode.checked),
+                sfxGain: djSfxGain ? parseInt(djSfxGain.value, 10) : 100,
+                programVol: djProgramVol ? parseInt(djProgramVol.value, 10) : 70,
+                compact: document.body.classList.contains('dj-compact'),
+                hotkeys: { ...hotkeys }
             };
             localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
         } catch (_) {}
@@ -204,7 +269,82 @@
     if (chkVoiceComp && typeof initialPrefs.voiceComp === 'boolean') chkVoiceComp.checked = initialPrefs.voiceComp;
     if (chkVoiceNs && typeof initialPrefs.voiceNs === 'boolean') chkVoiceNs.checked = initialPrefs.voiceNs;
     if (chkVoiceAec && typeof initialPrefs.voiceAec === 'boolean') chkVoiceAec.checked = initialPrefs.voiceAec;
+    if (voiceEqPreset && typeof initialPrefs.voiceEqPreset === 'string' && VOICE_EQ_PRESETS[initialPrefs.voiceEqPreset]) {
+        voiceEqPreset.value = initialPrefs.voiceEqPreset;
+    }
+    if (chkVoiceGate && typeof initialPrefs.voiceGate === 'boolean') chkVoiceGate.checked = initialPrefs.voiceGate;
+    if (voiceGateThreshold && typeof initialPrefs.voiceGateThreshold === 'number') {
+        voiceGateThreshold.value = String(Math.max(-60, Math.min(-20, initialPrefs.voiceGateThreshold)));
+    }
     if (chkPttMode && typeof initialPrefs.pttMode === 'boolean') chkPttMode.checked = initialPrefs.pttMode;
+    if (djSfxGain && typeof initialPrefs.sfxGain === 'number') {
+        djSfxGain.value = String(Math.max(10, Math.min(150, initialPrefs.sfxGain)));
+        if (djSfxGainVal) djSfxGainVal.textContent = `${djSfxGain.value}%`;
+    }
+    if (djProgramVol && typeof initialPrefs.programVol === 'number') {
+        djProgramVol.value = String(Math.max(0, Math.min(100, initialPrefs.programVol)));
+    }
+    if (initialPrefs.hotkeys && typeof initialPrefs.hotkeys === 'object') {
+        hotkeys.mute = sanitizeHotkey(initialPrefs.hotkeys.mute, DEFAULT_HOTKEYS.mute);
+        hotkeys.talkover = sanitizeHotkey(initialPrefs.hotkeys.talkover, DEFAULT_HOTKEYS.talkover);
+        hotkeys.pause = sanitizeHotkey(initialPrefs.hotkeys.pause, DEFAULT_HOTKEYS.pause);
+        hotkeys.next = sanitizeHotkey(initialPrefs.hotkeys.next, DEFAULT_HOTKEYS.next);
+    }
+
+    function applyCompactMode(enabled) {
+        document.body.classList.toggle('dj-compact', Boolean(enabled));
+        if (btnDjCompact) {
+            btnDjCompact.setAttribute('aria-pressed', enabled ? 'true' : 'false');
+            btnDjCompact.classList.toggle('btn-primary', Boolean(enabled));
+            btnDjCompact.classList.toggle('btn-secondary', !enabled);
+        }
+    }
+    applyCompactMode(Boolean(initialPrefs.compact));
+    if (btnDjCompact) {
+        btnDjCompact.addEventListener('click', () => {
+            applyCompactMode(!document.body.classList.contains('dj-compact'));
+            savePrefs();
+        });
+    }
+
+    function syncHotkeyInputsAndBadges() {
+        if (hotkeyMuteInput) hotkeyMuteInput.value = hotkeys.mute.toUpperCase();
+        if (hotkeyTalkoverInput) hotkeyTalkoverInput.value = hotkeys.talkover.toUpperCase();
+        if (hotkeyPauseInput) hotkeyPauseInput.value = hotkeys.pause.toUpperCase();
+        if (hotkeyNextInput) hotkeyNextInput.value = hotkeys.next.toUpperCase();
+        const kbdMute = document.getElementById('kbd-mute');
+        const kbdTalk = document.getElementById('kbd-talkover');
+        if (kbdMute) kbdMute.textContent = hotkeys.mute.toUpperCase();
+        if (kbdTalk) kbdTalk.textContent = hotkeys.talkover.toUpperCase();
+    }
+
+    [
+        [hotkeyMuteInput, 'mute'],
+        [hotkeyTalkoverInput, 'talkover'],
+        [hotkeyPauseInput, 'pause'],
+        [hotkeyNextInput, 'next']
+    ].forEach(([el, keyName]) => {
+        if (!el) return;
+        el.addEventListener('input', () => {
+            const clean = sanitizeHotkey(el.value, hotkeys[keyName]);
+            hotkeys[keyName] = clean;
+            syncHotkeyInputsAndBadges();
+            applyMuteGainAndUI();
+            updateTalkoverUI(isTalkoverActive);
+            savePrefs();
+        });
+    });
+
+    if (btnDjResetHotkeys) {
+        btnDjResetHotkeys.addEventListener('click', () => {
+            hotkeys = { ...DEFAULT_HOTKEYS };
+            syncHotkeyInputsAndBadges();
+            applyMuteGainAndUI();
+            updateTalkoverUI(isTalkoverActive);
+            savePrefs();
+            showToast('Hotkeys reset to defaults');
+        });
+    }
 
     if (djNotesEl) {
         try {
@@ -253,12 +393,8 @@
         } catch (_) {}
     }
 
-    if (btnRefreshMics) {
-        btnRefreshMics.addEventListener('click', () => refreshMicDevices());
-    }
-    if (micDeviceSelect) {
-        micDeviceSelect.addEventListener('change', savePrefs);
-    }
+    if (btnRefreshMics) btnRefreshMics.addEventListener('click', () => refreshMicDevices());
+    if (micDeviceSelect) micDeviceSelect.addEventListener('change', savePrefs);
 
     // ---- Codec Setup ----
     function browserSupportsOpusRecorder() {
@@ -292,7 +428,7 @@
         });
     }
 
-    // ---- Mic Mute (Cough Switch), PTT & Voice FX ----
+    // ---- Mic Mute (Cough Switch), PTT, Studio Voice EQ & Noise Gate ----
     function isPttModeEnabled() {
         return Boolean(chkPttMode && chkPttMode.checked);
     }
@@ -317,8 +453,26 @@
             btnMicMute.replaceChildren(document.createTextNode(label));
             const kbd = document.createElement('kbd');
             kbd.className = 'dj-kbd';
-            kbd.textContent = 'M';
+            kbd.id = 'kbd-mute';
+            kbd.textContent = hotkeys.mute.toUpperCase();
             btnMicMute.appendChild(kbd);
+        }
+    }
+
+    function updateGateControlsUI() {
+        const enabled = Boolean(chkVoiceGate && chkVoiceGate.checked);
+        const thr = voiceGateThreshold ? parseInt(voiceGateThreshold.value, 10) : -45;
+        if (voiceGateThreshold) voiceGateThreshold.disabled = !enabled;
+        if (voiceGateVal) voiceGateVal.textContent = `${thr} dB`;
+        if (!enabled) {
+            gateIsOpen = true;
+            if (gateGainNode && audioCtx) {
+                gateGainNode.gain.setTargetAtTime(1.0, audioCtx.currentTime, 0.015);
+            }
+            if (voiceGateLed) {
+                voiceGateLed.textContent = 'BYPASS';
+                voiceGateLed.className = 'dj-gate-led';
+            }
         }
     }
 
@@ -329,6 +483,24 @@
             hpfNode.frequency.value = on ? 80 : 20;
             hpfNode.Q.value = 0.707;
         }
+        const presetKey = (voiceEqPreset && VOICE_EQ_PRESETS[voiceEqPreset.value]) ? voiceEqPreset.value : 'flat';
+        const preset = VOICE_EQ_PRESETS[presetKey];
+        if (eqLowNode) {
+            eqLowNode.type = 'lowshelf';
+            eqLowNode.frequency.value = 180;
+            eqLowNode.gain.value = preset.low;
+        }
+        if (eqMidNode) {
+            eqMidNode.type = 'peaking';
+            eqMidNode.frequency.value = 2800;
+            eqMidNode.Q.value = 1.1;
+            eqMidNode.gain.value = preset.mid;
+        }
+        if (eqHighNode) {
+            eqHighNode.type = 'highshelf';
+            eqHighNode.frequency.value = 8000;
+            eqHighNode.gain.value = preset.high;
+        }
         if (compNode) {
             const on = Boolean(chkVoiceComp && chkVoiceComp.checked);
             compNode.threshold.value = on ? -20 : 0;
@@ -336,6 +508,42 @@
             compNode.ratio.value = on ? 4 : 1;
             compNode.attack.value = 0.005;
             compNode.release.value = 0.15;
+        }
+        updateGateControlsUI();
+    }
+
+    function evaluateNoiseGateFrame() {
+        if (!preGateAnalyser || !gateGainNode || !audioCtx) return;
+        const enabled = Boolean(chkVoiceGate && chkVoiceGate.checked);
+        if (!enabled) return;
+
+        const len = preGateAnalyser.frequencyBinCount;
+        const buf = new Uint8Array(len);
+        preGateAnalyser.getByteTimeDomainData(buf);
+        let sumSq = 0;
+        for (let i = 0; i < len; i++) {
+            const norm = (buf[i] - 128) / 128;
+            sumSq += norm * norm;
+        }
+        const rms = Math.sqrt(sumSq / len);
+        const db = 20 * Math.log10(Math.max(rms, 1e-6));
+        const thr = voiceGateThreshold ? parseInt(voiceGateThreshold.value, 10) : -45;
+        const now = performance.now();
+
+        if (db >= thr) {
+            gateLastOpenTs = now;
+            if (!gateIsOpen) {
+                gateIsOpen = true;
+                gateGainNode.gain.setTargetAtTime(1.0, audioCtx.currentTime, 0.01);
+            }
+        } else if (gateIsOpen && (now - gateLastOpenTs) > 180) {
+            gateIsOpen = false;
+            gateGainNode.gain.setTargetAtTime(0.001, audioCtx.currentTime, 0.045);
+        }
+
+        if (voiceGateLed) {
+            voiceGateLed.textContent = gateIsOpen ? 'OPEN' : 'CLOSED';
+            voiceGateLed.className = gateIsOpen ? 'dj-gate-led open' : 'dj-gate-led closed';
         }
     }
 
@@ -359,7 +567,8 @@
             );
             const kbd = document.createElement('kbd');
             kbd.className = 'dj-kbd';
-            kbd.textContent = 'T';
+            kbd.id = 'kbd-talkover';
+            kbd.textContent = hotkeys.talkover.toUpperCase();
             btnTalkover.appendChild(kbd);
         }
     }
@@ -421,7 +630,7 @@
             savePrefs();
         });
     }
-    [chkVoiceHpf, chkVoiceComp].forEach((el) => {
+    [chkVoiceHpf, chkVoiceComp, voiceEqPreset, chkVoiceGate].forEach((el) => {
         if (el) {
             el.addEventListener('change', () => {
                 applyVoiceFxNodes();
@@ -429,6 +638,12 @@
             });
         }
     });
+    if (voiceGateThreshold) {
+        voiceGateThreshold.addEventListener('input', () => {
+            updateGateControlsUI();
+            savePrefs();
+        });
+    }
     [chkVoiceNs, chkVoiceAec].forEach((el) => {
         if (el) {
             el.addEventListener('change', () => {
@@ -513,7 +728,16 @@
         const source = audioCtx.createMediaStreamSource(micStream);
 
         hpfNode = audioCtx.createBiquadFilter();
+        eqLowNode = audioCtx.createBiquadFilter();
+        eqMidNode = audioCtx.createBiquadFilter();
+        eqHighNode = audioCtx.createBiquadFilter();
         compNode = audioCtx.createDynamicsCompressor();
+        preGateAnalyser = audioCtx.createAnalyser();
+        preGateAnalyser.fftSize = 256;
+        gateGainNode = audioCtx.createGain();
+        gateGainNode.gain.value = 1.0;
+        gateIsOpen = true;
+        gateLastOpenTs = performance.now();
         applyVoiceFxNodes();
 
         gainNode = audioCtx.createGain();
@@ -529,8 +753,13 @@
         applyMonitorGain();
 
         source.connect(hpfNode);
-        hpfNode.connect(compNode);
-        compNode.connect(gainNode);
+        hpfNode.connect(eqLowNode);
+        eqLowNode.connect(eqMidNode);
+        eqMidNode.connect(eqHighNode);
+        eqHighNode.connect(compNode);
+        compNode.connect(preGateAnalyser);
+        preGateAnalyser.connect(gateGainNode);
+        gateGainNode.connect(gainNode);
         gainNode.connect(muteGainNode);
         muteGainNode.connect(analyser);
         muteGainNode.connect(monitorGainNode);
@@ -653,6 +882,9 @@
                         ? 'pill dj-pill-on'
                         : (ic === 'connecting' ? 'pill dj-pill-warn' : 'pill dj-pill-off');
                 }
+            }
+            if (djAnnounceInput && document.activeElement !== djAnnounceInput && typeof data.ticker_text === 'string') {
+                djAnnounceInput.value = data.ticker_text;
             }
         } catch (_) {}
     }
@@ -809,7 +1041,11 @@
             captureNode.disconnect();
             captureNode = null;
         }
-        [monitorGainNode, muteGainNode, gainNode, compNode, hpfNode, analyser].forEach((node) => {
+        [
+            monitorGainNode, muteGainNode, gainNode, gateGainNode,
+            preGateAnalyser, compNode, eqHighNode, eqMidNode, eqLowNode,
+            hpfNode, analyser
+        ].forEach((node) => {
             if (node) {
                 try { node.disconnect(); } catch (_) {}
             }
@@ -817,7 +1053,12 @@
         monitorGainNode = null;
         muteGainNode = null;
         gainNode = null;
+        gateGainNode = null;
+        preGateAnalyser = null;
         compNode = null;
+        eqHighNode = null;
+        eqMidNode = null;
+        eqLowNode = null;
         hpfNode = null;
         analyser = null;
 
@@ -836,6 +1077,7 @@
         animFrameId = null;
         setUI('off');
         applyMuteGainAndUI();
+        updateGateControlsUI();
     }
 
     function setUI(mode, queuePos) {
@@ -923,6 +1165,8 @@
             if (!analyser || !canvas || !canvasCtx) return;
             animFrameId = requestAnimationFrame(draw);
 
+            evaluateNoiseGateFrame();
+
             const bufferLength = analyser.frequencyBinCount;
             const dataArray = new Uint8Array(bufferLength);
             analyser.getByteTimeDomainData(dataArray);
@@ -943,7 +1187,9 @@
             canvasCtx.fillRect(0, 0, canvas.width, canvas.height);
 
             canvasCtx.lineWidth = 2;
-            canvasCtx.strokeStyle = isEffectivelyMuted() ? '#f15b5b' : '#1db954';
+            canvasCtx.strokeStyle = isEffectivelyMuted()
+                ? '#f15b5b'
+                : (!gateIsOpen && chkVoiceGate && chkVoiceGate.checked ? '#f7b731' : '#1db954');
             canvasCtx.beginPath();
 
             const sliceWidth = canvas.width / bufferLength;
@@ -1031,7 +1277,7 @@
         } catch (_) {}
     }
 
-    // ---- On-Air Broadcast Deck & Up Next ----
+    // ---- On-Air Broadcast Deck, Scrubbing, Loop, Program Cue & Queue Moderation ----
     function renderDeckArt(url) {
         if (!djDeckArt) return;
         if (isSafeHttpUrl(url)) {
@@ -1051,6 +1297,7 @@
     function renderDeckProgress() {
         if (deckState.isLive) {
             if (djDeckFill) djDeckFill.style.width = '100%';
+            if (djDeckProgressTrack) djDeckProgressTrack.setAttribute('aria-valuenow', '100');
             if (djDeckElapsed) djDeckElapsed.textContent = 'LIVE';
             if (djDeckDuration) djDeckDuration.textContent = 'LIVE';
             if (djDeckRemaining) {
@@ -1063,6 +1310,7 @@
             ? Math.min(100, (deckState.elapsed / deckState.duration) * 100)
             : 0;
         if (djDeckFill) djDeckFill.style.width = `${pct}%`;
+        if (djDeckProgressTrack) djDeckProgressTrack.setAttribute('aria-valuenow', String(Math.round(pct)));
         if (djDeckElapsed) djDeckElapsed.textContent = formatTime(deckState.elapsed);
         if (djDeckDuration) djDeckDuration.textContent = formatTime(deckState.duration);
 
@@ -1084,6 +1332,59 @@
         }
     }
 
+    async function seekDeckTo(targetSeconds) {
+        if (!deckState.trackId || deckState.isLive || deckState.duration <= 0) return;
+        const clamped = Math.max(0, Math.min(deckState.duration - 0.5, targetSeconds));
+        try {
+            const res = await fetch('/admin/api/player/seek', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ time: clamped })
+            });
+            if (res.ok) {
+                deckState.elapsed = clamped;
+                renderDeckProgress();
+            }
+        } catch (_) {}
+    }
+
+    if (djDeckProgressTrack) {
+        djDeckProgressTrack.addEventListener('click', (e) => {
+            if (!deckState.trackId || deckState.isLive || deckState.duration <= 0) return;
+            const rect = djDeckProgressTrack.getBoundingClientRect();
+            const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+            seekDeckTo(ratio * deckState.duration);
+        });
+        djDeckProgressTrack.addEventListener('keydown', (e) => {
+            if (e.key === 'ArrowRight') {
+                e.preventDefault();
+                seekDeckTo(deckState.elapsed + 5);
+            } else if (e.key === 'ArrowLeft') {
+                e.preventDefault();
+                seekDeckTo(deckState.elapsed - 5);
+            }
+        });
+    }
+
+    function updateLoopButtonUI(looping) {
+        deckState.isLooping = Boolean(looping);
+        if (!btnDjLoop) return;
+        btnDjLoop.setAttribute('aria-pressed', deckState.isLooping ? 'true' : 'false');
+        btnDjLoop.classList.toggle('btn-primary', deckState.isLooping);
+        btnDjLoop.classList.toggle('btn-secondary', !deckState.isLooping);
+        btnDjLoop.textContent = deckState.isLooping ? '🔁 Looping' : '🔁 Loop';
+    }
+
+    function switchQueueMiniTab(tab) {
+        const isPending = tab === 'pending';
+        if (btnDjTabUpnext) btnDjTabUpnext.classList.toggle('active', !isPending);
+        if (btnDjTabPending) btnDjTabPending.classList.toggle('active', isPending);
+        if (djUpNextList) djUpNextList.style.display = isPending ? 'none' : '';
+        if (djPendingList) djPendingList.style.display = isPending ? '' : 'none';
+    }
+    if (btnDjTabUpnext) btnDjTabUpnext.addEventListener('click', () => switchQueueMiniTab('upnext'));
+    if (btnDjTabPending) btnDjTabPending.addEventListener('click', () => switchQueueMiniTab('pending'));
+
     async function fetchDeckStatus() {
         try {
             const [npRes, stRes, qRes] = await Promise.all([
@@ -1102,6 +1403,7 @@
 
                 if (!data.track) {
                     deckState.trackId = null;
+                    updateLoopButtonUI(false);
                     if (djDeckStatusPill) {
                         djDeckStatusPill.textContent = 'STANDBY';
                         djDeckStatusPill.className = 'pill dj-pill-off';
@@ -1111,6 +1413,7 @@
                     if (djDeckDedication) djDeckDedication.style.display = 'none';
                     renderDeckArt('');
                 } else {
+                    updateLoopButtonUI(Boolean(data.track.is_looping));
                     if (djDeckStatusPill) {
                         djDeckStatusPill.textContent = deckState.isPaused
                             ? 'PAUSED'
@@ -1147,59 +1450,196 @@
                 if (djMusicVolumeVal) djMusicVolumeVal.textContent = `${pct}%`;
             }
 
-            if (qRes.ok && djUpNextList) {
+            if (qRes.ok) {
                 const queue = await qRes.json();
-                const upcoming = Array.isArray(queue)
-                    ? queue.filter(item => String(item.status || '').toLowerCase() === 'approved').slice(0, 5)
-                    : [];
-                if (upcoming.length === 0) {
-                    const empty = document.createElement('div');
-                    empty.className = 'dj-upnext-empty';
-                    empty.textContent = 'No upcoming approved tracks.';
-                    djUpNextList.replaceChildren(empty);
-                } else {
-                    const frag = document.createDocumentFragment();
-                    upcoming.forEach((item, idx) => {
-                        const row = document.createElement('div');
-                        row.className = 'dj-upnext-row';
-                        const text = document.createElement('div');
-                        text.className = 'dj-upnext-row-text';
-                        const ded = item.dedication ? ` · 💬 ${item.dedication}` : '';
-                        text.textContent = `${idx + 1}. ${item.title || 'Unknown'} — ${item.artist || 'Unknown'}${ded}`;
-                        row.appendChild(text);
-                        if (Number(item.vote_count) > 0) {
-                            const votes = document.createElement('span');
-                            votes.className = 'badge badge-approved';
-                            votes.textContent = `▲ ${item.vote_count}`;
-                            row.appendChild(votes);
-                        }
-                        frag.appendChild(row);
-                    });
-                    djUpNextList.replaceChildren(frag);
+                const allItems = Array.isArray(queue) ? queue : [];
+                const upcoming = allItems
+                    .filter(item => String(item.status || '').toLowerCase() === 'approved')
+                    .slice(0, 6);
+                const pending = allItems
+                    .filter(item => String(item.status || '').toLowerCase() === 'pending')
+                    .slice(0, 8);
+
+                if (djPendingCount) {
+                    if (pending.length > 0) {
+                        djPendingCount.textContent = String(pending.length);
+                        djPendingCount.style.display = '';
+                    } else {
+                        djPendingCount.style.display = 'none';
+                    }
+                }
+
+                if (djUpNextList) {
+                    if (upcoming.length === 0) {
+                        const empty = document.createElement('div');
+                        empty.className = 'dj-upnext-empty';
+                        empty.textContent = 'No upcoming approved tracks.';
+                        djUpNextList.replaceChildren(empty);
+                    } else {
+                        const frag = document.createDocumentFragment();
+                        upcoming.forEach((item, idx) => {
+                            const row = document.createElement('div');
+                            row.className = 'dj-upnext-row';
+                            const text = document.createElement('div');
+                            text.className = 'dj-upnext-row-text';
+                            const ded = item.dedication ? ` · 💬 ${item.dedication}` : '';
+                            text.textContent = `${idx + 1}. ${item.title || 'Unknown'} — ${item.artist || 'Unknown'}${ded}`;
+                            row.appendChild(text);
+
+                            const actions = document.createElement('div');
+                            actions.className = 'dj-upnext-actions';
+                            if (Number(item.vote_count) > 0) {
+                                const votes = document.createElement('span');
+                                votes.className = 'badge badge-approved';
+                                votes.textContent = `▲ ${item.vote_count}`;
+                                actions.appendChild(votes);
+                            }
+                            if (idx > 0) {
+                                const nextBtn = document.createElement('button');
+                                nextBtn.type = 'button';
+                                nextBtn.className = 'dj-mini-btn';
+                                nextBtn.dataset.djPlayNext = String(item.id);
+                                nextBtn.title = 'Promote to Play Next';
+                                nextBtn.textContent = '⏫';
+                                actions.appendChild(nextBtn);
+                            }
+                            row.appendChild(actions);
+                            frag.appendChild(row);
+                        });
+                        djUpNextList.replaceChildren(frag);
+                    }
+                }
+
+                if (djPendingList) {
+                    if (pending.length === 0) {
+                        const empty = document.createElement('div');
+                        empty.className = 'dj-upnext-empty';
+                        empty.textContent = 'No pending guest requests.';
+                        djPendingList.replaceChildren(empty);
+                    } else {
+                        const frag = document.createDocumentFragment();
+                        pending.forEach((item) => {
+                            const row = document.createElement('div');
+                            row.className = 'dj-upnext-row';
+                            const text = document.createElement('div');
+                            text.className = 'dj-upnext-row-text';
+                            text.textContent = `${item.title || 'Unknown'} — ${item.artist || 'Unknown'}`;
+                            row.appendChild(text);
+
+                            const actions = document.createElement('div');
+                            actions.className = 'dj-upnext-actions';
+                            const okBtn = document.createElement('button');
+                            okBtn.type = 'button';
+                            okBtn.className = 'dj-mini-btn';
+                            okBtn.dataset.djApprove = String(item.id);
+                            okBtn.title = 'Approve';
+                            okBtn.textContent = '✅';
+
+                            const rejBtn = document.createElement('button');
+                            rejBtn.type = 'button';
+                            rejBtn.className = 'dj-mini-btn dj-mini-btn-danger';
+                            rejBtn.dataset.djReject = String(item.id);
+                            rejBtn.title = 'Reject';
+                            rejBtn.textContent = '✖';
+
+                            actions.append(okBtn, rejBtn);
+                            row.appendChild(actions);
+                            frag.appendChild(row);
+                        });
+                        djPendingList.replaceChildren(frag);
+                    }
                 }
             }
         } catch (_) {}
     }
 
-    if (btnDjPause) {
-        btnDjPause.addEventListener('click', async () => {
+    if (djUpNextList) {
+        djUpNextList.addEventListener('click', async (e) => {
+            const btn = e.target.closest('[data-dj-play-next]');
+            if (!btn) return;
             try {
-                const res = await fetch('/admin/api/player/pause', { method: 'POST' });
-                if (!res.ok) showToast('Could not toggle pause', 'error');
-                fetchDeckStatus();
+                const res = await fetch(
+                    `/admin/api/requests/${encodeURIComponent(btn.dataset.djPlayNext)}/play-next`,
+                    { method: 'POST' }
+                );
+                if (res.ok) {
+                    showToast('Track promoted to Play Next', 'success');
+                    fetchDeckStatus();
+                }
             } catch (_) {}
         });
     }
 
-    if (btnDjNext) {
-        btnDjNext.addEventListener('click', async () => {
+    if (djPendingList) {
+        djPendingList.addEventListener('click', async (e) => {
+            const approveBtn = e.target.closest('[data-dj-approve]');
+            if (approveBtn) {
+                try {
+                    const res = await fetch(
+                        `/admin/api/requests/${encodeURIComponent(approveBtn.dataset.djApprove)}/approve`,
+                        { method: 'POST' }
+                    );
+                    if (res.ok) {
+                        showToast('Request approved', 'success');
+                        fetchDeckStatus();
+                    }
+                } catch (_) {}
+                return;
+            }
+            const rejectBtn = e.target.closest('[data-dj-reject]');
+            if (rejectBtn) {
+                try {
+                    const res = await fetch(
+                        `/admin/api/requests/${encodeURIComponent(rejectBtn.dataset.djReject)}/reject`,
+                        {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({ reason: 'Declined from DJ Console' })
+                        }
+                    );
+                    if (res.ok) {
+                        showToast('Request rejected');
+                        fetchDeckStatus();
+                    }
+                } catch (_) {}
+            }
+        });
+    }
+
+    async function toggleDeckPause() {
+        try {
+            const res = await fetch('/admin/api/player/pause', { method: 'POST' });
+            if (!res.ok) showToast('Could not toggle pause', 'error');
+            fetchDeckStatus();
+        } catch (_) {}
+    }
+
+    async function advanceDeckNext() {
+        try {
+            const res = await fetch('/admin/api/player/advance', { method: 'POST' });
+            if (!res.ok) {
+                const data = await res.json().catch(() => ({}));
+                showToast(data.detail || 'No next track to advance to', 'error');
+            }
+            fetchDeckStatus();
+        } catch (_) {}
+    }
+
+    if (btnDjPause) btnDjPause.addEventListener('click', toggleDeckPause);
+    if (btnDjNext) btnDjNext.addEventListener('click', advanceDeckNext);
+    if (btnDjLoop) {
+        btnDjLoop.addEventListener('click', async () => {
+            if (!deckState.trackId) return;
             try {
-                const res = await fetch('/admin/api/player/advance', { method: 'POST' });
-                if (!res.ok) {
+                const res = await fetch(
+                    `/admin/api/requests/${encodeURIComponent(deckState.trackId)}/toggle_loop`,
+                    { method: 'POST' }
+                );
+                if (res.ok) {
                     const data = await res.json().catch(() => ({}));
-                    showToast(data.detail || 'No next track to advance to', 'error');
+                    updateLoopButtonUI(Boolean(data.is_looping));
+                    showToast(data.is_looping ? 'Track loop enabled' : 'Track loop disabled');
                 }
-                fetchDeckStatus();
             } catch (_) {}
         });
     }
@@ -1223,17 +1663,113 @@
         });
     }
 
-    // ---- Live DJ Soundboard Pads + 1–9 / 0 Hotkeys ----
+    // ---- Program Feed Cue Monitor (/api/stream/live.mp3) ----
+    function stopProgramCue() {
+        isProgramCueOn = false;
+        if (djProgramAudio) {
+            djProgramAudio.pause();
+            djProgramAudio.removeAttribute('src');
+            djProgramAudio.load();
+        }
+        if (djProgramVol) djProgramVol.disabled = true;
+        if (djProgramVolVal) djProgramVolVal.textContent = 'Off';
+        if (btnDjProgramCue) {
+            btnDjProgramCue.setAttribute('aria-pressed', 'false');
+            btnDjProgramCue.classList.remove('btn-primary');
+            btnDjProgramCue.classList.add('btn-secondary');
+        }
+    }
+
+    function startProgramCue() {
+        if (!djProgramAudio) return;
+        isProgramCueOn = true;
+        const pct = djProgramVol ? parseInt(djProgramVol.value, 10) : 70;
+        djProgramAudio.volume = Math.max(0, Math.min(1, pct / 100));
+        if (djProgramVol) djProgramVol.disabled = false;
+        if (djProgramVolVal) djProgramVolVal.textContent = `${pct}%`;
+        if (btnDjProgramCue) {
+            btnDjProgramCue.setAttribute('aria-pressed', 'true');
+            btnDjProgramCue.classList.remove('btn-secondary');
+            btnDjProgramCue.classList.add('btn-primary');
+        }
+        djProgramAudio.src = `/api/stream/live.mp3?t=${Date.now()}`;
+        const p = djProgramAudio.play();
+        if (p && typeof p.catch === 'function') {
+            p.catch(() => {
+                showToast('Could not autoplay Program Cue stream', 'error');
+                stopProgramCue();
+            });
+        }
+    }
+
+    if (btnDjProgramCue) {
+        btnDjProgramCue.addEventListener('click', () => {
+            if (isProgramCueOn) stopProgramCue();
+            else startProgramCue();
+        });
+    }
+    if (djProgramVol) {
+        djProgramVol.addEventListener('input', () => {
+            const pct = parseInt(djProgramVol.value, 10);
+            if (djProgramVolVal) djProgramVolVal.textContent = `${pct}%`;
+            if (djProgramAudio) djProgramAudio.volume = Math.max(0, Math.min(1, pct / 100));
+            savePrefs();
+        });
+    }
+
+    // ---- Live TV Banner Announcement Push ----
+    async function pushTvAnnouncement(message) {
+        try {
+            const res = await fetch('/api/dj/announcement', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ message })
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                showToast(data.detail || 'Could not update TV banner', 'error');
+                return;
+            }
+            if (djAnnounceInput) djAnnounceInput.value = data.ticker_text || '';
+            showToast(
+                data.ticker_text ? 'TV announcement updated!' : 'TV announcement cleared',
+                'success'
+            );
+        } catch (_) {
+            showToast('Network error updating TV banner', 'error');
+        }
+    }
+
+    if (djAnnounceForm) {
+        djAnnounceForm.addEventListener('submit', (e) => {
+            e.preventDefault();
+            pushTvAnnouncement(djAnnounceInput ? djAnnounceInput.value.trim() : '');
+        });
+    }
+    if (btnDjAnnounceClear) {
+        btnDjAnnounceClear.addEventListener('click', () => pushTvAnnouncement(''));
+    }
+
+    // ---- Live DJ Soundboard Pads + SFX Gain + 1–9 / 0 Hotkeys ----
+    if (djSfxGain) {
+        djSfxGain.addEventListener('input', () => {
+            if (djSfxGainVal) djSfxGainVal.textContent = `${djSfxGain.value}%`;
+            savePrefs();
+        });
+    }
+
     async function triggerSoundboardClip(clipId, padEl) {
         if (padEl) {
             padEl.classList.add('fired');
             setTimeout(() => padEl.classList.remove('fired'), 260);
         }
+        const sfxPct = djSfxGain ? parseInt(djSfxGain.value, 10) : 100;
+        const gainVal = Math.max(0.1, Math.min(2.0, sfxPct / 100));
         try {
             const res = await fetch(`/api/soundboard/${encodeURIComponent(clipId)}/trigger`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: '{}'
+                body: JSON.stringify({ gain: gainVal })
             });
             if (!res.ok) {
                 const data = await res.json().catch(() => ({}));
@@ -1296,11 +1832,9 @@
             triggerSoundboardClip(btn.dataset.clipId, btn);
         });
     }
-    if (btnDjStopSfx) {
-        btnDjStopSfx.addEventListener('click', stopAllSoundboard);
-    }
+    if (btnDjStopSfx) btnDjStopSfx.addEventListener('click', stopAllSoundboard);
 
-    // ---- Studio Keyboard Hotkeys ----
+    // ---- Studio Keyboard Hotkeys (Customizable) ----
     function isEditableTarget(el) {
         if (!el) return false;
         const tag = (el.tagName || '').toUpperCase();
@@ -1322,11 +1856,15 @@
 
         if (e.repeat) return;
         const k = (e.key || '').toLowerCase();
-        if (k === 'm') {
+        if (k === hotkeys.mute) {
             isMicMuted = !isMicMuted;
             applyMuteGainAndUI();
-        } else if (k === 't') {
+        } else if (k === hotkeys.talkover) {
             setTalkover(!isTalkoverActive);
+        } else if (k === hotkeys.pause) {
+            toggleDeckPause();
+        } else if (k === hotkeys.next) {
+            advanceDeckNext();
         } else if (k === '0' || e.key === 'Escape') {
             stopAllSoundboard();
         } else if (k >= '1' && k <= '9') {
@@ -1361,8 +1899,10 @@
     window.addEventListener('load', () => {
         clearCanvas();
         renderDeckArt('');
+        syncHotkeyInputsAndBadges();
         applyMonitorGain();
         applyMuteGainAndUI();
+        updateGateControlsUI();
         updateTalkoverUI(false);
         refreshMicDevices(initialPrefs.micDeviceId);
         loadDjSoundboard();
@@ -1374,6 +1914,9 @@
             es.addEventListener('queue_updated', () => { fetchDeckStatus(); });
             es.addEventListener('player_updated', () => {
                 fetchDeckStatus();
+                fetchDjStatus();
+            });
+            es.addEventListener('display_updated', () => {
                 fetchDjStatus();
             });
         }
