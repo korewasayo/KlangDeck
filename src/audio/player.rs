@@ -942,6 +942,11 @@ impl AudioPlayer {
 
     pub fn toggle_pause(&self) -> bool {
         let mut guard = self.inner.lock().expect("player lock poisoned");
+        if !guard.is_playing {
+            guard.is_paused = false;
+            guard.pause_started = None;
+            return false;
+        }
         guard.is_paused = !guard.is_paused;
         if guard.is_paused {
             guard.pause_started = Some(Instant::now());
@@ -1997,6 +2002,9 @@ mod tests {
         assert!(!player.play("nonexistent_track.mp3", 0.0));
         assert!(!player.play_live("ftp://invalid.example.com/stream"));
         assert!(!player.preload_next(1, "nonexistent_next.mp3", None));
+        // Toggling pause while stopped must be a no-op so stopped decks never display "Paused"
+        assert!(!player.toggle_pause());
+        assert!(!player.get_status().is_paused);
 
         player.set_volume(1.5);
         assert_eq!(player.get_status().volume, 1.0);

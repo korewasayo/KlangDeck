@@ -26,6 +26,32 @@ const SILENCE_TICK_BYTES: [u8; 3840] = [0u8; 3840];
 const SILENCE_TICK_INTERVAL: Duration = Duration::from_millis(20);
 const SILENCE_GAP_THRESHOLD: Duration = Duration::from_millis(60);
 const HEALTHY_RUN_RESET: Duration = Duration::from_secs(15);
+const ICECAST_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_STDERR_CAPTURE_BYTES: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IcecastWriteOutcome {
+    Ok,
+    Reload,
+    Closed,
+    TimedOut,
+}
+
+async fn write_icecast_pcm<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut W,
+    bytes: &[u8],
+    reload_rx: &mut watch::Receiver<u64>,
+    timeout: Duration,
+) -> IcecastWriteOutcome {
+    tokio::select! {
+        _ = reload_rx.changed() => IcecastWriteOutcome::Reload,
+        res = tokio::time::timeout(timeout, writer.write_all(bytes)) => match res {
+            Ok(Ok(())) => IcecastWriteOutcome::Ok,
+            Ok(Err(_)) => IcecastWriteOutcome::Closed,
+            Err(_) => IcecastWriteOutcome::TimedOut,
+        },
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IcecastConfig {
@@ -585,7 +611,27 @@ impl IcecastRelay {
             let _ = child.kill().await;
             return Some("FFmpeg Icecast stdin pipe unavailable".to_string());
         };
-        let mut stderr = child.stderr.take();
+        // Drain stderr continuously in a bounded ring buffer so FFmpeg can never
+        // block on a full OS pipe buffer during long streaming sessions.
+        let stderr_task = child.stderr.take().map(|mut err_pipe| {
+            tokio::spawn(async move {
+                let mut ring = Vec::<u8>::new();
+                let mut tmp = [0u8; 512];
+                loop {
+                    match err_pipe.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            ring.extend_from_slice(&tmp[..n]);
+                            if ring.len() > MAX_STDERR_CAPTURE_BYTES {
+                                let excess = ring.len() - MAX_STDERR_CAPTURE_BYTES;
+                                ring.drain(..excess);
+                            }
+                        }
+                    }
+                }
+                ring
+            })
+        });
 
         {
             let mut guard = self.inner.lock().expect("icecast relay lock poisoned");
@@ -606,7 +652,7 @@ impl IcecastRelay {
         silence_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         let mut reload_requested = false;
-        let mut write_failed = false;
+        let mut write_failure: Option<&'static str> = None;
 
         loop {
             tokio::select! {
@@ -617,20 +663,42 @@ impl IcecastRelay {
                 res = pcm_rx.recv() => match res {
                     Ok(pcm) => {
                         last_audio_at = tokio::time::Instant::now();
-                        if stdin.write_all(&pcm).await.is_err() {
-                            write_failed = true;
-                            break;
+                        match write_icecast_pcm(&mut stdin, &pcm, reload_rx, ICECAST_WRITE_TIMEOUT).await {
+                            IcecastWriteOutcome::Ok => {}
+                            IcecastWriteOutcome::Reload => {
+                                reload_requested = true;
+                                break;
+                            }
+                            IcecastWriteOutcome::Closed => {
+                                write_failure = Some("Icecast stream connection closed by remote server");
+                                break;
+                            }
+                            IcecastWriteOutcome::TimedOut => {
+                                write_failure = Some("Icecast stream stalled while writing audio");
+                                break;
+                            }
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(broadcast::error::RecvError::Closed) => break,
                 },
                 _ = silence_tick.tick() => {
-                    if last_audio_at.elapsed() >= SILENCE_GAP_THRESHOLD
-                        && stdin.write_all(&SILENCE_TICK_BYTES).await.is_err()
-                    {
-                        write_failed = true;
-                        break;
+                    if last_audio_at.elapsed() >= SILENCE_GAP_THRESHOLD {
+                        match write_icecast_pcm(&mut stdin, &SILENCE_TICK_BYTES, reload_rx, ICECAST_WRITE_TIMEOUT).await {
+                            IcecastWriteOutcome::Ok => {}
+                            IcecastWriteOutcome::Reload => {
+                                reload_requested = true;
+                                break;
+                            }
+                            IcecastWriteOutcome::Closed => {
+                                write_failure = Some("Icecast stream connection closed by remote server");
+                                break;
+                            }
+                            IcecastWriteOutcome::TimedOut => {
+                                write_failure = Some("Icecast stream stalled while writing audio");
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -641,22 +709,26 @@ impl IcecastRelay {
         let _ = child.wait().await;
 
         if reload_requested {
+            if let Some(handle) = stderr_task {
+                handle.abort();
+            }
             info!("📡 Icecast relay reloading configuration...");
             return None;
         }
 
-        let mut err_buf = Vec::new();
-        if let Some(ref mut err_pipe) = stderr {
-            let mut tmp = [0u8; 512];
-            if let Ok(n) = err_pipe.read(&mut tmp).await {
-                err_buf.extend_from_slice(&tmp[..n]);
+        let err_buf = if let Some(handle) = stderr_task {
+            match tokio::time::timeout(Duration::from_millis(250), handle).await {
+                Ok(Ok(bytes)) => bytes,
+                _ => Vec::new(),
             }
-        }
+        } else {
+            Vec::new()
+        };
         let stderr_text = String::from_utf8_lossy(&err_buf).trim().to_string();
         let reason = if !stderr_text.is_empty() {
             scrub_secret(&stderr_text, &cfg.password)
-        } else if write_failed {
-            "Icecast stream connection closed by remote server".to_string()
+        } else if let Some(msg) = write_failure {
+            msg.to_string()
         } else {
             "Icecast encoder exited unexpectedly".to_string()
         };
@@ -751,5 +823,36 @@ mod tests {
         assert!(!scrubbed.contains("p@ss"));
         assert!(!scrubbed.contains("p%40ss"));
         assert!(scrubbed.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn write_icecast_pcm_cancels_stalled_pipe_on_reload_and_times_out() {
+        // Tiny 16-byte duplex pipe with nobody reading -> write_all blocks immediately
+        let (mut writer, _reader) = tokio::io::duplex(16);
+        let (reload_tx, mut reload_rx) = watch::channel(0u64);
+        let big_payload = vec![0u8; 1024];
+
+        let tx_bg = reload_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let _ = tx_bg.send(1);
+        });
+
+        let outcome =
+            write_icecast_pcm(&mut writer, &big_payload, &mut reload_rx, Duration::from_secs(5))
+                .await;
+        assert_eq!(outcome, IcecastWriteOutcome::Reload);
+
+        // Without a reload signal, a stalled pipe times out cleanly instead of hanging forever
+        let (mut writer2, _reader2) = tokio::io::duplex(16);
+        let (_tx2, mut rx2) = watch::channel(0u64);
+        let timed_out = write_icecast_pcm(
+            &mut writer2,
+            &big_payload,
+            &mut rx2,
+            Duration::from_millis(30),
+        )
+        .await;
+        assert_eq!(timed_out, IcecastWriteOutcome::TimedOut);
     }
 }

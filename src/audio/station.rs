@@ -749,23 +749,33 @@ async fn handle_silence_timeout(
     generation: u64,
     silent_secs: u32,
 ) {
-    if player.current_generation() != generation {
-        return;
-    }
+    let (stalled_title, stalled_artist) = {
+        let _guard = advance_lock.lock().await;
+        if player.current_generation() != generation {
+            return;
+        }
 
-    let stalled: Option<(i64, String, Option<String>)> = sqlx::query_as(
-        "SELECT id, title, artist FROM music_requests WHERE status = 'playing' ORDER BY id DESC LIMIT 1",
-    )
-    .fetch_optional(db)
-    .await
-    .ok()
-    .flatten();
+        let stalled: Option<(i64, String, Option<String>)> = sqlx::query_as(
+            "SELECT id, title, artist FROM music_requests WHERE status = 'playing' ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten();
 
-    let (stalled_title, stalled_artist) = if let Some((id, title, artist)) = stalled {
-        mark_request_history_skipped(db, id).await;
-        (title, artist.unwrap_or_default())
-    } else {
-        ("Active Stream".to_string(), String::new())
+        if let Some((id, title, artist)) = stalled {
+            // Clear `is_looping` so failover never re-queues a broken/silent looping track forever.
+            let _ = sqlx::query(
+                "UPDATE music_requests SET is_looping = 0 WHERE id = ? AND status = 'playing'",
+            )
+            .bind(id)
+            .execute(db)
+            .await;
+            mark_request_history_skipped(db, id).await;
+            (title, artist.unwrap_or_default())
+        } else {
+            ("Active Stream".to_string(), String::new())
+        }
     };
 
     let recovered_id = match advance_queue(
@@ -1151,5 +1161,36 @@ mod tests {
         let ranked = rank_auto_dj_candidates(candidates, Some("/a.mp3"), &cooldowns);
         let ids: Vec<i64> = ranked.iter().map(|r| r.id).collect();
         assert_eq!(ids, vec![4, 3, 2, 1]);
+    }
+
+    #[tokio::test]
+    async fn silence_timeout_clears_loop_flag_so_silent_track_does_not_replay_forever() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+        let player = make_player(&dir);
+        let lock = Arc::new(Mutex::new(()));
+        let (events_tx, _) = broadcast::channel(16);
+
+        let looping_id = sqlx::query(
+            "INSERT INTO music_requests (title, artist, status, is_looping, source_type) \
+             VALUES ('Silent Loop Track', 'Dead Air', 'playing', 1, 'upload')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        let gen = player.current_generation();
+        handle_silence_timeout(&pool, &player, &lock, &events_tx, gen, 15).await;
+
+        let (status, is_looping): (String, i64) =
+            sqlx::query_as("SELECT status, is_looping FROM music_requests WHERE id = ?")
+                .bind(looping_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(status, "played");
+        assert_eq!(is_looping, 0);
     }
 }

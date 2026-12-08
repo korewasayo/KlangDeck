@@ -676,7 +676,7 @@ async fn dj_handover(
     )
     .await;
 
-    state.player.mixer().set_manual_talkover(false);
+    state.player.mixer().on_dj_disconnect();
     state.emit_event(crate::web::app::AppEvent::PlayerUpdated);
 
     Ok(Json(json!({
@@ -1080,7 +1080,7 @@ async fn handle_dj_socket(
                                         .handover_for_session(session_id, target, &state.active_dj)
                                         .is_ok()
                                     {
-                                        state.player.mixer().set_manual_talkover(false);
+                                        state.player.mixer().on_dj_disconnect();
                                         state.emit_event(crate::web::app::AppEvent::PlayerUpdated);
                                         let _ = socket
                                             .send(Message::Close(Some(CloseFrame {
@@ -1174,10 +1174,10 @@ async fn handle_dj_socket(
         .dj_coordinator
         .release_live_checked(session_id, &state.active_dj);
     if was_owner {
-        state.emit_event(crate::web::app::AppEvent::PlayerUpdated);
-    }
-    if was_owner && promoted.is_none() {
+        // Always clear talkover and flush the outgoing DJ's PCM ring buffer — even when
+        // another queued DJ is promoted — so stale talkover/audio never leaks to the next DJ.
         state.player.mixer().on_dj_disconnect();
+        state.emit_event(crate::web::app::AppEvent::PlayerUpdated);
     }
     if let Some(next_name) = promoted {
         info!(
