@@ -487,9 +487,16 @@ async fn post_track_reaction(
     headers: HeaderMap,
     Json(payload): Json<PostReactionPayload>,
 ) -> Result<Json<Value>, ApiError> {
-    let user = state
-        .require_permission(&headers, peer_ip_from_opt(connect_info), "view_queue")
-        .await?;
+    let peer = peer_ip_from_opt(connect_info);
+    let user = state.require_permission(&headers, peer, "view_queue").await?;
+    let ip = get_client_ip(peer, &headers);
+
+    if let Some(ban) = get_ban_status(&state.db, Some(user.id), Some(&ip))
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+    {
+        return Err(ApiError::forbidden(format!("Access blocked: {}", ban.reason)));
+    }
 
     let Some(reaction) = normalize_reaction(&payload.reaction) else {
         return Err(ApiError::bad_request(
@@ -832,9 +839,17 @@ async fn get_guest_favorites(
         .require_permission(&headers, peer_ip_from_opt(connect_info), "view_queue")
         .await?;
 
-    let items = list_guest_favorites(&state.db, user.id)
+    let display_cfg = load_display_config(&state.db).await;
+    let allow_catalog =
+        display_cfg.public_guest_library_browse || has_permission(&user.role, "manage_requests");
+    let mut items = list_guest_favorites(&state.db, user.id)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
+    if !allow_catalog {
+        for item in &mut items {
+            item.can_instant_request = false;
+        }
+    }
     Ok(Json(json!({ "items": items })))
 }
 
@@ -850,12 +865,27 @@ async fn toggle_guest_favorite(
     headers: HeaderMap,
     Json(payload): Json<ToggleFavoritePayload>,
 ) -> Result<Json<Value>, ApiError> {
-    let user = state
-        .require_permission(&headers, peer_ip_from_opt(connect_info), "view_queue")
-        .await?;
+    let peer = peer_ip_from_opt(connect_info);
+    let user = state.require_permission(&headers, peer, "view_queue").await?;
+    let ip = get_client_ip(peer, &headers);
+
+    if let Some(ban) = get_ban_status(&state.db, Some(user.id), Some(&ip))
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+    {
+        return Err(ApiError::forbidden(format!("Access blocked: {}", ban.reason)));
+    }
 
     let outcome = match (payload.media_library_id, payload.request_id) {
         (Some(lib_id), _) if lib_id > 0 => {
+            let display_cfg = load_display_config(&state.db).await;
+            if !display_cfg.public_guest_library_browse
+                && !has_permission(&user.role, "manage_requests")
+            {
+                return Err(ApiError::forbidden(
+                    "Venue catalog browsing is currently disabled by the station host.",
+                ));
+            }
             toggle_guest_favorite_by_library(&state.db, user.id, lib_id)
                 .await
                 .map_err(|e| ApiError::internal(e.to_string()))?
@@ -1743,5 +1773,155 @@ mod tests {
         assert_eq!(man_json["name"], "Neon Lounge — Music Requests");
         assert_eq!(man_json["short_name"], "Neon Lounge");
         assert_eq!(man_json["theme_color"], "#a855f7");
+    }
+
+    #[tokio::test]
+    async fn reactions_and_favorites_enforce_bans_and_private_catalog_flag() {
+        let (app, state, _dir, admin_token, guest_token, _admin_id) = setup_test_env().await;
+        state.rate_limiter.set_max_requests(100);
+
+        let guest_id: i64 = sqlx::query_scalar("SELECT id FROM users WHERE username = 'guest_fan'")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+
+        let lib_id = sqlx::query(
+            "INSERT INTO media_library (title, artist, mp3_path, duration_seconds, source_type) \
+             VALUES ('Secret Track', 'Private Artist', 'secret.mp3', 200.0, 'upload')",
+        )
+        .execute(&state.db)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        let playing_id = sqlx::query(
+            "INSERT INTO music_requests (title, artist, status, source_type, library_id) \
+             VALUES ('On Air Song', 'Live Band', 'playing', 'text_request', ?)",
+        )
+        .bind(lib_id)
+        .execute(&state.db)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        // Disable public_guest_library_browse
+        let _ = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PATCH)
+                    .uri("/admin/api/display")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::from(
+                        json!({ "public_guest_library_browse": false }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // Guest cannot probe/bookmark arbitrary media_library_id while catalog browsing is disabled
+        let probe_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/requests/favorites/toggle")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={guest_token}"))
+                    .body(Body::from(json!({ "media_library_id": lib_id }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(probe_res.status(), StatusCode::FORBIDDEN);
+
+        // Guest CAN bookmark the currently playing track by request_id, and can_instant_request
+        // degrades cleanly to false while catalog browsing is disabled
+        let ok_fav = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/requests/favorites/toggle")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={guest_token}"))
+                    .body(Body::from(json!({ "request_id": playing_id }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_fav.status(), StatusCode::OK);
+
+        let favs_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/requests/favorites")
+                    .header(header::COOKIE, format!("session_token={guest_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let favs_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(favs_res.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(favs_json["items"][0]["can_instant_request"], false);
+
+        // Ban the guest -> reactions and favorite toggles must both return 403 Forbidden
+        let _ = crate::security::auth::create_manual_ban(
+            &state.db,
+            Some(guest_id),
+            None,
+            "Spam",
+            60,
+        )
+        .await
+        .unwrap();
+
+        let react_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/requests/now-playing/react")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={guest_token}"))
+                    .body(Body::from(json!({ "reaction": "fire" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(react_res.status(), StatusCode::FORBIDDEN);
+
+        let fav_banned = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/requests/favorites/toggle")
+                    .header(header::HOST, "localhost:8000")
+                    .header(header::ORIGIN, "http://localhost:8000")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::COOKIE, format!("session_token={guest_token}"))
+                    .body(Body::from(json!({ "request_id": playing_id }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fav_banned.status(), StatusCode::FORBIDDEN);
     }
 }

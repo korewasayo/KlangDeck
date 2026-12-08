@@ -1020,7 +1020,7 @@
         }
     }
 
-    async function requestCatalogTrack(mediaId) {
+    async function requestCatalogTrack(mediaId, fallbackQuery, fallbackArtist) {
         const dedEl = document.getElementById('catalog-dedication');
         const dedication = dedEl ? dedEl.value.trim() : '';
         try {
@@ -1029,6 +1029,10 @@
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ dedication })
             });
+            if (res.status === 403 && fallbackQuery) {
+                await submitTextTrack(fallbackQuery, fallbackArtist || '', '');
+                return;
+            }
             const data = await res.json().catch(() => ({}));
             if (!res.ok) {
                 showToast(data.detail || t('toast_submit_failed', 'Failed to submit request'), 'error');
@@ -1157,11 +1161,10 @@
                 reqBtn.type = 'button';
                 reqBtn.className = 'btn btn-primary btn-sm';
                 reqBtn.textContent = t('btn_quick_request', 'Request');
+                reqBtn.dataset.favQuery = item.source_url || `${item.title} ${item.artist}`.trim();
+                reqBtn.dataset.favArtist = item.artist || '';
                 if (item.can_instant_request && item.media_library_id) {
                     reqBtn.dataset.favInstantId = String(item.media_library_id);
-                } else {
-                    reqBtn.dataset.favQuery = item.source_url || `${item.title} ${item.artist}`.trim();
-                    reqBtn.dataset.favArtist = item.artist || '';
                 }
                 meta.appendChild(reqBtn);
 
@@ -1187,7 +1190,11 @@
             const instBtn = e.target.closest('[data-fav-instant-id]');
             if (instBtn) {
                 instBtn.disabled = true;
-                await requestCatalogTrack(instBtn.dataset.favInstantId);
+                await requestCatalogTrack(
+                    instBtn.dataset.favInstantId,
+                    instBtn.dataset.favQuery || '',
+                    instBtn.dataset.favArtist || ''
+                );
                 instBtn.disabled = false;
                 return;
             }
