@@ -193,7 +193,10 @@
         }
         if (tabId === 'soundboard') fetchSoundboard();
         if (tabId === 'automation') fetchAutomationTab();
-        if (tabId === 'channels') fetchChannels();
+        if (tabId === 'channels') {
+            fetchChannels();
+            fetchIcecastSettings();
+        }
         if (tabId === 'links') fetchLinks();
         if (tabId === 'invite') fetchInviteCodes();
         if (tabId === 'users') fetchUsers();
@@ -1745,7 +1748,72 @@
         });
     }
 
-    // ---- Audio Quality & Mixer Settings ----
+    // ---- Audio Quality & Broadcast DSP Settings ----
+    function dbfsToMeterPercent(db) {
+        if (!Number.isFinite(db) || db <= -60) return 0;
+        return Math.max(0, Math.min(100, ((db + 60) / 60) * 100));
+    }
+
+    function applyVuBar(fillId, dbId, rmsDb, peakDb) {
+        const fill = document.getElementById(fillId);
+        const label = document.getElementById(dbId);
+        const pct = dbfsToMeterPercent(peakDb);
+        if (fill) {
+            fill.style.width = `${pct}%`;
+            if (peakDb >= -2.0) {
+                fill.style.background = 'var(--accent-red)';
+            } else if (peakDb >= -10.0) {
+                fill.style.background = 'var(--accent-yellow)';
+            } else {
+                fill.style.background = 'var(--accent-green)';
+            }
+        }
+        if (label) {
+            label.textContent = rmsDb <= -60 ? '-∞ dB' : `${peakDb.toFixed(1)} dB`;
+        }
+    }
+
+    function updateLimiterIndicator(grDb) {
+        const el = document.getElementById('audio-limiter-gr-indicator');
+        if (!el) return;
+        const val = Number.isFinite(grDb) ? grDb : 0;
+        if (val < -0.2) {
+            el.className = 'badge badge-pending';
+            el.textContent = `Limiter GR: ${val.toFixed(1)} dB`;
+        } else {
+            el.className = 'badge badge-played';
+            el.textContent = 'Limiter: 0.0 dB';
+        }
+    }
+
+    function updateEqValueLabels() {
+        const low = document.getElementById('audio-eq-low');
+        const mid = document.getElementById('audio-eq-mid');
+        const high = document.getElementById('audio-eq-high');
+        const lowVal = document.getElementById('audio-eq-low-val');
+        const midVal = document.getElementById('audio-eq-mid-val');
+        const highVal = document.getElementById('audio-eq-high-val');
+        if (low && lowVal) lowVal.textContent = Number(low.value).toFixed(1);
+        if (mid && midVal) midVal.textContent = Number(mid.value).toFixed(1);
+        if (high && highVal) highVal.textContent = Number(high.value).toFixed(1);
+    }
+
+    ['audio-eq-low', 'audio-eq-mid', 'audio-eq-high'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.addEventListener('input', updateEqValueLabels);
+    });
+
+    const btnEqFlat = document.getElementById('btn-eq-flat');
+    if (btnEqFlat) {
+        btnEqFlat.addEventListener('click', () => {
+            ['audio-eq-low', 'audio-eq-mid', 'audio-eq-high'].forEach(id => {
+                const el = document.getElementById(id);
+                if (el) el.value = '0';
+            });
+            updateEqValueLabels();
+        });
+    }
+
     function updateDuckIndicator(duckingActive, duckGain) {
         const el = document.getElementById('audio-duck-indicator');
         if (!el) return;
@@ -1759,6 +1827,22 @@
         }
     }
 
+    async function pollAudioMeters() {
+        if (document.visibilityState !== 'visible') return;
+        const activePane = document.querySelector('.tab-pane.active');
+        if (!activePane || activePane.id !== 'tab-queue') return;
+        try {
+            const m = await fetchAPI('/admin/api/audio/meters');
+            applyVuBar('vu-left-fill', 'vu-left-db', m.left_rms_db, m.left_peak_db);
+            applyVuBar('vu-right-fill', 'vu-right-db', m.right_rms_db, m.right_peak_db);
+            updateLimiterIndicator(m.limiter_gr_db);
+            if (typeof m.ducking_active === 'boolean') {
+                const linearDuck = Math.pow(10, (Number(m.duck_gain_db) || 0) / 20);
+                updateDuckIndicator(m.ducking_active, linearDuck);
+            }
+        } catch (_) {}
+    }
+
     async function fetchAudioSettings() {
         try {
             const cfg = await fetchAPI('/admin/api/audio/settings');
@@ -1768,6 +1852,15 @@
             const duckEl = document.getElementById('audio-auto-duck');
             const duckDbEl = document.getElementById('audio-duck-db');
             const djMixEl = document.getElementById('audio-dj-mix');
+            const eqEnEl = document.getElementById('audio-eq-enabled');
+            const eqLowEl = document.getElementById('audio-eq-low');
+            const eqMidEl = document.getElementById('audio-eq-mid');
+            const eqHighEl = document.getElementById('audio-eq-high');
+            const limEnEl = document.getElementById('audio-limiter-enabled');
+            const limCeilEl = document.getElementById('audio-limiter-ceiling');
+            const silEnEl = document.getElementById('audio-silence-enabled');
+            const silThrEl = document.getElementById('audio-silence-threshold');
+            const silTimeEl = document.getElementById('audio-silence-timeout');
 
             if (loudnormEl) loudnormEl.checked = Boolean(cfg.loudness_normalize);
             if (lufsEl) lufsEl.value = String(cfg.loudness_target_lufs);
@@ -1775,6 +1868,16 @@
             if (duckEl) duckEl.checked = Boolean(cfg.auto_duck_enabled);
             if (duckDbEl) duckDbEl.value = String(cfg.auto_duck_db);
             if (djMixEl) djMixEl.checked = Boolean(cfg.dj_mix_into_music);
+            if (eqEnEl) eqEnEl.checked = Boolean(cfg.eq_enabled);
+            if (eqLowEl) eqLowEl.value = String(cfg.eq_low_db ?? 0);
+            if (eqMidEl) eqMidEl.value = String(cfg.eq_mid_db ?? 0);
+            if (eqHighEl) eqHighEl.value = String(cfg.eq_high_db ?? 0);
+            if (limEnEl) limEnEl.checked = Boolean(cfg.limiter_enabled);
+            if (limCeilEl) limCeilEl.value = String(cfg.limiter_ceiling_db ?? -0.5);
+            if (silEnEl) silEnEl.checked = Boolean(cfg.silence_detect_enabled);
+            if (silThrEl) silThrEl.value = String(cfg.silence_threshold_db ?? -55);
+            if (silTimeEl) silTimeEl.value = String(cfg.silence_timeout_secs ?? 15);
+            updateEqValueLabels();
             updateDuckIndicator(Boolean(cfg.ducking_active), cfg.duck_gain);
         } catch (e) {
             console.error('Failed to load audio settings', e);
@@ -1792,11 +1895,149 @@
                     crossfade_secs: parseFloat(document.getElementById('audio-crossfade').value),
                     auto_duck_enabled: document.getElementById('audio-auto-duck').checked,
                     auto_duck_db: parseFloat(document.getElementById('audio-duck-db').value),
-                    dj_mix_into_music: document.getElementById('audio-dj-mix').checked
+                    dj_mix_into_music: document.getElementById('audio-dj-mix').checked,
+                    eq_enabled: Boolean((document.getElementById('audio-eq-enabled') || {}).checked),
+                    eq_low_db: parseFloat((document.getElementById('audio-eq-low') || {}).value || '0'),
+                    eq_mid_db: parseFloat((document.getElementById('audio-eq-mid') || {}).value || '0'),
+                    eq_high_db: parseFloat((document.getElementById('audio-eq-high') || {}).value || '0'),
+                    limiter_enabled: Boolean((document.getElementById('audio-limiter-enabled') || {}).checked),
+                    limiter_ceiling_db: parseFloat((document.getElementById('audio-limiter-ceiling') || {}).value || '-0.5'),
+                    silence_detect_enabled: Boolean((document.getElementById('audio-silence-enabled') || {}).checked),
+                    silence_threshold_db: parseFloat((document.getElementById('audio-silence-threshold') || {}).value || '-55'),
+                    silence_timeout_secs: parseInt((document.getElementById('audio-silence-timeout') || {}).value || '15', 10)
                 };
                 const saved = await fetchAPI('/admin/api/audio/settings', 'PATCH', payload);
                 updateDuckIndicator(Boolean(saved.ducking_active), saved.duck_gain);
-                showToast('Audio settings updated');
+                showToast('Audio & DSP settings updated');
+            } catch (err) {
+                showToast(err.message, 'error');
+            }
+        });
+    }
+
+    // ---- Icecast2 / Shoutcast Source Relay ----
+    function renderIcecastStatus(config, status) {
+        const badge = document.getElementById('icecast-status-badge');
+        const urlEl = document.getElementById('icecast-listen-url');
+        const errEl = document.getElementById('icecast-error-line');
+        const st = (status && status.state) || 'disabled';
+        if (badge) {
+            badge.textContent = st.toUpperCase();
+            if (st === 'streaming') badge.className = 'badge badge-playing';
+            else if (st === 'connecting') badge.className = 'badge badge-pending';
+            else if (st === 'error') badge.className = 'badge badge-rejected';
+            else badge.className = 'badge badge-played';
+        }
+        if (urlEl) {
+            const parts = [];
+            if (config && config.public_listen_url) {
+                parts.push(`Mount URL: ${config.public_listen_url}`);
+            } else {
+                parts.push('Relay the live post-mixer broadcast feed to an external Icecast2 mountpoint.');
+            }
+            if (status && status.reconnect_count > 0) {
+                parts.push(`Reconnects: ${status.reconnect_count}`);
+            }
+            urlEl.textContent = parts.join(' · ');
+        }
+        if (errEl) {
+            if (status && status.last_error) {
+                errEl.style.display = '';
+                errEl.textContent = `Last error: ${status.last_error}`;
+            } else {
+                errEl.style.display = 'none';
+                errEl.textContent = '';
+            }
+        }
+    }
+
+    async function fetchIcecastSettings() {
+        try {
+            const data = await fetchAPI('/admin/api/icecast');
+            const cfg = data.config || {};
+            const setVal = (id, v) => {
+                const el = document.getElementById(id);
+                if (el && v !== undefined && v !== null) el.value = String(v);
+            };
+            const setChk = (id, v) => {
+                const el = document.getElementById(id);
+                if (el) el.checked = Boolean(v);
+            };
+            setChk('ice-enabled', cfg.enabled);
+            setVal('ice-host', cfg.host || '');
+            setVal('ice-port', cfg.port || 8000);
+            setVal('ice-mount', cfg.mount || '/klangdeck.mp3');
+            setVal('ice-format', cfg.format || 'mp3');
+            setVal('ice-bitrate', cfg.bitrate_kbps || 192);
+            setVal('ice-username', cfg.username || 'source');
+            setVal('ice-stream-name', cfg.stream_name || 'KlangDeck Radio');
+            setVal('ice-stream-genre', cfg.stream_genre || 'Various');
+            setVal('ice-stream-desc', cfg.stream_description || 'Live broadcast powered by KlangDeck');
+            setChk('ice-public', cfg.public);
+            const pwEl = document.getElementById('ice-password');
+            if (pwEl) {
+                pwEl.value = '';
+                pwEl.placeholder = cfg.password_configured
+                    ? 'Password configured (leave blank to keep)'
+                    : 'Enter Icecast source password';
+            }
+            renderIcecastStatus(cfg, data.status);
+        } catch (err) {
+            console.error('Failed to fetch Icecast settings', err);
+        }
+    }
+
+    async function pollIcecastStatus() {
+        if (document.visibilityState !== 'visible') return;
+        try {
+            const data = await fetchAPI('/admin/api/icecast');
+            renderIcecastStatus(data.config || {}, data.status);
+        } catch (_) {}
+    }
+
+    const icecastForm = document.getElementById('icecast-form');
+    if (icecastForm) {
+        icecastForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            try {
+                const payload = {
+                    enabled: document.getElementById('ice-enabled').checked,
+                    host: document.getElementById('ice-host').value.trim(),
+                    port: parseInt(document.getElementById('ice-port').value || '8000', 10),
+                    mount: document.getElementById('ice-mount').value.trim(),
+                    format: document.getElementById('ice-format').value,
+                    bitrate_kbps: parseInt(document.getElementById('ice-bitrate').value || '192', 10),
+                    username: document.getElementById('ice-username').value.trim(),
+                    stream_name: document.getElementById('ice-stream-name').value.trim(),
+                    stream_genre: document.getElementById('ice-stream-genre').value.trim(),
+                    stream_description: document.getElementById('ice-stream-desc').value.trim(),
+                    public: document.getElementById('ice-public').checked
+                };
+                const pwEl = document.getElementById('ice-password');
+                const pw = pwEl ? pwEl.value : '';
+                if (pw) payload.password = pw;
+                const saved = await fetchAPI('/admin/api/icecast', 'PATCH', payload);
+                if (pwEl) {
+                    pwEl.value = '';
+                    pwEl.placeholder = (saved.config && saved.config.password_configured)
+                        ? 'Password configured (leave blank to keep)'
+                        : 'Enter Icecast source password';
+                }
+                renderIcecastStatus(saved.config, saved.status);
+                showToast('Icecast relay settings saved');
+            } catch (err) {
+                showToast(err.message, 'error');
+            }
+        });
+    }
+
+    const icecastReconnectBtn = document.getElementById('btn-icecast-reconnect');
+    if (icecastReconnectBtn) {
+        icecastReconnectBtn.addEventListener('click', async () => {
+            try {
+                await fetchAPI('/admin/api/icecast/reconnect', 'POST', {});
+                showToast('Icecast relay reconnecting...');
+                setTimeout(fetchIcecastSettings, 800);
             } catch (err) {
                 showToast(err.message, 'error');
             }
@@ -2731,6 +2972,8 @@
             if (evtReq) evtReq.checked = Boolean(cfg.notify_on_new_request);
             if (evtDj) evtDj.checked = Boolean(cfg.notify_on_dj_live);
             if (evtSkip) evtSkip.checked = Boolean(cfg.notify_on_skip);
+            const evtSilence = document.getElementById('wh-evt-silence');
+            if (evtSilence) evtSilence.checked = cfg.notify_on_silence !== false;
         } catch (err) {
             console.error('Failed to load webhook settings', err);
         }
@@ -2749,7 +2992,8 @@
                     telegram_chat_id: document.getElementById('wh-telegram-chat-id').value.trim(),
                     notify_on_new_request: document.getElementById('wh-evt-request').checked,
                     notify_on_dj_live: document.getElementById('wh-evt-dj').checked,
-                    notify_on_skip: document.getElementById('wh-evt-skip').checked
+                    notify_on_skip: document.getElementById('wh-evt-skip').checked,
+                    notify_on_silence: Boolean((document.getElementById('wh-evt-silence') || {}).checked)
                 };
                 await fetchAPI('/admin/api/webhooks', 'PATCH', payload);
                 showToast('Webhook settings saved');
@@ -3514,10 +3758,12 @@
     fetchQueue();
     fetchAudioSettings();
     fetchPlaylists().then(fetchStationRules);
+    setInterval(pollAudioMeters, 250);
     setInterval(() => {
         const activePane = document.querySelector('.tab-pane.active');
         if (activePane && activePane.id === 'tab-channels' && !isDraggingRouteGain) {
             fetchChannels();
+            pollIcecastStatus();
         }
     }, 3000);
     setInterval(() => {

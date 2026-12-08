@@ -583,6 +583,37 @@
         canvasCtx.stroke();
     }
 
+    const djMasterLFill = document.getElementById('dj-master-l-fill');
+    const djMasterLDb = document.getElementById('dj-master-l-db');
+    const djMasterRFill = document.getElementById('dj-master-r-fill');
+    const djMasterRDb = document.getElementById('dj-master-r-db');
+
+    function applyMasterMeter(fillEl, dbEl, rmsDb, peakDb) {
+        const pct = (!Number.isFinite(peakDb) || peakDb <= -60)
+            ? 0
+            : Math.max(0, Math.min(100, ((peakDb + 60) / 60) * 100));
+        if (fillEl) {
+            fillEl.style.width = `${pct}%`;
+            if (peakDb >= -2.0) fillEl.style.background = 'var(--accent-red)';
+            else if (peakDb >= -10.0) fillEl.style.background = 'var(--accent-yellow)';
+            else fillEl.style.background = 'var(--accent-green)';
+        }
+        if (dbEl) {
+            dbEl.textContent = rmsDb <= -60 ? '-∞ dB' : `${peakDb.toFixed(1)} dB`;
+        }
+    }
+
+    async function pollMasterOutputMeters() {
+        if (document.visibilityState !== 'visible' || (!djMasterLFill && !djMasterRFill)) return;
+        try {
+            const res = await fetch('/admin/api/audio/meters');
+            if (!res.ok) return;
+            const m = await res.json();
+            applyMasterMeter(djMasterLFill, djMasterLDb, m.left_rms_db, m.left_peak_db);
+            applyMasterMeter(djMasterRFill, djMasterRDb, m.right_rms_db, m.right_peak_db);
+        } catch (_) {}
+    }
+
     window.addEventListener('load', () => {
         clearCanvas();
         loadDjSoundboard();
@@ -590,6 +621,7 @@
         setInterval(() => {
             if (!isStreaming) fetchDjStatus();
         }, 5000);
+        setInterval(pollMasterOutputMeters, 350);
     });
     window.addEventListener('resize', () => {
         if (!isStreaming) clearCanvas();

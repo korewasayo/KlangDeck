@@ -227,32 +227,92 @@
             </div>
             <div class="card" style="background-color: var(--bg-element); margin-bottom: 16px; padding: 14px;">
                 <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:10px; gap:8px; flex-wrap:wrap;">
-                    <h4 style="margin:0;">Audio Quality &amp; Mixer</h4>
-                    <span id="audio-duck-indicator" class="badge badge-played">Ducking: Idle</span>
+                    <h4 style="margin:0;">Audio Quality &amp; Broadcast DSP</h4>
+                    <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+                        <span id="audio-limiter-gr-indicator" class="badge badge-played">Limiter: 0.0 dB</span>
+                        <span id="audio-duck-indicator" class="badge badge-played">Ducking: Idle</span>
+                    </div>
                 </div>
-                <form id="audio-settings-form" class="flex-row" style="align-items: flex-end; flex-wrap: wrap; gap: 14px;">
-                    <div class="form-group" style="margin-bottom:0;">
-                        <label><input type="checkbox" id="audio-loudnorm" checked> Loudness Norm</label>
+                <!-- Live Stereo Master VU Meters -->
+                <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-bottom: 12px; padding: 10px; background: var(--bg-main); border-radius: 8px;">
+                    <div style="display:flex; align-items:center; gap:8px;">
+                        <span style="font-size:0.78rem; font-weight:700; width:16px; color:var(--text-secondary);">L</span>
+                        <div style="flex:1; height:10px; background:rgba(255,255,255,0.1); border-radius:4px; overflow:hidden;">
+                            <div id="vu-left-fill" style="height:100%; width:0%; background:var(--accent-green); transition:width 0.12s linear;"></div>
+                        </div>
+                        <span id="vu-left-db" style="font-size:0.78rem; width:58px; text-align:right; font-variant-numeric:tabular-nums; color:var(--text-secondary);">-∞ dB</span>
                     </div>
-                    <div class="form-group" style="margin-bottom:0;">
-                        <label for="audio-target-lufs">Target (LUFS)</label>
-                        <input type="number" id="audio-target-lufs" class="form-control" value="-14" min="-30" max="-5" step="0.5" style="width: 90px;">
+                    <div style="display:flex; align-items:center; gap:8px;">
+                        <span style="font-size:0.78rem; font-weight:700; width:16px; color:var(--text-secondary);">R</span>
+                        <div style="flex:1; height:10px; background:rgba(255,255,255,0.1); border-radius:4px; overflow:hidden;">
+                            <div id="vu-right-fill" style="height:100%; width:0%; background:var(--accent-green); transition:width 0.12s linear;"></div>
+                        </div>
+                        <span id="vu-right-db" style="font-size:0.78rem; width:58px; text-align:right; font-variant-numeric:tabular-nums; color:var(--text-secondary);">-∞ dB</span>
                     </div>
-                    <div class="form-group" style="margin-bottom:0;">
-                        <label for="audio-crossfade">Crossfade (s)</label>
-                        <input type="number" id="audio-crossfade" class="form-control" value="2" min="0" max="10" step="0.5" style="width: 85px;">
+                </div>
+                <form id="audio-settings-form" style="display:flex; flex-direction:column; gap:12px;">
+                    <div class="flex-row" style="align-items: flex-end; flex-wrap: wrap; gap: 14px;">
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label><input type="checkbox" id="audio-loudnorm" checked> Loudness Norm</label>
+                        </div>
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label for="audio-target-lufs">Target (LUFS)</label>
+                            <input type="number" id="audio-target-lufs" class="form-control" value="-14" min="-30" max="-5" step="0.5" style="width: 90px;">
+                        </div>
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label for="audio-crossfade">Crossfade (s)</label>
+                            <input type="number" id="audio-crossfade" class="form-control" value="2" min="0" max="10" step="0.5" style="width: 85px;">
+                        </div>
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label><input type="checkbox" id="audio-auto-duck" checked> DJ Auto-Duck</label>
+                        </div>
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label for="audio-duck-db">Duck (dB)</label>
+                            <input type="number" id="audio-duck-db" class="form-control" value="-12" min="-30" max="0" step="1" style="width: 85px;">
+                        </div>
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label><input type="checkbox" id="audio-dj-mix"> Mix DJ into Music</label>
+                        </div>
                     </div>
-                    <div class="form-group" style="margin-bottom:0;">
-                        <label><input type="checkbox" id="audio-auto-duck" checked> DJ Auto-Duck</label>
+                    <div class="flex-row" style="align-items: flex-end; flex-wrap: wrap; gap: 14px; padding-top:8px; border-top:1px solid var(--border-color);">
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label><input type="checkbox" id="audio-eq-enabled"> 3-Band EQ</label>
+                        </div>
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label for="audio-eq-low">Bass 120Hz (<span id="audio-eq-low-val">0.0</span> dB)</label>
+                            <input type="range" id="audio-eq-low" min="-12" max="12" step="0.5" value="0" style="width: 110px;">
+                        </div>
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label for="audio-eq-mid">Mid 1kHz (<span id="audio-eq-mid-val">0.0</span> dB)</label>
+                            <input type="range" id="audio-eq-mid" min="-12" max="12" step="0.5" value="0" style="width: 110px;">
+                        </div>
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label for="audio-eq-high">Treble 8kHz (<span id="audio-eq-high-val">0.0</span> dB)</label>
+                            <input type="range" id="audio-eq-high" min="-12" max="12" step="0.5" value="0" style="width: 110px;">
+                        </div>
+                        <button type="button" id="btn-eq-flat" class="btn btn-secondary btn-sm">Flat</button>
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label><input type="checkbox" id="audio-limiter-enabled" checked> Peak Limiter</label>
+                        </div>
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label for="audio-limiter-ceiling">Ceiling (dBFS)</label>
+                            <input type="number" id="audio-limiter-ceiling" class="form-control" value="-0.5" min="-6.0" max="-0.1" step="0.1" style="width: 88px;">
+                        </div>
                     </div>
-                    <div class="form-group" style="margin-bottom:0;">
-                        <label for="audio-duck-db">Duck (dB)</label>
-                        <input type="number" id="audio-duck-db" class="form-control" value="-12" min="-30" max="0" step="1" style="width: 85px;">
+                    <div class="flex-row" style="align-items: flex-end; flex-wrap: wrap; gap: 14px; padding-top:8px; border-top:1px solid var(--border-color);">
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label><input type="checkbox" id="audio-silence-enabled" checked> Silence Watchdog (Auto-Failover)</label>
+                        </div>
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label for="audio-silence-threshold">Threshold (dBFS)</label>
+                            <input type="number" id="audio-silence-threshold" class="form-control" value="-55" min="-70" max="-30" step="1" style="width: 95px;">
+                        </div>
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label for="audio-silence-timeout">Timeout (s)</label>
+                            <input type="number" id="audio-silence-timeout" class="form-control" value="15" min="5" max="120" step="1" style="width: 88px;">
+                        </div>
+                        <button type="submit" class="btn btn-primary btn-sm">💾 Save Audio &amp; DSP</button>
                     </div>
-                    <div class="form-group" style="margin-bottom:0;">
-                        <label><input type="checkbox" id="audio-dj-mix"> Mix DJ into Music</label>
-                    </div>
-                    <button type="submit" class="btn btn-primary btn-sm">Save Audio</button>
                 </form>
             </div>
             <div class="card" style="background-color: var(--bg-element); margin-bottom: 16px; padding: 14px;">
@@ -708,6 +768,84 @@
                     </table>
                 </div>
             </div>
+
+            <!-- Icecast2 / Shoutcast Source Output Relay -->
+            <div class="card" style="background-color: var(--bg-element); margin-top: 20px;">
+                <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; margin-bottom:10px;">
+                    <h4 style="margin:0;">📡 Icecast2 / Shoutcast Source Relay</h4>
+                    <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+                        <span id="icecast-status-badge" class="badge badge-played">DISABLED</span>
+                        <button type="button" id="btn-icecast-reconnect" class="btn btn-secondary btn-sm">🔄 Reconnect</button>
+                    </div>
+                </div>
+                <p id="icecast-listen-url" style="font-size:0.84rem; color:var(--text-secondary); margin-top:0; margin-bottom:8px;">Relay the live post-mixer broadcast feed to an external Icecast2 mountpoint.</p>
+                <p id="icecast-error-line" style="display:none; font-size:0.84rem; color:var(--accent-red); margin-top:0; margin-bottom:10px;"></p>
+                <form id="icecast-form" style="display:flex; flex-direction:column; gap:10px;">
+                    <div class="flex-row" style="align-items: flex-end; flex-wrap: wrap; gap: 12px;">
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label><input type="checkbox" id="ice-enabled"> Enable Relay</label>
+                        </div>
+                        <div class="form-group" style="margin-bottom:0; flex:1; min-width:160px;">
+                            <label for="ice-host">Host</label>
+                            <input type="text" id="ice-host" class="form-control" placeholder="icecast.example.com">
+                        </div>
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label for="ice-port">Port</label>
+                            <input type="number" id="ice-port" class="form-control" value="8000" min="1" max="65535" style="width:90px;">
+                        </div>
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label for="ice-mount">Mountpoint</label>
+                            <input type="text" id="ice-mount" class="form-control" value="/klangdeck.mp3" style="width:155px;">
+                        </div>
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label for="ice-format">Codec</label>
+                            <select id="ice-format" class="form-control" style="width:110px;">
+                                <option value="mp3">MP3</option>
+                                <option value="ogg">Ogg Opus</option>
+                            </select>
+                        </div>
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label for="ice-bitrate">Bitrate</label>
+                            <select id="ice-bitrate" class="form-control" style="width:105px;">
+                                <option value="64">64 kbps</option>
+                                <option value="96">96 kbps</option>
+                                <option value="128">128 kbps</option>
+                                <option value="192" selected>192 kbps</option>
+                                <option value="256">256 kbps</option>
+                                <option value="320">320 kbps</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="flex-row" style="align-items: flex-end; flex-wrap: wrap; gap: 12px;">
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label for="ice-username">Source User</label>
+                            <input type="text" id="ice-username" class="form-control" value="source" style="width:120px;">
+                        </div>
+                        <div class="form-group" style="margin-bottom:0; flex:1; min-width:160px;">
+                            <label for="ice-password">Source Password</label>
+                            <input type="password" id="ice-password" class="form-control" placeholder="Leave blank to keep stored password" autocomplete="new-password">
+                        </div>
+                        <div class="form-group" style="margin-bottom:0; flex:1; min-width:150px;">
+                            <label for="ice-stream-name">Stream Name</label>
+                            <input type="text" id="ice-stream-name" class="form-control" value="KlangDeck Radio" maxlength="100">
+                        </div>
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label for="ice-stream-genre">Genre</label>
+                            <input type="text" id="ice-stream-genre" class="form-control" value="Various" maxlength="64" style="width:120px;">
+                        </div>
+                        <div class="form-group" style="margin-bottom:0;">
+                            <label><input type="checkbox" id="ice-public"> Public Directory</label>
+                        </div>
+                    </div>
+                    <div class="flex-row" style="align-items: flex-end; flex-wrap: wrap; gap: 12px;">
+                        <div class="form-group" style="margin-bottom:0; flex:1; min-width:220px;">
+                            <label for="ice-stream-desc">Description</label>
+                            <input type="text" id="ice-stream-desc" class="form-control" value="Live broadcast powered by KlangDeck" maxlength="200">
+                        </div>
+                        <button type="submit" class="btn btn-primary btn-sm">💾 Save &amp; Apply Relay</button>
+                    </div>
+                </form>
+            </div>
         </div>
 
         <!-- Access Links Tab -->
@@ -1044,6 +1182,7 @@
                         <label><input type="checkbox" id="wh-evt-request" checked> New Requests</label>
                         <label><input type="checkbox" id="wh-evt-dj" checked> DJ Live</label>
                         <label><input type="checkbox" id="wh-evt-skip" checked> Track Skips</label>
+                        <label><input type="checkbox" id="wh-evt-silence" checked> Silence Alerts</label>
                         <button type="submit" class="btn btn-primary btn-sm">💾 Save Webhooks</button>
                     </div>
                 </form>
