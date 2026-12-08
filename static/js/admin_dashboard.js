@@ -186,10 +186,13 @@
 
         if (tabId === 'queue') {
             fetchQueue();
-            fetchStationRules();
+            fetchPlaylists().then(fetchStationRules);
         }
-        if (tabId === 'library') fetchLibrary();
+        if (tabId === 'library') {
+            fetchPlaylists().then(fetchLibrary);
+        }
         if (tabId === 'soundboard') fetchSoundboard();
+        if (tabId === 'automation') fetchAutomationTab();
         if (tabId === 'channels') fetchChannels();
         if (tabId === 'links') fetchLinks();
         if (tabId === 'invite') fetchInviteCodes();
@@ -662,6 +665,138 @@
     }
 
     // ---- Station Rules & Content Filters ----
+    let cachedPlaylists = [];
+
+    function syncPlaylistDropdowns(selectedAutoDjPlaylistId) {
+        const list = Array.isArray(cachedPlaylists) ? cachedPlaylists : [];
+
+        const ruleSelect = document.getElementById('rule-auto-dj-playlist');
+        if (ruleSelect) {
+            const currentVal = selectedAutoDjPlaylistId !== undefined
+                ? (selectedAutoDjPlaylistId ? String(selectedAutoDjPlaylistId) : '')
+                : ruleSelect.value;
+            const frag = document.createDocumentFragment();
+            const allOpt = document.createElement('option');
+            allOpt.value = '';
+            allOpt.textContent = 'All Media Library';
+            frag.appendChild(allOpt);
+            list.forEach(pl => {
+                const opt = document.createElement('option');
+                opt.value = String(pl.id);
+                opt.textContent = `${pl.name} (${pl.track_count || 0})`;
+                frag.appendChild(opt);
+            });
+            ruleSelect.replaceChildren(frag);
+            ruleSelect.value = currentVal;
+        }
+
+        const libFilter = document.getElementById('library-playlist-filter');
+        if (libFilter) {
+            const prev = libFilter.value;
+            const frag = document.createDocumentFragment();
+            const allOpt = document.createElement('option');
+            allOpt.value = '';
+            allOpt.textContent = 'All Playlists';
+            frag.appendChild(allOpt);
+            list.forEach(pl => {
+                const opt = document.createElement('option');
+                opt.value = String(pl.id);
+                opt.textContent = `${pl.name} (${pl.track_count || 0})`;
+                frag.appendChild(opt);
+            });
+            libFilter.replaceChildren(frag);
+            if (prev && list.some(p => String(p.id) === prev)) {
+                libFilter.value = prev;
+            }
+        }
+
+        const schedSelect = document.getElementById('sched-playlist');
+        if (schedSelect) {
+            const prev = schedSelect.value;
+            const frag = document.createDocumentFragment();
+            if (list.length === 0) {
+                const emptyOpt = document.createElement('option');
+                emptyOpt.value = '';
+                emptyOpt.textContent = 'Create a playlist in Media Library first';
+                frag.appendChild(emptyOpt);
+            } else {
+                list.forEach(pl => {
+                    const opt = document.createElement('option');
+                    opt.value = String(pl.id);
+                    opt.textContent = `${pl.name} (${pl.track_count || 0})`;
+                    frag.appendChild(opt);
+                });
+            }
+            schedSelect.replaceChildren(frag);
+            if (prev && list.some(p => String(p.id) === prev)) {
+                schedSelect.value = prev;
+            }
+        }
+    }
+
+    function renderPlaylistsBar() {
+        const bar = document.getElementById('library-playlists-bar');
+        if (!bar) return;
+        if (!cachedPlaylists.length) {
+            const msg = document.createElement('span');
+            msg.style.fontSize = '0.85rem';
+            msg.style.color = 'var(--text-secondary)';
+            msg.textContent = 'No playlists yet. Create one above to organize Auto-DJ moods.';
+            bar.replaceChildren(msg);
+            return;
+        }
+        const libFilter = document.getElementById('library-playlist-filter');
+        const activeFilter = libFilter ? libFilter.value : '';
+        const frag = document.createDocumentFragment();
+        cachedPlaylists.forEach(pl => {
+            const wrap = document.createElement('span');
+            wrap.style.display = 'inline-flex';
+            wrap.style.alignItems = 'center';
+            wrap.style.gap = '4px';
+            wrap.style.padding = '3px 8px';
+            wrap.style.borderRadius = '999px';
+            wrap.style.fontSize = '0.82rem';
+            wrap.style.border = activeFilter === String(pl.id)
+                ? '1px solid var(--accent-green)'
+                : '1px solid var(--border-color)';
+            wrap.style.background = activeFilter === String(pl.id)
+                ? 'rgba(29, 185, 84, 0.16)'
+                : 'var(--bg-main)';
+
+            const filterBtn = createButton('btn btn-secondary btn-sm', `${pl.name} (${pl.track_count || 0})`, {
+                playlistChipFilter: pl.id
+            });
+            filterBtn.style.background = 'transparent';
+            filterBtn.style.border = 'none';
+            filterBtn.style.padding = '0 4px';
+            if (pl.description) filterBtn.title = pl.description;
+
+            const delBtn = createButton('btn btn-danger btn-sm', '×', {
+                playlistChipDelete: pl.id,
+                playlistName: pl.name
+            });
+            delBtn.style.padding = '0 6px';
+            delBtn.title = `Delete playlist ${pl.name}`;
+
+            wrap.append(filterBtn, delBtn);
+            frag.appendChild(wrap);
+        });
+        bar.replaceChildren(frag);
+    }
+
+    async function fetchPlaylists() {
+        try {
+            const data = await fetchAPI('/admin/api/playlists');
+            cachedPlaylists = Array.isArray(data.playlists) ? data.playlists : [];
+            syncPlaylistDropdowns(data.default_playlist_id);
+            renderPlaylistsBar();
+            return data;
+        } catch (err) {
+            console.error('Failed to fetch playlists', err);
+            return null;
+        }
+    }
+
     async function fetchStationRules() {
         try {
             const rules = await fetchAPI('/admin/api/station/rules');
@@ -669,6 +804,8 @@
             const autoDjEl = document.getElementById('rule-auto-dj');
             const maxDurEl = document.getElementById('rule-max-duration');
             const dupWinEl = document.getElementById('rule-dup-window');
+            const artistCdEl = document.getElementById('rule-artist-cooldown');
+            const autoDjPlEl = document.getElementById('rule-auto-dj-playlist');
             const libQuotaEl = document.getElementById('rule-library-max-mb');
             const skipThrEl = document.getElementById('rule-skip-threshold');
             const kwEl = document.getElementById('rule-blocked-keywords');
@@ -677,6 +814,10 @@
             if (autoDjEl) autoDjEl.checked = Boolean(rules.auto_dj_enabled);
             if (maxDurEl) maxDurEl.value = String(rules.max_duration_secs ?? 0);
             if (dupWinEl) dupWinEl.value = String(rules.duplicate_window_minutes ?? 0);
+            if (artistCdEl) artistCdEl.value = String(rules.artist_cooldown_minutes ?? 0);
+            if (autoDjPlEl) {
+                autoDjPlEl.value = rules.auto_dj_playlist_id ? String(rules.auto_dj_playlist_id) : '';
+            }
             if (libQuotaEl) libQuotaEl.value = String(rules.library_max_mb ?? 0);
             if (skipThrEl) skipThrEl.value = String(rules.skip_vote_threshold ?? 0);
             if (kwEl) kwEl.value = Array.isArray(rules.blocked_keywords) ? rules.blocked_keywords.join(', ') : '';
@@ -695,11 +836,17 @@
                     .split(/[,\n]/)
                     .map(s => s.trim())
                     .filter(Boolean);
+                const plSelect = document.getElementById('rule-auto-dj-playlist');
+                const parsedPlaylistId = plSelect && plSelect.value
+                    ? parseInt(plSelect.value, 10)
+                    : null;
                 const payload = {
                     auto_approve: document.getElementById('rule-auto-approve').checked,
                     auto_dj_enabled: document.getElementById('rule-auto-dj').checked,
                     max_duration_secs: parseInt(document.getElementById('rule-max-duration').value || '0', 10),
                     duplicate_window_minutes: parseInt(document.getElementById('rule-dup-window').value || '0', 10),
+                    artist_cooldown_minutes: parseInt((document.getElementById('rule-artist-cooldown') || {}).value || '0', 10),
+                    auto_dj_playlist_id: parsedPlaylistId,
                     library_max_mb: parseInt((document.getElementById('rule-library-max-mb') || {}).value || '0', 10),
                     skip_vote_threshold: parseInt((document.getElementById('rule-skip-threshold') || {}).value || '0', 10),
                     blocked_keywords: blockedKeywords
@@ -735,11 +882,13 @@
     async function fetchLibrary() {
         try {
             const searchEl = document.getElementById('library-search-input');
+            const filterEl = document.getElementById('library-playlist-filter');
             const q = searchEl ? searchEl.value.trim() : '';
-            const url = q
-                ? `/admin/api/library?q=${encodeURIComponent(q)}&limit=200`
-                : '/admin/api/library?limit=200';
-            const data = await fetchAPI(url);
+            const pid = filterEl ? filterEl.value : '';
+            const params = new URLSearchParams({ limit: '200' });
+            if (q) params.set('q', q);
+            if (pid) params.set('playlist_id', pid);
+            const data = await fetchAPI(`/admin/api/library?${params.toString()}`);
 
             const badge = document.getElementById('library-usage-badge');
             if (badge) {
@@ -752,10 +901,11 @@
             if (!tbody) return;
             const items = Array.isArray(data.items) ? data.items : [];
             if (items.length === 0) {
-                tbody.replaceChildren(createEmptyRow(7, 'No tracks in Media Library yet.'));
+                tbody.replaceChildren(createEmptyRow(8, 'No tracks match this Media Library filter.'));
                 return;
             }
 
+            const plMap = new Map(cachedPlaylists.map(p => [p.id, p.name]));
             const frag = document.createDocumentFragment();
             items.forEach(item => {
                 const tr = document.createElement('tr');
@@ -776,6 +926,55 @@
 
                 const tdPlays = document.createElement('td');
                 tdPlays.textContent = String(item.play_count || 0);
+
+                const tdPlaylists = document.createElement('td');
+                const plWrap = document.createElement('div');
+                plWrap.style.display = 'flex';
+                plWrap.style.flexWrap = 'wrap';
+                plWrap.style.gap = '4px';
+                plWrap.style.alignItems = 'center';
+                const memberIds = Array.isArray(item.playlist_ids) ? item.playlist_ids : [];
+                memberIds.forEach(mid => {
+                    const plName = plMap.get(mid);
+                    if (!plName) return;
+                    const chip = createButton('badge badge-approved', `${plName} ×`, {
+                        libAction: 'remove-playlist',
+                        libId: item.id,
+                        playlistId: mid
+                    });
+                    chip.style.border = 'none';
+                    chip.style.cursor = 'pointer';
+                    chip.title = `Remove from ${plName}`;
+                    plWrap.appendChild(chip);
+                });
+                const unassigned = cachedPlaylists.filter(p => !memberIds.includes(p.id));
+                if (unassigned.length > 0) {
+                    const addSel = document.createElement('select');
+                    addSel.className = 'form-control';
+                    addSel.style.width = 'auto';
+                    addSel.style.maxWidth = '135px';
+                    addSel.style.padding = '2px 6px';
+                    addSel.style.fontSize = '0.78rem';
+                    addSel.dataset.libAssignPlaylist = String(item.id);
+                    const defOpt = document.createElement('option');
+                    defOpt.value = '';
+                    defOpt.textContent = '+ Playlist';
+                    addSel.appendChild(defOpt);
+                    unassigned.forEach(p => {
+                        const o = document.createElement('option');
+                        o.value = String(p.id);
+                        o.textContent = p.name;
+                        addSel.appendChild(o);
+                    });
+                    plWrap.appendChild(addSel);
+                } else if (memberIds.length === 0) {
+                    const noneSpan = document.createElement('span');
+                    noneSpan.style.fontSize = '0.8rem';
+                    noneSpan.style.color = 'var(--text-secondary)';
+                    noneSpan.textContent = '-';
+                    plWrap.appendChild(noneSpan);
+                }
+                tdPlaylists.appendChild(plWrap);
 
                 const tdSrc = document.createElement('td');
                 const badgeEl = document.createElement('span');
@@ -800,7 +999,7 @@
                     libId: item.id
                 }));
 
-                tr.append(tdTitle, tdArtist, tdDur, tdSize, tdPlays, tdSrc, tdActions);
+                tr.append(tdTitle, tdArtist, tdDur, tdSize, tdPlays, tdPlaylists, tdSrc, tdActions);
                 frag.appendChild(tr);
             });
             tbody.replaceChildren(frag);
@@ -809,9 +1008,72 @@
         }
     }
 
+    const createPlaylistForm = document.getElementById('create-playlist-form');
+    if (createPlaylistForm) {
+        createPlaylistForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const nameEl = document.getElementById('new-playlist-name');
+            const descEl = document.getElementById('new-playlist-desc');
+            if (!nameEl || !nameEl.value.trim()) return;
+            try {
+                await fetchAPI('/admin/api/playlists', 'POST', {
+                    name: nameEl.value.trim(),
+                    description: descEl ? descEl.value.trim() : ''
+                });
+                createPlaylistForm.reset();
+                showToast('Playlist created');
+                await fetchPlaylists();
+                fetchLibrary();
+            } catch (err) {
+                showToast(err.message, 'error');
+            }
+        });
+    }
+
+    const playlistsBarEl = document.getElementById('library-playlists-bar');
+    if (playlistsBarEl) {
+        playlistsBarEl.addEventListener('click', async (e) => {
+            const filterBtn = e.target.closest('[data-playlist-chip-filter]');
+            if (filterBtn) {
+                const filterSel = document.getElementById('library-playlist-filter');
+                if (filterSel) {
+                    const target = filterBtn.dataset.playlistChipFilter;
+                    filterSel.value = filterSel.value === target ? '' : target;
+                    renderPlaylistsBar();
+                    fetchLibrary();
+                }
+                return;
+            }
+            const delBtn = e.target.closest('[data-playlist-chip-delete]');
+            if (delBtn) {
+                const pid = delBtn.dataset.playlistChipDelete;
+                const pname = delBtn.dataset.playlistName || 'this playlist';
+                if (!confirm(`Delete playlist "${pname}"? Tracks stay in the Media Library.`)) return;
+                try {
+                    await fetchAPI(`/admin/api/playlists/${encodeURIComponent(pid)}`, 'DELETE');
+                    showToast('Playlist deleted');
+                    await fetchPlaylists();
+                    fetchLibrary();
+                } catch (err) {
+                    showToast(err.message, 'error');
+                }
+            }
+        });
+    }
+
+    const libraryPlaylistFilter = document.getElementById('library-playlist-filter');
+    if (libraryPlaylistFilter) {
+        libraryPlaylistFilter.addEventListener('change', () => {
+            renderPlaylistsBar();
+            fetchLibrary();
+        });
+    }
+
     const libraryRefreshBtn = document.getElementById('btn-refresh-library');
     if (libraryRefreshBtn) {
-        libraryRefreshBtn.addEventListener('click', fetchLibrary);
+        libraryRefreshBtn.addEventListener('click', () => {
+            fetchPlaylists().then(fetchLibrary);
+        });
     }
 
     const playlistImportForm = document.getElementById('playlist-import-form');
@@ -870,14 +1132,38 @@
                     });
                     showToast(action === 'play-next' ? 'Queued as Play Next' : 'Added to queue from library');
                     fetchQueue();
+                } else if (action === 'remove-playlist') {
+                    const pid = btn.dataset.playlistId;
+                    await fetchAPI(`/admin/api/playlists/${encodeURIComponent(pid)}/tracks/${encodeURIComponent(id)}`, 'DELETE');
+                    showToast('Removed track from playlist');
+                    await fetchPlaylists();
+                    fetchLibrary();
                 } else if (action === 'delete') {
                     if (!confirm('Delete this track from the Media Library?')) return;
                     await fetchAPI(`/admin/api/library/${id}`, 'DELETE');
                     showToast('Deleted from Media Library');
+                    await fetchPlaylists();
                     fetchLibrary();
                 }
             } catch (err) {
                 showToast(err.message, 'error');
+            }
+        });
+        libraryTbody.addEventListener('change', async (e) => {
+            const sel = e.target.closest('select[data-lib-assign-playlist]');
+            if (!sel || !sel.value) return;
+            const libId = parseInt(sel.dataset.libAssignPlaylist, 10);
+            const pid = sel.value;
+            try {
+                await fetchAPI(`/admin/api/playlists/${encodeURIComponent(pid)}/tracks`, 'POST', {
+                    library_id: libId
+                });
+                showToast('Added track to playlist');
+                await fetchPlaylists();
+                fetchLibrary();
+            } catch (err) {
+                showToast(err.message, 'error');
+                sel.value = '';
             }
         });
     }
@@ -1003,6 +1289,459 @@
             } catch (err) {
                 showToast(err.message, 'error');
             }
+        });
+    }
+
+    // ---- Station Automation & Play History Recap ----
+    function formatRuntimeSummary(totalSecs) {
+        const s = Math.max(0, Math.floor(Number(totalSecs) || 0));
+        const hours = Math.floor(s / 3600);
+        const mins = Math.floor((s % 3600) / 60);
+        if (hours > 0) return `${hours}h ${mins}m`;
+        return `${mins}m`;
+    }
+
+    function renderRankedList(elId, rows, emptyLabel) {
+        const list = document.getElementById(elId);
+        if (!list) return;
+        if (!Array.isArray(rows) || rows.length === 0) {
+            const li = document.createElement('li');
+            li.style.listStyle = 'none';
+            li.style.color = 'var(--text-secondary)';
+            li.textContent = emptyLabel;
+            list.replaceChildren(li);
+            return;
+        }
+        const frag = document.createDocumentFragment();
+        rows.slice(0, 5).forEach(r => {
+            const li = document.createElement('li');
+            li.style.marginBottom = '4px';
+            const title = r.secondary ? `${r.label} — ${r.secondary}` : r.label;
+            li.textContent = `${title} (${r.count})`;
+            frag.appendChild(li);
+        });
+        list.replaceChildren(frag);
+    }
+
+    function updateHistoryExportLinks() {
+        const hoursEl = document.getElementById('recap-hours');
+        const hours = hoursEl ? hoursEl.value : '24';
+        const m3u = document.getElementById('btn-export-m3u');
+        const csv = document.getElementById('btn-export-csv');
+        const jsonLink = document.getElementById('btn-export-json');
+        if (m3u) m3u.href = `/admin/api/play-history/export?format=m3u&hours=${encodeURIComponent(hours)}`;
+        if (csv) csv.href = `/admin/api/play-history/export?format=csv&hours=${encodeURIComponent(hours)}`;
+        if (jsonLink) jsonLink.href = `/admin/api/play-history/export?format=json&hours=${encodeURIComponent(hours)}`;
+    }
+
+    async function fetchSchedules() {
+        try {
+            const data = await fetchAPI('/admin/api/automation/schedules');
+            const badge = document.getElementById('auto-dj-active-badge');
+            const timeEl = document.getElementById('automation-server-time');
+            if (timeEl && data.server_local_time) {
+                timeEl.textContent = `Server local time: ${data.server_local_time}`;
+            }
+            if (badge && data.active_source) {
+                const src = data.active_source;
+                if (!data.auto_dj_enabled) {
+                    badge.className = 'badge badge-played';
+                    badge.textContent = 'Auto-DJ: Off (enable in Station Rules)';
+                } else if (src.mode === 'scheduled') {
+                    badge.className = 'badge badge-playing';
+                    badge.textContent = `Auto-DJ Scheduled: ${src.schedule_name} → ${src.playlist_name}`;
+                } else if (src.mode === 'default_playlist') {
+                    badge.className = 'badge badge-approved';
+                    badge.textContent = `Auto-DJ Playlist: ${src.playlist_name}`;
+                } else {
+                    badge.className = 'badge badge-approved';
+                    badge.textContent = 'Auto-DJ: All Media Library';
+                }
+            }
+
+            const tbody = document.getElementById('schedules-tbody');
+            if (!tbody) return;
+            const rows = Array.isArray(data.schedules) ? data.schedules : [];
+            if (rows.length === 0) {
+                tbody.replaceChildren(createEmptyRow(7, 'No Auto-DJ time-slot schedules configured.'));
+                return;
+            }
+            const activeSchedId = data.active_source ? data.active_source.schedule_id : null;
+            const frag = document.createDocumentFragment();
+            rows.forEach(s => {
+                const tr = document.createElement('tr');
+                if (activeSchedId && s.id === activeSchedId) {
+                    tr.style.background = 'rgba(29, 185, 84, 0.1)';
+                }
+                const tdName = document.createElement('td');
+                tdName.style.fontWeight = '600';
+                tdName.textContent = s.name || '-';
+
+                const tdPl = document.createElement('td');
+                tdPl.textContent = s.playlist_name || '-';
+
+                const tdDays = document.createElement('td');
+                tdDays.textContent = String(s.days_of_week || '').toUpperCase().replace(/,/g, ', ');
+
+                const tdWin = document.createElement('td');
+                tdWin.textContent = `${s.start_time} – ${s.end_time}`;
+
+                const tdPrio = document.createElement('td');
+                tdPrio.textContent = String(s.priority ?? 0);
+
+                const tdStatus = document.createElement('td');
+                const stBadge = document.createElement('span');
+                const isActiveNow = activeSchedId && s.id === activeSchedId;
+                stBadge.className = isActiveNow
+                    ? 'badge badge-playing'
+                    : (s.enabled ? 'badge badge-approved' : 'badge badge-played');
+                stBadge.textContent = isActiveNow ? 'ACTIVE NOW' : (s.enabled ? 'Enabled' : 'Paused');
+                tdStatus.appendChild(stBadge);
+
+                const tdAct = document.createElement('td');
+                tdAct.style.display = 'flex';
+                tdAct.style.gap = '6px';
+                tdAct.appendChild(createButton('btn btn-secondary btn-sm', s.enabled ? 'Pause' : 'Enable', {
+                    schedAction: 'toggle',
+                    schedId: s.id,
+                    schedEnabled: s.enabled ? '1' : '0'
+                }));
+                tdAct.appendChild(createButton('btn btn-danger btn-sm', '🗑️', {
+                    schedAction: 'delete',
+                    schedId: s.id
+                }));
+
+                tr.append(tdName, tdPl, tdDays, tdWin, tdPrio, tdStatus, tdAct);
+                frag.appendChild(tr);
+            });
+            tbody.replaceChildren(frag);
+        } catch (err) {
+            console.error('Failed to fetch Auto-DJ schedules', err);
+        }
+    }
+
+    async function fetchJingles() {
+        try {
+            const [jingles, clips] = await Promise.all([
+                fetchAPI('/admin/api/automation/jingles'),
+                fetchAPI('/api/soundboard').catch(() => [])
+            ]);
+
+            const clipSel = document.getElementById('jingle-clip');
+            if (clipSel) {
+                const prev = clipSel.value;
+                const frag = document.createDocumentFragment();
+                if (!Array.isArray(clips) || clips.length === 0) {
+                    const o = document.createElement('option');
+                    o.value = '';
+                    o.textContent = 'Upload a soundboard clip first';
+                    frag.appendChild(o);
+                } else {
+                    clips.forEach(c => {
+                        const o = document.createElement('option');
+                        o.value = String(c.id);
+                        o.textContent = `${c.emoji || '🔊'} ${c.name} (${Number(c.duration_seconds || 0).toFixed(1)}s)`;
+                        frag.appendChild(o);
+                    });
+                }
+                clipSel.replaceChildren(frag);
+                if (prev && Array.isArray(clips) && clips.some(c => String(c.id) === prev)) {
+                    clipSel.value = prev;
+                }
+            }
+
+            const tbody = document.getElementById('jingles-tbody');
+            if (!tbody) return;
+            if (!Array.isArray(jingles) || jingles.length === 0) {
+                tbody.replaceChildren(createEmptyRow(7, 'No scheduled jingles configured.'));
+                return;
+            }
+            const frag = document.createDocumentFragment();
+            jingles.forEach(j => {
+                const tr = document.createElement('tr');
+
+                const tdName = document.createElement('td');
+                tdName.style.fontWeight = '600';
+                tdName.textContent = j.name || '-';
+
+                const tdClip = document.createElement('td');
+                tdClip.textContent = `${j.clip_emoji || '🔊'} ${j.clip_name || '-'}`;
+
+                const tdCadence = document.createElement('td');
+                const parts = [];
+                if (j.every_n_tracks > 0) {
+                    parts.push(`Every ${j.every_n_tracks} tracks (${j.tracks_since_trigger}/${j.every_n_tracks})`);
+                }
+                if (j.every_n_minutes > 0) {
+                    parts.push(`Every ${j.every_n_minutes} min`);
+                }
+                tdCadence.textContent = parts.join(' · ') || '-';
+
+                const tdGain = document.createElement('td');
+                tdGain.textContent = `${Math.round((Number(j.gain) || 1) * 100)}%`;
+
+                const tdLast = document.createElement('td');
+                tdLast.textContent = j.last_triggered_at ? formatDate(j.last_triggered_at) : 'Never';
+
+                const tdStatus = document.createElement('td');
+                const badge = document.createElement('span');
+                badge.className = j.enabled ? 'badge badge-approved' : 'badge badge-played';
+                badge.textContent = j.enabled ? 'Enabled' : 'Paused';
+                tdStatus.appendChild(badge);
+
+                const tdAct = document.createElement('td');
+                tdAct.style.display = 'flex';
+                tdAct.style.gap = '6px';
+                tdAct.appendChild(createButton('btn btn-primary btn-sm', '▶ Test', {
+                    jingleAction: 'trigger',
+                    jingleId: j.id
+                }));
+                tdAct.appendChild(createButton('btn btn-secondary btn-sm', j.enabled ? 'Pause' : 'Enable', {
+                    jingleAction: 'toggle',
+                    jingleId: j.id,
+                    jingleEnabled: j.enabled ? '1' : '0'
+                }));
+                tdAct.appendChild(createButton('btn btn-danger btn-sm', '🗑️', {
+                    jingleAction: 'delete',
+                    jingleId: j.id
+                }));
+
+                tr.append(tdName, tdClip, tdCadence, tdGain, tdLast, tdStatus, tdAct);
+                frag.appendChild(tr);
+            });
+            tbody.replaceChildren(frag);
+        } catch (err) {
+            console.error('Failed to fetch jingle schedules', err);
+        }
+    }
+
+    async function fetchPlayHistoryAndRecap() {
+        try {
+            updateHistoryExportLinks();
+            const hoursEl = document.getElementById('recap-hours');
+            const searchEl = document.getElementById('history-search-input');
+            const hours = hoursEl ? hoursEl.value : '24';
+            const q = searchEl ? searchEl.value.trim() : '';
+
+            const histParams = new URLSearchParams({ hours, limit: '150' });
+            if (q) histParams.set('q', q);
+
+            const [recap, history] = await Promise.all([
+                fetchAPI(`/admin/api/play-history/recap?hours=${encodeURIComponent(hours)}`),
+                fetchAPI(`/admin/api/play-history?${histParams.toString()}`)
+            ]);
+
+            const totalPlaysEl = document.getElementById('recap-total-plays');
+            const uniqueSubEl = document.getElementById('recap-unique-sub');
+            const runtimeEl = document.getElementById('recap-runtime');
+            const splitEl = document.getElementById('recap-origin-split');
+            const skippedEl = document.getElementById('recap-skipped');
+
+            if (totalPlaysEl) totalPlaysEl.textContent = String(recap.total_plays || 0);
+            if (uniqueSubEl) {
+                uniqueSubEl.textContent = `${recap.unique_tracks || 0} unique tracks · ${recap.unique_artists || 0} artists`;
+            }
+            if (runtimeEl) runtimeEl.textContent = formatRuntimeSummary(recap.total_duration_seconds);
+            if (splitEl) splitEl.textContent = `${recap.guest_plays || 0} / ${recap.auto_dj_plays || 0}`;
+            if (skippedEl) skippedEl.textContent = String(recap.skipped_count || 0);
+
+            renderRankedList('recap-top-tracks', recap.top_tracks, 'No plays yet');
+            renderRankedList('recap-top-artists', recap.top_artists, 'No artists yet');
+            renderRankedList('recap-top-requesters', recap.top_requesters, 'No guest requests yet');
+
+            const tbody = document.getElementById('play-history-tbody');
+            if (!tbody) return;
+            if (!Array.isArray(history) || history.length === 0) {
+                tbody.replaceChildren(createEmptyRow(7, 'No play history recorded in this timeframe.'));
+                return;
+            }
+            const frag = document.createDocumentFragment();
+            history.forEach(item => {
+                const tr = document.createElement('tr');
+
+                const tdTime = document.createElement('td');
+                tdTime.textContent = formatDate(item.played_at);
+
+                const tdTitle = document.createElement('td');
+                tdTitle.style.fontWeight = '600';
+                tdTitle.textContent = item.title || '-';
+
+                const tdArtist = document.createElement('td');
+                tdArtist.style.color = 'var(--text-secondary)';
+                tdArtist.textContent = item.artist || '-';
+
+                const tdDur = document.createElement('td');
+                tdDur.textContent = formatLibraryDuration(item.duration_seconds);
+
+                const tdOrigin = document.createElement('td');
+                const originBadge = document.createElement('span');
+                originBadge.className = item.play_origin === 'auto_dj'
+                    ? 'badge badge-approved'
+                    : 'badge badge-played';
+                originBadge.textContent = item.playlist_name
+                    ? `${item.play_origin} · ${item.playlist_name}`
+                    : (item.play_origin || 'queue');
+                tdOrigin.appendChild(originBadge);
+
+                const tdReqBy = document.createElement('td');
+                tdReqBy.textContent = item.requested_by || (item.play_origin === 'auto_dj' ? 'Auto-DJ' : '-');
+
+                const tdResult = document.createElement('td');
+                const resBadge = document.createElement('span');
+                resBadge.className = item.skipped ? 'badge badge-rejected' : 'badge badge-playing';
+                resBadge.textContent = item.skipped ? 'Skipped' : 'Played';
+                tdResult.appendChild(resBadge);
+
+                tr.append(tdTime, tdTitle, tdArtist, tdDur, tdOrigin, tdReqBy, tdResult);
+                frag.appendChild(tr);
+            });
+            tbody.replaceChildren(frag);
+        } catch (err) {
+            console.error('Failed to fetch play history and recap', err);
+        }
+    }
+
+    async function fetchAutomationTab() {
+        await fetchPlaylists();
+        await Promise.all([
+            fetchSchedules(),
+            fetchJingles(),
+            fetchPlayHistoryAndRecap()
+        ]);
+    }
+
+    const refreshAutomationBtn = document.getElementById('btn-refresh-automation');
+    if (refreshAutomationBtn) {
+        refreshAutomationBtn.addEventListener('click', fetchAutomationTab);
+    }
+
+    const createScheduleForm = document.getElementById('create-schedule-form');
+    if (createScheduleForm) {
+        createScheduleForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const days = Array.from(document.querySelectorAll('.sched-day-cb:checked'))
+                .map(cb => cb.value)
+                .join(',');
+            const playlistVal = document.getElementById('sched-playlist').value;
+            if (!playlistVal) {
+                showToast('Create a Media Library playlist first.', 'error');
+                return;
+            }
+            try {
+                await fetchAPI('/admin/api/automation/schedules', 'POST', {
+                    name: document.getElementById('sched-name').value.trim(),
+                    playlist_id: parseInt(playlistVal, 10),
+                    days_of_week: days,
+                    start_time: document.getElementById('sched-start').value,
+                    end_time: document.getElementById('sched-end').value,
+                    priority: parseInt(document.getElementById('sched-priority').value || '0', 10),
+                    enabled: true
+                });
+                document.getElementById('sched-name').value = '';
+                showToast('Auto-DJ schedule added');
+                fetchSchedules();
+            } catch (err) {
+                showToast(err.message, 'error');
+            }
+        });
+    }
+
+    const schedulesTbody = document.getElementById('schedules-tbody');
+    if (schedulesTbody) {
+        schedulesTbody.addEventListener('click', async (e) => {
+            const btn = e.target.closest('button[data-sched-action]');
+            if (!btn) return;
+            const id = btn.dataset.schedId;
+            const action = btn.dataset.schedAction;
+            try {
+                if (action === 'toggle') {
+                    const currentlyEnabled = btn.dataset.schedEnabled === '1';
+                    await fetchAPI(`/admin/api/automation/schedules/${encodeURIComponent(id)}`, 'PATCH', {
+                        enabled: !currentlyEnabled
+                    });
+                    showToast(currentlyEnabled ? 'Schedule paused' : 'Schedule enabled');
+                    fetchSchedules();
+                } else if (action === 'delete') {
+                    if (!confirm('Delete this Auto-DJ schedule?')) return;
+                    await fetchAPI(`/admin/api/automation/schedules/${encodeURIComponent(id)}`, 'DELETE');
+                    showToast('Schedule deleted');
+                    fetchSchedules();
+                }
+            } catch (err) {
+                showToast(err.message, 'error');
+            }
+        });
+    }
+
+    const createJingleForm = document.getElementById('create-jingle-form');
+    if (createJingleForm) {
+        createJingleForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const clipVal = document.getElementById('jingle-clip').value;
+            if (!clipVal) {
+                showToast('Upload a Soundboard clip first.', 'error');
+                return;
+            }
+            try {
+                await fetchAPI('/admin/api/automation/jingles', 'POST', {
+                    name: document.getElementById('jingle-name').value.trim(),
+                    clip_id: parseInt(clipVal, 10),
+                    every_n_tracks: parseInt(document.getElementById('jingle-tracks').value || '0', 10),
+                    every_n_minutes: parseInt(document.getElementById('jingle-minutes').value || '0', 10),
+                    gain: parseFloat(document.getElementById('jingle-gain').value || '1.0'),
+                    enabled: true
+                });
+                document.getElementById('jingle-name').value = '';
+                showToast('Scheduled jingle created');
+                fetchJingles();
+            } catch (err) {
+                showToast(err.message, 'error');
+            }
+        });
+    }
+
+    const jinglesTbody = document.getElementById('jingles-tbody');
+    if (jinglesTbody) {
+        jinglesTbody.addEventListener('click', async (e) => {
+            const btn = e.target.closest('button[data-jingle-action]');
+            if (!btn) return;
+            const id = btn.dataset.jingleId;
+            const action = btn.dataset.jingleAction;
+            try {
+                if (action === 'trigger') {
+                    await fetchAPI(`/admin/api/automation/jingles/${encodeURIComponent(id)}/trigger`, 'POST', {});
+                    showToast('Jingle triggered with auto-ducking');
+                    fetchJingles();
+                } else if (action === 'toggle') {
+                    const currentlyEnabled = btn.dataset.jingleEnabled === '1';
+                    await fetchAPI(`/admin/api/automation/jingles/${encodeURIComponent(id)}`, 'PATCH', {
+                        enabled: !currentlyEnabled
+                    });
+                    showToast(currentlyEnabled ? 'Jingle schedule paused' : 'Jingle schedule enabled');
+                    fetchJingles();
+                } else if (action === 'delete') {
+                    if (!confirm('Delete this scheduled jingle?')) return;
+                    await fetchAPI(`/admin/api/automation/jingles/${encodeURIComponent(id)}`, 'DELETE');
+                    showToast('Jingle schedule deleted');
+                    fetchJingles();
+                }
+            } catch (err) {
+                showToast(err.message, 'error');
+            }
+        });
+    }
+
+    const recapHoursSelect = document.getElementById('recap-hours');
+    if (recapHoursSelect) {
+        recapHoursSelect.addEventListener('change', fetchPlayHistoryAndRecap);
+    }
+
+    const historySearchInput = document.getElementById('history-search-input');
+    if (historySearchInput) {
+        let histSearchTimer = null;
+        historySearchInput.addEventListener('input', () => {
+            clearTimeout(histSearchTimer);
+            histSearchTimer = setTimeout(fetchPlayHistoryAndRecap, 250);
         });
     }
 
@@ -2774,7 +3513,7 @@
     // Init
     fetchQueue();
     fetchAudioSettings();
-    fetchStationRules();
+    fetchPlaylists().then(fetchStationRules);
     setInterval(() => {
         const activePane = document.querySelector('.tab-pane.active');
         if (activePane && activePane.id === 'tab-channels' && !isDraggingRouteGain) {

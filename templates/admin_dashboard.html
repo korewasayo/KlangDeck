@@ -209,6 +209,7 @@
             <button type="button" class="tab-btn active" data-tab="queue">Music Queue</button>
             <button type="button" class="tab-btn" data-tab="library">Media Library</button>
             <button type="button" class="tab-btn" data-tab="soundboard">Soundboard</button>
+            <button type="button" class="tab-btn" data-tab="automation">Automation &amp; History</button>
             <button type="button" class="tab-btn" data-tab="channels">Audio Channels</button>
             <button type="button" class="tab-btn" data-tab="links">Access Links</button>
             <button type="button" class="tab-btn" data-tab="invite">Invite Codes</button>
@@ -271,8 +272,18 @@
                         <input type="number" id="rule-max-duration" class="form-control" value="0" min="0" max="7200" step="30" style="width: 105px;">
                     </div>
                     <div class="form-group" style="margin-bottom:0;">
-                        <label for="rule-dup-window">Duplicate Window (min)</label>
+                        <label for="rule-dup-window">Track Cooldown (min)</label>
                         <input type="number" id="rule-dup-window" class="form-control" value="0" min="0" max="1440" step="5" style="width: 110px;">
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label for="rule-artist-cooldown">Artist Cooldown (min)</label>
+                        <input type="number" id="rule-artist-cooldown" class="form-control" value="0" min="0" max="1440" step="5" style="width: 115px;">
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label for="rule-auto-dj-playlist">Auto-DJ Default Playlist</label>
+                        <select id="rule-auto-dj-playlist" class="form-control" style="min-width: 165px;">
+                            <option value="">All Media Library</option>
+                        </select>
                     </div>
                     <div class="form-group" style="margin-bottom:0;">
                         <label for="rule-library-max-mb">Library Quota (MB)</label>
@@ -328,8 +339,28 @@
                 <h3>Media Library</h3>
                 <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
                     <span id="library-usage-badge" class="badge badge-played">0 tracks · 0 MB</span>
-                    <input type="search" id="library-search-input" class="form-control" placeholder="Search title or artist..." style="width: 220px;">
+                    <select id="library-playlist-filter" class="form-control" aria-label="Filter by playlist" style="width: 175px;">
+                        <option value="">All Playlists</option>
+                    </select>
+                    <input type="search" id="library-search-input" class="form-control" placeholder="Search title or artist..." style="width: 210px;">
                     <button type="button" id="btn-refresh-library" class="btn btn-secondary btn-sm">Refresh</button>
+                </div>
+            </div>
+            <div class="card" style="background-color: var(--bg-element); margin-bottom: 16px; padding: 14px;">
+                <h4 style="margin-top:0; margin-bottom:10px;">Playlists &amp; Mood Collections</h4>
+                <form id="create-playlist-form" class="flex-row" style="align-items: flex-end; flex-wrap: wrap; gap: 10px; margin-bottom: 10px;">
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label for="new-playlist-name">Playlist Name</label>
+                        <input type="text" id="new-playlist-name" class="form-control" placeholder="e.g. Warm-Up, Peak Hour, Chill" maxlength="64" required style="width: 210px;">
+                    </div>
+                    <div class="form-group" style="margin-bottom:0; flex: 1; min-width: 180px;">
+                        <label for="new-playlist-desc">Description (optional)</label>
+                        <input type="text" id="new-playlist-desc" class="form-control" placeholder="Mood or event slot notes" maxlength="200">
+                    </div>
+                    <button type="submit" class="btn btn-primary btn-sm">➕ Create Playlist</button>
+                </form>
+                <div id="library-playlists-bar" style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+                    <span style="font-size:0.85rem; color:var(--text-secondary);">No playlists yet.</span>
                 </div>
             </div>
             <div class="card" style="background-color: var(--bg-element); margin-bottom: 16px; padding: 14px;">
@@ -358,12 +389,13 @@
                             <th>Duration</th>
                             <th>Size</th>
                             <th>Plays</th>
+                            <th>Playlists</th>
                             <th>Source</th>
                             <th>Actions</th>
                         </tr>
                     </thead>
                     <tbody id="library-tbody">
-                        <tr><td colspan="7" class="text-center">Loading...</td></tr>
+                        <tr><td colspan="8" class="text-center">Loading...</td></tr>
                     </tbody>
                 </table>
             </div>
@@ -402,6 +434,204 @@
             </div>
             <div id="soundboard-pads" style="display:grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 12px;">
                 <p style="color:var(--text-secondary);">Loading soundboard...</p>
+            </div>
+        </div>
+
+        <!-- Station Automation & Play History Tab -->
+        <div id="tab-automation" class="tab-pane card">
+            <div class="card-header" style="border:none;">
+                <h3>Station Automation &amp; Play History</h3>
+                <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+                    <span id="auto-dj-active-badge" class="badge badge-played">Auto-DJ: Loading...</span>
+                    <button type="button" id="btn-refresh-automation" class="btn btn-secondary btn-sm">Refresh</button>
+                </div>
+            </div>
+
+            <!-- Auto-DJ Time-Slot Schedules -->
+            <div class="card" style="background-color: var(--bg-element); margin-bottom: 16px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+                    <h4 style="margin:0;">Auto-DJ Time-Slot Schedules</h4>
+                    <span id="automation-server-time" style="font-size:0.84rem; color:var(--text-secondary);">Server time: -</span>
+                </div>
+                <form id="create-schedule-form" class="flex-row" style="align-items: flex-end; flex-wrap: wrap; gap: 12px; margin-bottom: 14px;">
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label for="sched-name">Slot Name</label>
+                        <input type="text" id="sched-name" class="form-control" placeholder="Peak Hour" maxlength="80" required style="width: 160px;">
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label for="sched-playlist">Playlist</label>
+                        <select id="sched-playlist" class="form-control" required style="min-width: 160px;">
+                            <option value="">Create a playlist first...</option>
+                        </select>
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label for="sched-start">Start</label>
+                        <input type="time" id="sched-start" class="form-control" value="20:00" required style="width: 120px;">
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label for="sched-end">End</label>
+                        <input type="time" id="sched-end" class="form-control" value="02:00" required style="width: 120px;">
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label for="sched-priority">Priority</label>
+                        <input type="number" id="sched-priority" class="form-control" value="0" min="-100" max="100" style="width: 80px;">
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label>Days</label>
+                        <div style="display:flex; gap:8px; flex-wrap:wrap; padding-top:4px; font-size:0.85rem;">
+                            <label><input type="checkbox" class="sched-day-cb" value="mon" checked> Mon</label>
+                            <label><input type="checkbox" class="sched-day-cb" value="tue" checked> Tue</label>
+                            <label><input type="checkbox" class="sched-day-cb" value="wed" checked> Wed</label>
+                            <label><input type="checkbox" class="sched-day-cb" value="thu" checked> Thu</label>
+                            <label><input type="checkbox" class="sched-day-cb" value="fri" checked> Fri</label>
+                            <label><input type="checkbox" class="sched-day-cb" value="sat" checked> Sat</label>
+                            <label><input type="checkbox" class="sched-day-cb" value="sun" checked> Sun</label>
+                        </div>
+                    </div>
+                    <button type="submit" class="btn btn-primary btn-sm">➕ Add Schedule</button>
+                </form>
+                <div class="table-responsive">
+                    <table class="table">
+                        <thead>
+                            <tr>
+                                <th>Slot</th>
+                                <th>Playlist</th>
+                                <th>Days</th>
+                                <th>Window</th>
+                                <th>Priority</th>
+                                <th>Status</th>
+                                <th>Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody id="schedules-tbody">
+                            <tr><td colspan="7" class="text-center">No Auto-DJ time-slot schedules configured.</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
+            <!-- Scheduled Jingles & Station IDs -->
+            <div class="card" style="background-color: var(--bg-element); margin-bottom: 16px;">
+                <h4 style="margin-top:0; margin-bottom:10px;">Scheduled Jingles &amp; Station IDs (Auto-Ducked)</h4>
+                <form id="create-jingle-form" class="flex-row" style="align-items: flex-end; flex-wrap: wrap; gap: 12px; margin-bottom: 14px;">
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label for="jingle-name">Label</label>
+                        <input type="text" id="jingle-name" class="form-control" placeholder="Hourly Station ID" maxlength="80" required style="width: 180px;">
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label for="jingle-clip">Soundboard Clip</label>
+                        <select id="jingle-clip" class="form-control" required style="min-width: 170px;">
+                            <option value="">Upload a soundboard clip first...</option>
+                        </select>
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label for="jingle-tracks">Every N Tracks</label>
+                        <input type="number" id="jingle-tracks" class="form-control" value="5" min="0" max="500" style="width: 105px;">
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label for="jingle-minutes">Every N Minutes</label>
+                        <input type="number" id="jingle-minutes" class="form-control" value="0" min="0" max="1440" style="width: 115px;">
+                    </div>
+                    <div class="form-group" style="margin-bottom:0;">
+                        <label for="jingle-gain">Gain</label>
+                        <input type="number" id="jingle-gain" class="form-control" value="1.0" min="0.1" max="2.0" step="0.1" style="width: 85px;">
+                    </div>
+                    <button type="submit" class="btn btn-primary btn-sm">📣 Add Jingle Schedule</button>
+                </form>
+                <div class="table-responsive">
+                    <table class="table">
+                        <thead>
+                            <tr>
+                                <th>Label</th>
+                                <th>Clip</th>
+                                <th>Cadence</th>
+                                <th>Gain</th>
+                                <th>Last Triggered</th>
+                                <th>Status</th>
+                                <th>Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody id="jingles-tbody">
+                            <tr><td colspan="7" class="text-center">No scheduled jingles configured.</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+
+            <!-- Play History & Event Recap -->
+            <div class="card" style="background-color: var(--bg-element);">
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:14px;">
+                    <h4 style="margin:0;">Play History &amp; Event Recap</h4>
+                    <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+                        <select id="recap-hours" class="form-control" aria-label="Recap timeframe" style="width: 150px;">
+                            <option value="6">Last 6 Hours</option>
+                            <option value="24" selected>Last 24 Hours</option>
+                            <option value="168">Last 7 Days</option>
+                            <option value="0">All Time</option>
+                        </select>
+                        <input type="search" id="history-search-input" class="form-control" placeholder="Filter history..." style="width: 180px;">
+                        <a id="btn-export-m3u" href="/admin/api/play-history/export?format=m3u&hours=24" class="btn btn-primary btn-sm">⬇️ M3U Setlist</a>
+                        <a id="btn-export-csv" href="/admin/api/play-history/export?format=csv&hours=24" class="btn btn-secondary btn-sm">⬇️ CSV</a>
+                        <a id="btn-export-json" href="/admin/api/play-history/export?format=json&hours=24" class="btn btn-secondary btn-sm">⬇️ JSON</a>
+                    </div>
+                </div>
+
+                <div class="stats-grid">
+                    <div class="stat-card">
+                        <div class="stat-card-label">Total Plays</div>
+                        <div class="stat-card-value" id="recap-total-plays">0</div>
+                        <div class="stat-card-sub" id="recap-unique-sub">0 unique tracks · 0 artists</div>
+                    </div>
+                    <div class="stat-card">
+                        <div class="stat-card-label">Total Runtime</div>
+                        <div class="stat-card-value" id="recap-runtime">0m</div>
+                        <div class="stat-card-sub">Played duration</div>
+                    </div>
+                    <div class="stat-card">
+                        <div class="stat-card-label">Guest / Auto-DJ</div>
+                        <div class="stat-card-value" id="recap-origin-split">0 / 0</div>
+                        <div class="stat-card-sub">Queue &amp; Manual vs Auto-DJ</div>
+                    </div>
+                    <div class="stat-card">
+                        <div class="stat-card-label">Skipped Tracks</div>
+                        <div class="stat-card-value" id="recap-skipped">0</div>
+                        <div class="stat-card-sub">Vote-skip &amp; early skips</div>
+                    </div>
+                </div>
+
+                <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; margin-bottom: 16px;">
+                    <div class="stat-card">
+                        <div class="stat-card-label" style="margin-bottom:8px;">Top Tracks</div>
+                        <ol id="recap-top-tracks" style="margin:0; padding-left:18px; font-size:0.88rem;"></ol>
+                    </div>
+                    <div class="stat-card">
+                        <div class="stat-card-label" style="margin-bottom:8px;">Top Artists</div>
+                        <ol id="recap-top-artists" style="margin:0; padding-left:18px; font-size:0.88rem;"></ol>
+                    </div>
+                    <div class="stat-card">
+                        <div class="stat-card-label" style="margin-bottom:8px;">Top Requesters</div>
+                        <ol id="recap-top-requesters" style="margin:0; padding-left:18px; font-size:0.88rem;"></ol>
+                    </div>
+                </div>
+
+                <div class="table-responsive">
+                    <table class="table">
+                        <thead>
+                            <tr>
+                                <th>Played At</th>
+                                <th>Title</th>
+                                <th>Artist</th>
+                                <th>Duration</th>
+                                <th>Origin</th>
+                                <th>Requested By</th>
+                                <th>Result</th>
+                            </tr>
+                        </thead>
+                        <tbody id="play-history-tbody">
+                            <tr><td colspan="7" class="text-center">No play history recorded yet.</td></tr>
+                        </tbody>
+                    </table>
+                </div>
             </div>
         </div>
 
