@@ -526,6 +526,12 @@ pub struct RuntimeSettings {
     pub limiter_enabled: bool,
     #[serde(default = "default_rt_limiter_ceiling_db")]
     pub limiter_ceiling_db: f32,
+    #[serde(default = "default_rt_silence_detect_enabled")]
+    pub silence_detect_enabled: bool,
+    #[serde(default = "default_rt_silence_threshold_db")]
+    pub silence_threshold_db: f32,
+    #[serde(default = "default_rt_silence_timeout_secs")]
+    pub silence_timeout_secs: u32,
 }
 
 fn default_rt_limiter_enabled() -> bool {
@@ -534,6 +540,18 @@ fn default_rt_limiter_enabled() -> bool {
 
 fn default_rt_limiter_ceiling_db() -> f32 {
     -0.5
+}
+
+fn default_rt_silence_detect_enabled() -> bool {
+    true
+}
+
+fn default_rt_silence_threshold_db() -> f32 {
+    -55.0
+}
+
+fn default_rt_silence_timeout_secs() -> u32 {
+    15
 }
 
 impl RuntimeSettings {
@@ -557,6 +575,9 @@ impl RuntimeSettings {
             eq_high_db: 0.0,
             limiter_enabled: true,
             limiter_ceiling_db: -0.5,
+            silence_detect_enabled: true,
+            silence_threshold_db: -55.0,
+            silence_timeout_secs: 15,
         }
         .normalized()
     }
@@ -607,6 +628,12 @@ impl RuntimeSettings {
         } else {
             -0.5
         };
+        self.silence_threshold_db = if self.silence_threshold_db.is_finite() {
+            self.silence_threshold_db.clamp(-70.0, -30.0)
+        } else {
+            -55.0
+        };
+        self.silence_timeout_secs = self.silence_timeout_secs.clamp(5, 120);
         self
     }
 }
@@ -710,6 +737,19 @@ pub async fn load_runtime_settings(
                     settings.limiter_ceiling_db = n;
                 }
             }
+            "rt_silence_detect_enabled" => {
+                settings.silence_detect_enabled = v == "1" || v.eq_ignore_ascii_case("true");
+            }
+            "rt_silence_threshold_db" => {
+                if let Ok(n) = v.parse::<f32>() {
+                    settings.silence_threshold_db = n;
+                }
+            }
+            "rt_silence_timeout_secs" => {
+                if let Ok(n) = v.parse::<u32>() {
+                    settings.silence_timeout_secs = n;
+                }
+            }
             _ => {}
         }
     }
@@ -721,7 +761,7 @@ pub async fn save_runtime_settings(
     settings: &RuntimeSettings,
 ) -> Result<RuntimeSettings, sqlx::Error> {
     let clean = settings.clone().normalized();
-    let pairs: [(&str, String); 18] = [
+    let pairs: [(&str, String); 21] = [
         (
             "rt_session_timeout_minutes",
             clean.session_timeout_minutes.to_string(),
@@ -769,6 +809,18 @@ pub async fn save_runtime_settings(
         (
             "rt_limiter_ceiling_db",
             format!("{:.2}", clean.limiter_ceiling_db),
+        ),
+        (
+            "rt_silence_detect_enabled",
+            if clean.silence_detect_enabled { "1" } else { "0" }.to_string(),
+        ),
+        (
+            "rt_silence_threshold_db",
+            format!("{:.2}", clean.silence_threshold_db),
+        ),
+        (
+            "rt_silence_timeout_secs",
+            clean.silence_timeout_secs.to_string(),
         ),
     ];
 

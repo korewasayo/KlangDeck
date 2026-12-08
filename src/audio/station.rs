@@ -14,12 +14,14 @@ use tracing::{error, info, warn};
 use crate::audio::player::{AudioPlayer, PlaybackEvent};
 use crate::database::automation::{
     advance_track_jingles_and_pick_due, is_generic_artist, load_recent_cooldown_sets,
-    pick_due_time_jingle, record_play_history, record_request_play_history,
-    resolve_active_auto_dj_source, DueJingle, PlayHistoryInsert, RecentCooldownSets,
+    mark_request_history_skipped, pick_due_time_jingle, record_play_history,
+    record_request_play_history, resolve_active_auto_dj_source, DueJingle, PlayHistoryInsert,
+    RecentCooldownSets,
 };
 use crate::database::library::{record_library_play_by_path, MediaLibraryRow};
-use crate::database::models::{load_station_rules, StationRules};
+use crate::database::models::{add_audit_log, load_station_rules, StationRules};
 use crate::web::app::AppEvent;
+use crate::webhooks::{spawn_webhook_dispatch, WebhookNotification};
 
 const MAX_AUTO_SKIP_BROKEN: usize = 5;
 
@@ -704,6 +706,20 @@ pub fn spawn_station_task(
                             }
                         }
                     }
+                    Ok(PlaybackEvent::SilenceTimeout {
+                        generation,
+                        silent_secs,
+                    }) => {
+                        handle_silence_timeout(
+                            &db,
+                            &player,
+                            &advance_lock,
+                            &events,
+                            generation,
+                            silent_secs,
+                        )
+                        .await;
+                    }
                     Err(RecvError::Lagged(skipped)) => {
                         warn!("Station event listener lagged by {skipped} event(s); reconciling.");
                         if !player.get_status().is_playing {
@@ -723,6 +739,96 @@ pub fn spawn_station_task(
             }
         }
     })
+}
+
+async fn handle_silence_timeout(
+    db: &SqlitePool,
+    player: &AudioPlayer,
+    advance_lock: &Mutex<()>,
+    events: &broadcast::Sender<AppEvent>,
+    generation: u64,
+    silent_secs: u32,
+) {
+    if player.current_generation() != generation {
+        return;
+    }
+
+    let stalled: Option<(i64, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, title, artist FROM music_requests WHERE status = 'playing' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten();
+
+    let (stalled_title, stalled_artist) = if let Some((id, title, artist)) = stalled {
+        mark_request_history_skipped(db, id).await;
+        (title, artist.unwrap_or_default())
+    } else {
+        ("Active Stream".to_string(), String::new())
+    };
+
+    let recovered_id = match advance_queue(
+        db,
+        player,
+        advance_lock,
+        events,
+        Some(generation),
+        true,
+    )
+    .await
+    {
+        Ok(next_id) => next_id,
+        Err(err) => {
+            error!("Silence watchdog failover advance error: {err:?}");
+            None
+        }
+    };
+
+    let recovered_to: Option<String> = if let Some(next_id) = recovered_id {
+        sqlx::query_scalar("SELECT title FROM music_requests WHERE id = ?")
+            .bind(next_id)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+
+    warn!(
+        "🔇 Silence watchdog triggered after {silent_secs}s on '{}' -> recovered to {:?}",
+        stalled_title, recovered_to
+    );
+
+    let detail = format!(
+        "Silence watchdog skipped '{}' after {}s dead air (recovered -> {})",
+        stalled_title,
+        silent_secs,
+        recovered_to.as_deref().unwrap_or("stopped")
+    );
+    let _ = add_audit_log(
+        db,
+        None,
+        "silence_failover",
+        Some(&detail),
+        None,
+        Some("system"),
+        None,
+        None,
+        None,
+    )
+    .await;
+
+    spawn_webhook_dispatch(
+        db.clone(),
+        WebhookNotification::SilenceAlert {
+            title: stalled_title,
+            artist: stalled_artist,
+            silent_secs,
+            recovered_to,
+        },
+    );
 }
 
 #[cfg(test)]

@@ -35,6 +35,8 @@ pub struct WebhookConfig {
     pub notify_on_dj_live: bool,
     #[serde(default = "default_true")]
     pub notify_on_skip: bool,
+    #[serde(default = "default_true")]
+    pub notify_on_silence: bool,
 }
 
 fn default_true() -> bool {
@@ -52,6 +54,7 @@ impl Default for WebhookConfig {
             notify_on_new_request: true,
             notify_on_dj_live: true,
             notify_on_skip: true,
+            notify_on_silence: true,
         }
     }
 }
@@ -69,6 +72,7 @@ pub struct WebhookConfigPublic {
     pub notify_on_new_request: bool,
     pub notify_on_dj_live: bool,
     pub notify_on_skip: bool,
+    pub notify_on_silence: bool,
 }
 
 impl WebhookConfig {
@@ -85,6 +89,7 @@ impl WebhookConfig {
             notify_on_new_request: self.notify_on_new_request,
             notify_on_dj_live: self.notify_on_dj_live,
             notify_on_skip: self.notify_on_skip,
+            notify_on_silence: self.notify_on_silence,
         }
     }
 }
@@ -106,6 +111,12 @@ pub enum WebhookNotification {
         title: String,
         artist: String,
         reason: String,
+    },
+    SilenceAlert {
+        title: String,
+        artist: String,
+        silent_secs: u32,
+        recovered_to: Option<String>,
     },
     Test {
         triggered_by: String,
@@ -291,6 +302,24 @@ pub fn build_discord_payload(event: &WebhookNotification) -> Value {
                 "color": 0xF59E0Bu32,
             }]
         }),
+        WebhookNotification::SilenceAlert {
+            title,
+            artist,
+            silent_secs,
+            recovered_to,
+        } => {
+            let recovery = recovered_to
+                .as_deref()
+                .map(|next| format!("Recovered to **{next}**"))
+                .unwrap_or_else(|| "Playback stopped (queue empty)".to_string());
+            json!({
+                "embeds": [{
+                    "title": "🔇 Silence Watchdog Auto-Failover",
+                    "description": format!("Detected **{silent_secs}s** of silence on **{title}** — {artist}.\n{recovery}"),
+                    "color": 0xEF4444u32,
+                }]
+            })
+        }
         WebhookNotification::Test { triggered_by } => json!({
             "embeds": [{
                 "title": "✅ KlangDeck Webhook Test",
@@ -338,6 +367,22 @@ pub fn build_telegram_payload(chat_id: &str, event: &WebhookNotification) -> Val
             escape_telegram_html(artist),
             escape_telegram_html(reason)
         ),
+        WebhookNotification::SilenceAlert {
+            title,
+            artist,
+            silent_secs,
+            recovered_to,
+        } => {
+            let recovery = recovered_to
+                .as_deref()
+                .map(|next| format!("Recovered to <b>{}</b>", escape_telegram_html(next)))
+                .unwrap_or_else(|| "Playback stopped (queue empty)".to_string());
+            format!(
+                "🔇 <b>Silence Watchdog Auto-Failover</b>\nDetected <b>{silent_secs}s</b> of silence on <b>{}</b> — {}\n{recovery}",
+                escape_telegram_html(title),
+                escape_telegram_html(artist),
+            )
+        }
         WebhookNotification::Test { triggered_by } => format!(
             "✅ <b>KlangDeck Webhook Test</b>\nTriggered by <b>{}</b>.",
             escape_telegram_html(triggered_by)
@@ -356,6 +401,7 @@ fn should_send_event(cfg: &WebhookConfig, event: &WebhookNotification) -> bool {
         WebhookNotification::NewRequest { .. } => cfg.notify_on_new_request,
         WebhookNotification::DjLive { .. } => cfg.notify_on_dj_live,
         WebhookNotification::TrackSkipped { .. } => cfg.notify_on_skip,
+        WebhookNotification::SilenceAlert { .. } => cfg.notify_on_silence,
         WebhookNotification::Test { .. } => true,
     }
 }
@@ -526,6 +572,7 @@ mod tests {
             notify_on_new_request: true,
             notify_on_dj_live: true,
             notify_on_skip: true,
+            notify_on_silence: true,
         };
         let event = WebhookNotification::NewRequest {
             title: "Song <Live>".to_string(),
@@ -565,5 +612,25 @@ mod tests {
         assert!(t_text.contains("Song &lt;Live&gt;"));
         assert!(t_text.contains("A &amp; B"));
         assert!(t_text.contains("For &lt;all&gt;"));
+
+        let silence_ev = WebhookNotification::SilenceAlert {
+            title: "Stalled <Stream>".to_string(),
+            artist: "Live".to_string(),
+            silent_secs: 15,
+            recovered_to: Some("Backup <Mix>".to_string()),
+        };
+        let d_sil = build_discord_payload(&silence_ev);
+        assert!(d_sil["embeds"][0]["title"]
+            .as_str()
+            .unwrap()
+            .contains("Silence Watchdog"));
+        assert!(d_sil["embeds"][0]["description"]
+            .as_str()
+            .unwrap()
+            .contains("15s"));
+        let t_sil = build_telegram_payload("-100999", &silence_ev);
+        let t_sil_text = t_sil["text"].as_str().unwrap();
+        assert!(t_sil_text.contains("Stalled &lt;Stream&gt;"));
+        assert!(t_sil_text.contains("Backup &lt;Mix&gt;"));
     }
 }

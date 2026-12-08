@@ -238,6 +238,9 @@ struct AudioSettingsPatch {
     eq_high_db: Option<f32>,
     limiter_enabled: Option<bool>,
     limiter_ceiling_db: Option<f32>,
+    silence_detect_enabled: Option<bool>,
+    silence_threshold_db: Option<f32>,
+    silence_timeout_secs: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -257,6 +260,9 @@ struct AudioSettingsResponse {
     eq_high_db: f32,
     limiter_enabled: bool,
     limiter_ceiling_db: f32,
+    silence_detect_enabled: bool,
+    silence_threshold_db: f32,
+    silence_timeout_secs: u32,
 }
 
 #[derive(FromRow)]
@@ -3119,6 +3125,9 @@ fn build_audio_settings_response(state: &AppState) -> AudioSettingsResponse {
         eq_high_db: mixer.eq_high_db,
         limiter_enabled: mixer.limiter_enabled,
         limiter_ceiling_db: mixer.limiter_ceiling_db,
+        silence_detect_enabled: state.player.silence_detection_config().enabled,
+        silence_threshold_db: state.player.silence_detection_config().threshold_db,
+        silence_timeout_secs: state.player.silence_detection_config().timeout_secs,
     }
 }
 
@@ -3194,6 +3203,19 @@ async fn update_audio_settings(
         state.player.set_crossfade_secs(xfade);
     }
 
+    let cur_silence = state.player.silence_detection_config();
+    state
+        .player
+        .set_silence_detection(crate::audio::player::SilenceDetectConfig {
+            enabled: patch.silence_detect_enabled.unwrap_or(cur_silence.enabled),
+            threshold_db: patch
+                .silence_threshold_db
+                .unwrap_or(cur_silence.threshold_db),
+            timeout_secs: patch
+                .silence_timeout_secs
+                .unwrap_or(cur_silence.timeout_secs),
+        });
+
     let resp = build_audio_settings_response(&state);
     // Persist audio settings into station_settings so changes survive restarts
     let mut rt = crate::database::models::load_runtime_settings(&state.db, &state.config).await;
@@ -3210,6 +3232,9 @@ async fn update_audio_settings(
     rt.eq_high_db = resp.eq_high_db;
     rt.limiter_enabled = resp.limiter_enabled;
     rt.limiter_ceiling_db = resp.limiter_ceiling_db;
+    rt.silence_detect_enabled = resp.silence_detect_enabled;
+    rt.silence_threshold_db = resp.silence_threshold_db;
+    rt.silence_timeout_secs = resp.silence_timeout_secs;
     let _ = crate::database::models::save_runtime_settings(&state.db, &rt).await;
     state.set_runtime_settings(rt);
     let ip = get_client_ip(peer, &headers);

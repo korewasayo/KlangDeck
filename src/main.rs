@@ -127,6 +127,11 @@ async fn main() -> anyhow::Result<()> {
         limiter_ceiling_db: rt_settings.limiter_ceiling_db,
     })
     .with_crossfade_secs(rt_settings.crossfade_secs)
+    .with_silence_detection(audio::player::SilenceDetectConfig {
+        enabled: rt_settings.silence_detect_enabled,
+        threshold_db: rt_settings.silence_threshold_db,
+        timeout_secs: rt_settings.silence_timeout_secs,
+    })
     .with_vban_text(cfg.vban_text_enabled, cfg.vban_text_stream_name.clone());
 
     // Optional Cloudflare Tunnel

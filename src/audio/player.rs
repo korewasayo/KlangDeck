@@ -24,15 +24,117 @@ use crate::audio::loudness::{
     apply_linear_gain_s16le, loudness_gain_linear, DEFAULT_TARGET_LUFS, MAX_TARGET_LUFS,
     MIN_TARGET_LUFS,
 };
-use crate::audio::mixer::{blend_crossfade_s16le, AudioMixer, MixerConfig};
+use crate::audio::mixer::{
+    blend_crossfade_s16le, compute_pcm_rms_db, AudioMixer, MixerConfig,
+};
 use crate::security::file_validator::extract_mp3_metadata;
 use crate::vban_engine::{build_vban_header, build_vban_text_packet, VbanEngine};
 
 pub const MAX_CROSSFADE_SECS: f32 = 10.0;
+pub const MIN_SILENCE_THRESHOLD_DB: f32 = -70.0;
+pub const MAX_SILENCE_THRESHOLD_DB: f32 = -30.0;
+pub const MIN_SILENCE_TIMEOUT_SECS: u32 = 5;
+pub const MAX_SILENCE_TIMEOUT_SECS: u32 = 120;
+const SILENCE_STARTUP_GRACE_MS: f32 = 3000.0;
 const PCM_FRAME_BYTES: usize = 1024;
 const FRAME_DURATION_MS: f32 = (256.0 * 1000.0) / 48_000.0;
 const FRAMES_PER_SECOND: f32 = 48_000.0 / 256.0;
 const MAX_PACING_LAG: Duration = Duration::from_millis(100);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SilenceDetectConfig {
+    pub enabled: bool,
+    pub threshold_db: f32,
+    pub timeout_secs: u32,
+}
+
+impl Default for SilenceDetectConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            threshold_db: -55.0,
+            timeout_secs: 15,
+        }
+    }
+}
+
+impl SilenceDetectConfig {
+    pub fn clamped(mut self) -> Self {
+        self.threshold_db = if self.threshold_db.is_finite() {
+            self.threshold_db
+                .clamp(MIN_SILENCE_THRESHOLD_DB, MAX_SILENCE_THRESHOLD_DB)
+        } else {
+            -55.0
+        };
+        self.timeout_secs = self
+            .timeout_secs
+            .clamp(MIN_SILENCE_TIMEOUT_SECS, MAX_SILENCE_TIMEOUT_SECS);
+        self
+    }
+}
+
+/// Tracks consecutive digital silence on pre-volume PCM frames so stalled streams
+/// or silent/corrupt files trigger auto-failover without false-firing on mute or intros.
+struct SilenceTracker {
+    last_generation: Option<u64>,
+    elapsed_ms: f32,
+    silent_ms: f32,
+    triggered_generation: Option<u64>,
+}
+
+impl SilenceTracker {
+    fn new() -> Self {
+        Self {
+            last_generation: None,
+            elapsed_ms: 0.0,
+            silent_ms: 0.0,
+            triggered_generation: None,
+        }
+    }
+
+    fn on_pause(&mut self) {
+        self.silent_ms = 0.0;
+    }
+
+    fn feed(
+        &mut self,
+        generation: u64,
+        pcm_s16le: &[u8],
+        frame_ms: f32,
+        cfg: SilenceDetectConfig,
+    ) -> Option<u32> {
+        if self.last_generation != Some(generation) {
+            self.last_generation = Some(generation);
+            self.elapsed_ms = 0.0;
+            self.silent_ms = 0.0;
+            self.triggered_generation = None;
+        }
+        if !cfg.enabled {
+            self.silent_ms = 0.0;
+            return None;
+        }
+        if self.triggered_generation == Some(generation) {
+            return None;
+        }
+        self.elapsed_ms += frame_ms;
+        if self.elapsed_ms <= SILENCE_STARTUP_GRACE_MS {
+            self.silent_ms = 0.0;
+            return None;
+        }
+
+        let rms_db = compute_pcm_rms_db(pcm_s16le);
+        if rms_db < cfg.threshold_db {
+            self.silent_ms += frame_ms;
+            if self.silent_ms >= (cfg.timeout_secs as f32) * 1000.0 {
+                self.triggered_generation = Some(generation);
+                return Some((self.silent_ms / 1000.0).round().max(1.0) as u32);
+            }
+        } else {
+            self.silent_ms = 0.0;
+        }
+        None
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaybackEvent {
@@ -43,6 +145,10 @@ pub enum PlaybackEvent {
         from_generation: u64,
         to_request_id: i64,
         new_generation: u64,
+    },
+    SilenceTimeout {
+        generation: u64,
+        silent_secs: u32,
     },
 }
 
@@ -181,6 +287,7 @@ struct PlayerInner {
     loudness_normalize: bool,
     loudness_target_lufs: f64,
     crossfade_secs: f32,
+    silence_detect: SilenceDetectConfig,
     active_children: Vec<ManagedChild>,
     pending_transition: Option<PendingTransition>,
     preloaded: Option<AudioDeck>,
@@ -206,6 +313,7 @@ impl Default for PlayerInner {
             loudness_normalize: true,
             loudness_target_lufs: DEFAULT_TARGET_LUFS,
             crossfade_secs: 2.0,
+            silence_detect: SilenceDetectConfig::default(),
             active_children: Vec::new(),
             pending_transition: None,
             preloaded: None,
@@ -404,6 +512,24 @@ impl AudioPlayer {
     pub fn with_crossfade_secs(self, secs: f32) -> Self {
         self.set_crossfade_secs(secs);
         self
+    }
+
+    /// Configure silence watchdog defaults on startup.
+    pub fn with_silence_detection(self, cfg: SilenceDetectConfig) -> Self {
+        self.set_silence_detection(cfg);
+        self
+    }
+
+    pub fn set_silence_detection(&self, cfg: SilenceDetectConfig) {
+        let mut guard = self.inner.lock().expect("player lock poisoned");
+        guard.silence_detect = cfg.clamped();
+    }
+
+    pub fn silence_detection_config(&self) -> SilenceDetectConfig {
+        self.inner
+            .lock()
+            .expect("player lock poisoned")
+            .silence_detect
     }
 
     /// Configure VBAN-Text "Now Playing" metadata emission.
@@ -951,6 +1077,7 @@ impl AudioPlayer {
         let mut mix_pcm = vec![0u8; PCM_FRAME_BYTES];
         let mut packet = vec![0u8; 28 + PCM_FRAME_BYTES];
         let mut pacer = VbanPacer::new();
+        let mut silence_tracker = SilenceTracker::new();
         let mut cached_route_version: (u64, u64) = (0, 0);
         let mut cached_destinations: Vec<MusicDestination> = Vec::new();
 
@@ -1057,6 +1184,7 @@ impl AudioPlayer {
             }
             if is_paused {
                 pacer.reset();
+                silence_tracker.on_pause();
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
             }
@@ -1133,8 +1261,8 @@ impl AudioPlayer {
             }
 
             // Re-check playback state in case stop/pause or a manual hot crossfade occurred during read.
-            let (vol_now, norm_enabled, target_lufs) = loop {
-                let (still_playing, has_pending_handoff, paused_now, vol, norm, lufs) = {
+            let (vol_now, norm_enabled, target_lufs, silence_cfg) = loop {
+                let (still_playing, has_pending_handoff, paused_now, vol, norm, lufs, s_cfg) = {
                     let guard = self.inner.lock().expect("player lock poisoned");
                     let pending_ready = guard.active_emitter_id == Some(emitter_id)
                         && guard.is_playing
@@ -1151,6 +1279,7 @@ impl AudioPlayer {
                         guard.volume,
                         guard.loudness_normalize,
                         guard.loudness_target_lufs,
+                        guard.silence_detect,
                     )
                 };
                 if has_pending_handoff {
@@ -1163,9 +1292,10 @@ impl AudioPlayer {
                     return;
                 }
                 if !paused_now {
-                    break (vol, norm, lufs);
+                    break (vol, norm, lufs, s_cfg);
                 }
                 pacer.reset();
+                silence_tracker.on_pause();
                 std::thread::sleep(Duration::from_millis(20));
             };
 
@@ -1214,6 +1344,17 @@ impl AudioPlayer {
                 if guard.active_emitter_id == Some(emitter_id) {
                     guard.active_children = vec![active_deck.child.clone()];
                 }
+            }
+
+            // Evaluate sustained silence BEFORE applying master volume so turning down
+            // the player volume knob never false-triggers dead-air failover.
+            if let Some(silent_secs) =
+                silence_tracker.feed(active_generation, &mix_pcm, FRAME_DURATION_MS, silence_cfg)
+            {
+                let _ = self.events_tx.send(PlaybackEvent::SilenceTimeout {
+                    generation: active_generation,
+                    silent_secs,
+                });
             }
 
             // 5. Apply master volume taper + DJ voice auto-ducking / talk-over mix
@@ -1340,6 +1481,7 @@ impl AudioPlayer {
         let mut pcm_buf = vec![0u8; PCM_FRAME_BYTES];
         let mut packet = vec![0u8; 28 + PCM_FRAME_BYTES];
         let mut pacer = VbanPacer::new();
+        let mut silence_tracker = SilenceTracker::new();
         let mut cached_route_version: (u64, u64) = (0, 0);
         let mut cached_destinations: Vec<MusicDestination> = Vec::new();
 
@@ -1359,6 +1501,7 @@ impl AudioPlayer {
             }
             if is_paused {
                 pacer.reset();
+                silence_tracker.on_pause();
                 std::thread::sleep(Duration::from_millis(20));
                 continue;
             }
@@ -1369,8 +1512,8 @@ impl AudioPlayer {
                 Err(_) => break,
             };
 
-            let active_volume = loop {
-                let (still_playing, paused_now, vol_now) = {
+            let (active_volume, silence_cfg) = loop {
+                let (still_playing, paused_now, vol_now, s_cfg) = {
                     let guard = self.inner.lock().expect("player lock poisoned");
                     (
                         guard.active_emitter_id == Some(emitter_id)
@@ -1378,6 +1521,7 @@ impl AudioPlayer {
                             && guard.is_playing,
                         guard.is_paused,
                         guard.volume,
+                        guard.silence_detect,
                     )
                 };
                 if !still_playing {
@@ -1386,14 +1530,24 @@ impl AudioPlayer {
                     return;
                 }
                 if !paused_now {
-                    break vol_now;
+                    break (vol_now, s_cfg);
                 }
                 pacer.reset();
+                silence_tracker.on_pause();
                 std::thread::sleep(Duration::from_millis(20));
             };
 
             if bytes_read < PCM_FRAME_BYTES {
                 pcm_buf[bytes_read..].fill(0);
+            }
+
+            if let Some(silent_secs) =
+                silence_tracker.feed(generation, &pcm_buf, FRAME_DURATION_MS, silence_cfg)
+            {
+                let _ = self.events_tx.send(PlaybackEvent::SilenceTimeout {
+                    generation,
+                    silent_secs,
+                });
             }
 
             let master_gain = active_volume.clamp(0.0, 1.0).powi(2);
@@ -2174,5 +2328,53 @@ mod tests {
             assert_eq!(s.channels, 2);
             assert!(s.rms_db > -30.0, "{key} should report non-silent RMS dB");
         }
+    }
+
+    #[test]
+    fn silence_tracker_respects_startup_grace_audible_reset_pause_and_fires_once_per_generation() {
+        let mut tracker = SilenceTracker::new();
+        let cfg = SilenceDetectConfig {
+            enabled: true,
+            threshold_db: -55.0,
+            timeout_secs: 5,
+        };
+        let silent = vec![0u8; PCM_FRAME_BYTES];
+        let mut loud = vec![0u8; PCM_FRAME_BYTES];
+        for chunk in loud.as_chunks_mut::<2>().0 {
+            *chunk = 8_000i16.to_le_bytes();
+        }
+
+        // During 3s startup grace period, silence does not accumulate toward timeout
+        for _ in 0..30 {
+            assert_eq!(tracker.feed(1, &silent, 100.0, cfg), None);
+        }
+
+        // 4s of silence -> audible frame resets timer -> another 4s -> still None
+        for _ in 0..40 {
+            assert_eq!(tracker.feed(1, &silent, 100.0, cfg), None);
+        }
+        assert_eq!(tracker.feed(1, &loud, 100.0, cfg), None);
+        for _ in 0..40 {
+            assert_eq!(tracker.feed(1, &silent, 100.0, cfg), None);
+        }
+
+        // Pause resets silent timer
+        tracker.on_pause();
+        for _ in 0..49 {
+            assert_eq!(tracker.feed(1, &silent, 100.0, cfg), None);
+        }
+
+        // 50th silent 100ms frame (5.0s) triggers SilenceTimeout ONCE for generation 1
+        assert_eq!(tracker.feed(1, &silent, 100.0, cfg), Some(5));
+        assert_eq!(tracker.feed(1, &silent, 100.0, cfg), None);
+
+        // New generation resets cleanly (and startup grace applies again)
+        for _ in 0..30 {
+            assert_eq!(tracker.feed(2, &silent, 100.0, cfg), None);
+        }
+        for _ in 0..49 {
+            assert_eq!(tracker.feed(2, &silent, 100.0, cfg), None);
+        }
+        assert_eq!(tracker.feed(2, &silent, 100.0, cfg), Some(5));
     }
 }

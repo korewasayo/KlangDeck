@@ -1512,6 +1512,7 @@ struct WebhookConfigPatch {
     notify_on_new_request: Option<bool>,
     notify_on_dj_live: Option<bool>,
     notify_on_skip: Option<bool>,
+    notify_on_silence: Option<bool>,
 }
 
 async fn get_webhooks_config(
@@ -1577,6 +1578,9 @@ async fn update_webhooks_config(
     }
     if let Some(v) = patch.notify_on_skip {
         cfg.notify_on_skip = v;
+    }
+    if let Some(v) = patch.notify_on_silence {
+        cfg.notify_on_silence = v;
     }
 
     save_webhook_config(&state.db, &cfg)
@@ -1997,6 +2001,13 @@ fn apply_runtime_settings_live(state: &AppState, settings: &RuntimeSettings) {
         limiter_enabled: settings.limiter_enabled,
         limiter_ceiling_db: settings.limiter_ceiling_db,
     });
+    state
+        .player
+        .set_silence_detection(crate::audio::player::SilenceDetectConfig {
+            enabled: settings.silence_detect_enabled,
+            threshold_db: settings.silence_threshold_db,
+            timeout_secs: settings.silence_timeout_secs,
+        });
 }
 
 async fn get_runtime_settings(
@@ -2274,6 +2285,9 @@ async fn restore_backup_json(
         "rt_eq_high_db",
         "rt_limiter_enabled",
         "rt_limiter_ceiling_db",
+        "rt_silence_detect_enabled",
+        "rt_silence_threshold_db",
+        "rt_silence_timeout_secs",
     ];
     let mut validated_settings: Vec<(String, String)> = Vec::new();
     for (key, value) in payload.station_settings {
@@ -2287,7 +2301,8 @@ async fn restore_backup_json(
             | "rt_auto_duck_enabled"
             | "rt_dj_mix_into_music"
             | "rt_eq_enabled"
-            | "rt_limiter_enabled" => {
+            | "rt_limiter_enabled"
+            | "rt_silence_detect_enabled" => {
                 if value == "1" || value.eq_ignore_ascii_case("true") {
                     "1".to_string()
                 } else {
@@ -2425,6 +2440,21 @@ async fn restore_backup_json(
                     .ok_or_else(|| ApiError::bad_request("Invalid rt_limiter_ceiling_db in backup"))?;
                 format!("{:.2}", f.clamp(-6.0, -0.1))
             }
+            "rt_silence_threshold_db" => {
+                let f = value
+                    .trim()
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| ApiError::bad_request("Invalid rt_silence_threshold_db in backup"))?;
+                format!("{:.2}", f.clamp(-70.0, -30.0))
+            }
+            "rt_silence_timeout_secs" => value
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| ApiError::bad_request("Invalid rt_silence_timeout_secs in backup"))?
+                .clamp(5, 120)
+                .to_string(),
             _ => continue,
         };
         validated_settings.push((key, clean_value));
