@@ -15,7 +15,7 @@ flowchart LR
     subgraph Server["KlangDeck (Rust / Axum / Tokio)"]
         Web["HTTP + SSE (/api/events) + WebSocket + Listen-Along MP3"]
         DB["SQLite (WAL + sqlx Migrations)\nRequests · Media Library · VBAN Routes · API Keys · Audit"]
-        Station["Server-Side Radio Station\nFair Queue · Drag Reorder · Vote-to-Skip · Auto-DJ"]
+        Station["Server-Side Radio Station\nFair Queue · Drag Reorder · Vote-to-Skip · Scheduled Auto-DJ & Jingles"]
         Downloader["yt-dlp / spotdl + Playlist Importer + Streaming MP3 Validator"]
         Enricher["MusicBrainz / Cover Art Archive / Last.fm Enricher"]
         Hooks["Discord & Telegram Webhooks"]
@@ -42,7 +42,10 @@ flowchart LR
 ## Key Features
 
 ### Server-Side Station & Audio Quality
-- **Unattended Radio Engine**: Server-side playback controller automatically advances the queue, enforces moderation (never playing unapproved tracks), respects explicit drag-and-drop queue ordering, and falls back to **Auto-DJ** Media Library replay when enabled.
+- **Unattended Radio Engine & Smart Auto-DJ**: Server-side playback controller automatically advances the queue, enforces moderation (never playing unapproved tracks), respects explicit drag-and-drop queue ordering, and falls back to **Auto-DJ** with named **Playlists / Mood Collections**, priority-ordered **Time-Slot Schedules** (supporting overnight midnight wrap), and 4-tier repeat-guard rotation.
+- **Scheduled Jingles & Station IDs**: Configure recurring Soundboard clips to trigger automatically every *N* tracks or every *N* minutes while music is playing, smoothly attenuating background music via sample-accurate auto-ducking in `AudioMixer`.
+- **Track & Artist Repeat Cooldowns**: Enforce configurable duplicate-track (`duplicate_window_minutes`) and same-artist (`artist_cooldown_minutes`) cooldown windows across active queue items, recent requests, `play_history`, and Auto-DJ selection (while ignoring generic placeholders like `"Unknown Artist"`).
+- **Play History, Event Recap & Setlist Export**: Persist timestamped playback events (`play_history`, tracking origin, playlist, requester, and skip status) with timeframe analytics (top tracks, artists, requesters, skips) and one-click **M3U / CSV / JSON** setlist exports.
 - **EBU R128 Loudness Normalization**: Asynchronously measures integrated loudness (`loudness_lufs`) via `ffmpeg` and applies soft-limited replay gain toward a configurable target (default `-14 LUFS`).
 - **Equal-Power Crossfade & Pre-decoding**: Smooth `cos`/`sin` crossfade (`CROSSFADE_SECS`) with background `ffmpeg` pre-decoding of the upcoming track and monotonic `VbanPacer` packet cadence.
 - **Soundboard / Jingles Mixer Bus**: Real-time SFX overlay bus mixing up to 4 concurrent clips (MP3/WAV/OGG, capped at 30 s, soft-limited) directly over live music or as standalone paced VBAN frames when idle, triggerable from both Admin Dashboard and `/dj`.
@@ -180,7 +183,7 @@ Browse the complete interactive specification at `/api/docs` or download `/api/o
 | `/now-playing` | Public | Fullscreen venue TV / projector Now Playing display |
 | `/overlay/obs` | Public | Transparent lower-third OBS Browser Source overlay |
 | `/dj`, `/ws/dj?codec=opus\|pcm` | `live_mic` | Multi-DJ console (Opus/PCM mic stream, handover queue, mic preview, headphone monitor, soundboard pads) |
-| `/admin/dashboard` | Admin / Super Admin | Full management dashboard (Queue + DnD Reorder, Media Library + Playlist Import, Soundboard, VBAN, Links, Users, Bans, Audit, System & Insights) |
+| `/admin/dashboard` | `view_dashboard` | Full management dashboard (Queue + DnD Reorder, Media Library + Playlists + Import, Soundboard, Automation & History, VBAN, Links, Users, Bans, Audit, System & Insights) |
 | `/admin/poster` | `generate_links` | Printable QR event poster for active guest access links |
 | `/api/stream/live.mp3` & `/api/stream/status` | `view_queue` | HTTP Listen-Along continuous 192 kbps MP3 stream & listener status |
 | `/api/requests/now-playing/skip-vote` | `view_queue` | Toggle Vote-to-Skip on active track (auto-advances at configured threshold) |
@@ -188,7 +191,9 @@ Browse the complete interactive specification at `/api/docs` or download `/api/o
 | `/api/dj/status` & `/api/dj/handover` | `live_mic` | Multi-DJ queue snapshot and live mic pass/takeover |
 | `/admin/api/requests/reorder` | `manage_requests` | Persist or reset manual drag-and-drop queue ordering |
 | `/admin/api/requests/:id/enrich` | `manage_requests` | On-demand MusicBrainz / Cover Art Archive / Last.fm metadata enrichment |
-| `/admin/api/library` & `/admin/api/playlists/import` | `manage_requests` | Deduplicated Media Library CRUD, instant re-queue, and YouTube/Spotify playlist import |
+| `/admin/api/library` & `/admin/api/playlists/import` | `view_dashboard` / `manage_requests` | Deduplicated Media Library CRUD (with `?playlist_id=` filter), instant re-queue, and YouTube/Spotify playlist import |
+| `/admin/api/playlists` & `/admin/api/automation/{schedules,jingles}` | `view_dashboard` / `manage_requests` | Named Media Library playlists, Auto-DJ day/time-slot schedules, and auto-ducked scheduled jingles / Station IDs |
+| `/admin/api/play-history{,/recap,/export}` | `view_dashboard` | Timestamped play history, event recap leaderboards, and M3U / CSV / JSON setlist export |
 | `/admin/api/webhooks` & `/admin/api/webhooks/test` | `view_dashboard` / `manage_users` | Configure and test Discord & Telegram webhook notifications |
 | `/admin/api/auth/2fa/{status,setup,qr.svg,enable,disable}` | `view_dashboard` | RFC 6238 TOTP 2FA setup, pure-Rust QR code, activation, and deactivation |
 | `/admin/api/settings`, `/admin/api/backup{,/restore}` | `view_dashboard` / `manage_users` | Runtime Settings persistence and transactional JSON Backup/Restore |
