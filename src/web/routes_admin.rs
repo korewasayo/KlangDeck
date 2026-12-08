@@ -1990,6 +1990,12 @@ fn apply_runtime_settings_live(state: &AppState, settings: &RuntimeSettings) {
         auto_duck_db: settings.auto_duck_db,
         auto_duck_threshold_db: settings.auto_duck_threshold_db,
         dj_mix_into_music: settings.dj_mix_into_music,
+        eq_enabled: settings.eq_enabled,
+        eq_low_db: settings.eq_low_db,
+        eq_mid_db: settings.eq_mid_db,
+        eq_high_db: settings.eq_high_db,
+        limiter_enabled: settings.limiter_enabled,
+        limiter_ceiling_db: settings.limiter_ceiling_db,
     });
 }
 
@@ -2262,6 +2268,12 @@ async fn restore_backup_json(
         "rt_auto_duck_db",
         "rt_auto_duck_threshold_db",
         "rt_dj_mix_into_music",
+        "rt_eq_enabled",
+        "rt_eq_low_db",
+        "rt_eq_mid_db",
+        "rt_eq_high_db",
+        "rt_limiter_enabled",
+        "rt_limiter_ceiling_db",
     ];
     let mut validated_settings: Vec<(String, String)> = Vec::new();
     for (key, value) in payload.station_settings {
@@ -2273,7 +2285,9 @@ async fn restore_backup_json(
             | "auto_dj_enabled"
             | "rt_loudness_normalize"
             | "rt_auto_duck_enabled"
-            | "rt_dj_mix_into_music" => {
+            | "rt_dj_mix_into_music"
+            | "rt_eq_enabled"
+            | "rt_limiter_enabled" => {
                 if value == "1" || value.eq_ignore_ascii_case("true") {
                     "1".to_string()
                 } else {
@@ -2392,6 +2406,24 @@ async fn restore_backup_json(
                     .filter(|v| v.is_finite())
                     .ok_or_else(|| ApiError::bad_request("Invalid rt_auto_duck_threshold_db in backup"))?;
                 format!("{:.2}", f.clamp(-60.0, -6.0))
+            }
+            "rt_eq_low_db" | "rt_eq_mid_db" | "rt_eq_high_db" => {
+                let f = value
+                    .trim()
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| ApiError::bad_request(format!("Invalid {key} in backup")))?;
+                format!("{:.2}", f.clamp(-12.0, 12.0))
+            }
+            "rt_limiter_ceiling_db" => {
+                let f = value
+                    .trim()
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| ApiError::bad_request("Invalid rt_limiter_ceiling_db in backup"))?;
+                format!("{:.2}", f.clamp(-6.0, -0.1))
             }
             _ => continue,
         };

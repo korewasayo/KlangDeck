@@ -33,7 +33,7 @@ use crate::audio::loudness::measure_loudness_lufs_async;
 use crate::audio::metadata_enricher::{
     apply_enriched_metadata, enrich_track_metadata, spawn_background_enrichment, TrackMetaSnapshot,
 };
-use crate::audio::mixer::MixerConfig;
+use crate::audio::mixer::{AudioMetersSnapshot, MixerConfig};
 use crate::audio::station::{advance_queue, StationAdvanceError};
 use crate::database::automation::{
     check_request_cooldowns, get_library_playlist_memberships, mark_request_history_skipped,
@@ -111,6 +111,7 @@ pub fn router() -> Router<Arc<AppState>> {
             "/admin/api/audio/settings",
             get(get_audio_settings).patch(update_audio_settings),
         )
+        .route("/admin/api/audio/meters", get(get_audio_meters))
         .route(
             "/admin/api/requests/:request_id/toggle_loop",
             post(toggle_loop),
@@ -231,6 +232,12 @@ struct AudioSettingsPatch {
     auto_duck_threshold_db: Option<f32>,
     dj_mix_into_music: Option<bool>,
     crossfade_secs: Option<f32>,
+    eq_enabled: Option<bool>,
+    eq_low_db: Option<f32>,
+    eq_mid_db: Option<f32>,
+    eq_high_db: Option<f32>,
+    limiter_enabled: Option<bool>,
+    limiter_ceiling_db: Option<f32>,
 }
 
 #[derive(Serialize)]
@@ -244,6 +251,12 @@ struct AudioSettingsResponse {
     ducking_active: bool,
     duck_gain: f32,
     crossfade_secs: f32,
+    eq_enabled: bool,
+    eq_low_db: f32,
+    eq_mid_db: f32,
+    eq_high_db: f32,
+    limiter_enabled: bool,
+    limiter_ceiling_db: f32,
 }
 
 #[derive(FromRow)]
@@ -3100,7 +3113,29 @@ fn build_audio_settings_response(state: &AppState) -> AudioSettingsResponse {
         ducking_active: mixer.ducking_active,
         duck_gain: mixer.duck_gain,
         crossfade_secs: state.player.crossfade_secs(),
+        eq_enabled: mixer.eq_enabled,
+        eq_low_db: mixer.eq_low_db,
+        eq_mid_db: mixer.eq_mid_db,
+        eq_high_db: mixer.eq_high_db,
+        limiter_enabled: mixer.limiter_enabled,
+        limiter_ceiling_db: mixer.limiter_ceiling_db,
     }
+}
+
+async fn get_audio_meters(
+    State(state): State<Arc<AppState>>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
+    headers: HeaderMap,
+) -> Result<Json<AudioMetersSnapshot>, ApiError> {
+    let user = state
+        .require_auth(&headers, peer_ip_from_opt(connect_info))
+        .await?;
+    if !has_permission(&user.role, "view_dashboard") && !has_permission(&user.role, "live_mic") {
+        return Err(ApiError::forbidden(
+            "Audio meters require dashboard or DJ privileges",
+        ));
+    }
+    Ok(Json(state.player.mixer().meters()))
 }
 
 async fn get_audio_settings(
@@ -3144,6 +3179,14 @@ async fn update_audio_settings(
         dj_mix_into_music: patch
             .dj_mix_into_music
             .unwrap_or(cur_mixer.dj_mix_into_music),
+        eq_enabled: patch.eq_enabled.unwrap_or(cur_mixer.eq_enabled),
+        eq_low_db: patch.eq_low_db.unwrap_or(cur_mixer.eq_low_db),
+        eq_mid_db: patch.eq_mid_db.unwrap_or(cur_mixer.eq_mid_db),
+        eq_high_db: patch.eq_high_db.unwrap_or(cur_mixer.eq_high_db),
+        limiter_enabled: patch.limiter_enabled.unwrap_or(cur_mixer.limiter_enabled),
+        limiter_ceiling_db: patch
+            .limiter_ceiling_db
+            .unwrap_or(cur_mixer.limiter_ceiling_db),
     };
     state.player.mixer().set_config(next_mixer);
 
@@ -3161,16 +3204,29 @@ async fn update_audio_settings(
     rt.auto_duck_db = resp.auto_duck_db;
     rt.auto_duck_threshold_db = resp.auto_duck_threshold_db;
     rt.dj_mix_into_music = resp.dj_mix_into_music;
+    rt.eq_enabled = resp.eq_enabled;
+    rt.eq_low_db = resp.eq_low_db;
+    rt.eq_mid_db = resp.eq_mid_db;
+    rt.eq_high_db = resp.eq_high_db;
+    rt.limiter_enabled = resp.limiter_enabled;
+    rt.limiter_ceiling_db = resp.limiter_ceiling_db;
     let _ = crate::database::models::save_runtime_settings(&state.db, &rt).await;
+    state.set_runtime_settings(rt);
     let ip = get_client_ip(peer, &headers);
     let detail = format!(
-        "Updated audio settings (loudnorm={} {:.1} LUFS, duck={} {:.1} dB, mix_dj={}, crossfade={:.1}s)",
+        "Updated audio settings (loudnorm={} {:.1} LUFS, duck={} {:.1} dB, mix_dj={}, crossfade={:.1}s, eq={} [{:.1}/{:.1}/{:.1} dB], limiter={} {:.1} dBFS)",
         resp.loudness_normalize,
         resp.loudness_target_lufs,
         resp.auto_duck_enabled,
         resp.auto_duck_db,
         resp.dj_mix_into_music,
-        resp.crossfade_secs
+        resp.crossfade_secs,
+        resp.eq_enabled,
+        resp.eq_low_db,
+        resp.eq_mid_db,
+        resp.eq_high_db,
+        resp.limiter_enabled,
+        resp.limiter_ceiling_db
     );
     let _ = add_audit_log(
         &state.db,
@@ -4561,7 +4617,7 @@ mod tests {
                     .header(header::CONTENT_TYPE, "application/json")
                     .header(header::COOKIE, format!("session_token={admin_token}"))
                     .body(Body::from(
-                        r#"{"loudness_normalize":false,"loudness_target_lufs":-99.0,"auto_duck_db":-80.0,"dj_mix_into_music":true,"crossfade_secs":42.0}"#,
+                        r#"{"loudness_normalize":false,"loudness_target_lufs":-99.0,"auto_duck_db":-80.0,"dj_mix_into_music":true,"crossfade_secs":42.0,"eq_enabled":true,"eq_low_db":24.0,"eq_mid_db":-24.0,"eq_high_db":4.5,"limiter_enabled":true,"limiter_ceiling_db":2.0}"#,
                     ))
                     .unwrap(),
             )
@@ -4577,6 +4633,44 @@ mod tests {
         assert_eq!(updated["auto_duck_db"], -30.0);
         assert_eq!(updated["dj_mix_into_music"], true);
         assert_eq!(updated["crossfade_secs"], 10.0);
+        assert_eq!(updated["eq_enabled"], true);
+        assert_eq!(updated["eq_low_db"], 12.0);
+        assert_eq!(updated["eq_mid_db"], -12.0);
+        assert_eq!(updated["eq_high_db"], 4.5);
+        assert_eq!(updated["limiter_enabled"], true);
+        assert!((updated["limiter_ceiling_db"].as_f64().unwrap() - (-0.1)).abs() < 1e-3);
+
+        // Live meters endpoint enforces RBAC (guest forbidden, admin allowed)
+        let guest_meters = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/api/audio/meters")
+                    .header(header::COOKIE, format!("session_token={guest_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(guest_meters.status(), StatusCode::FORBIDDEN);
+
+        let admin_meters = app
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/api/audio/meters")
+                    .header(header::COOKIE, format!("session_token={admin_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(admin_meters.status(), StatusCode::OK);
+        let m_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(admin_meters.into_body(), 4096).await.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(m_json["active"], false);
+        assert_eq!(m_json["left_rms_db"], -120.0);
     }
 
     #[tokio::test]

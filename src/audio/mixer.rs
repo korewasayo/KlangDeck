@@ -25,6 +25,17 @@ pub const MIN_DUCK_DB: f32 = -30.0;
 pub const MAX_DUCK_DB: f32 = 0.0;
 pub const MIN_THRESHOLD_DB: f32 = -60.0;
 pub const MAX_THRESHOLD_DB: f32 = -6.0;
+pub const MIN_EQ_DB: f32 = -12.0;
+pub const MAX_EQ_DB: f32 = 12.0;
+pub const MIN_LIMITER_CEILING_DB: f32 = -6.0;
+pub const MAX_LIMITER_CEILING_DB: f32 = -0.1;
+
+const SAMPLE_RATE_F64: f64 = 48_000.0;
+const EQ_LOW_FREQ_HZ: f64 = 120.0;
+const EQ_MID_FREQ_HZ: f64 = 1000.0;
+const EQ_HIGH_FREQ_HZ: f64 = 8000.0;
+const LIMITER_RELEASE_SECS: f32 = 0.120;
+const METER_STALE_MS: u64 = 350;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MixerConfig {
@@ -32,6 +43,26 @@ pub struct MixerConfig {
     pub auto_duck_db: f32,
     pub auto_duck_threshold_db: f32,
     pub dj_mix_into_music: bool,
+    #[serde(default)]
+    pub eq_enabled: bool,
+    #[serde(default)]
+    pub eq_low_db: f32,
+    #[serde(default)]
+    pub eq_mid_db: f32,
+    #[serde(default)]
+    pub eq_high_db: f32,
+    #[serde(default = "default_limiter_enabled")]
+    pub limiter_enabled: bool,
+    #[serde(default = "default_limiter_ceiling_db")]
+    pub limiter_ceiling_db: f32,
+}
+
+fn default_limiter_enabled() -> bool {
+    true
+}
+
+fn default_limiter_ceiling_db() -> f32 {
+    -0.5
 }
 
 impl Default for MixerConfig {
@@ -41,6 +72,12 @@ impl Default for MixerConfig {
             auto_duck_db: -12.0,
             auto_duck_threshold_db: -36.0,
             dj_mix_into_music: false,
+            eq_enabled: false,
+            eq_low_db: 0.0,
+            eq_mid_db: 0.0,
+            eq_high_db: 0.0,
+            limiter_enabled: true,
+            limiter_ceiling_db: -0.5,
         }
     }
 }
@@ -58,7 +95,35 @@ impl MixerConfig {
         } else {
             -36.0
         };
+        self.eq_low_db = if self.eq_low_db.is_finite() {
+            self.eq_low_db.clamp(MIN_EQ_DB, MAX_EQ_DB)
+        } else {
+            0.0
+        };
+        self.eq_mid_db = if self.eq_mid_db.is_finite() {
+            self.eq_mid_db.clamp(MIN_EQ_DB, MAX_EQ_DB)
+        } else {
+            0.0
+        };
+        self.eq_high_db = if self.eq_high_db.is_finite() {
+            self.eq_high_db.clamp(MIN_EQ_DB, MAX_EQ_DB)
+        } else {
+            0.0
+        };
+        self.limiter_ceiling_db = if self.limiter_ceiling_db.is_finite() {
+            self.limiter_ceiling_db
+                .clamp(MIN_LIMITER_CEILING_DB, MAX_LIMITER_CEILING_DB)
+        } else {
+            -0.5
+        };
         self
+    }
+
+    pub fn eq_is_active(&self) -> bool {
+        self.eq_enabled
+            && (self.eq_low_db.abs() >= 0.05
+                || self.eq_mid_db.abs() >= 0.05
+                || self.eq_high_db.abs() >= 0.05)
     }
 }
 
@@ -70,6 +135,222 @@ pub struct MixerStatus {
     pub dj_mix_into_music: bool,
     pub ducking_active: bool,
     pub duck_gain: f32,
+    pub eq_enabled: bool,
+    pub eq_low_db: f32,
+    pub eq_mid_db: f32,
+    pub eq_high_db: f32,
+    pub limiter_enabled: bool,
+    pub limiter_ceiling_db: f32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AudioMetersSnapshot {
+    pub active: bool,
+    pub left_rms_db: f32,
+    pub right_rms_db: f32,
+    pub left_peak_db: f32,
+    pub right_peak_db: f32,
+    pub limiter_gr_db: f32,
+    pub duck_gain_db: f32,
+    pub ducking_active: bool,
+}
+
+/// Stereo Direct Form II Transposed biquad filter in `f64` for click-free low-frequency precision.
+#[derive(Debug, Clone)]
+struct StereoBiquad {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    z1: [f64; 2],
+    z2: [f64; 2],
+}
+
+impl StereoBiquad {
+    fn unity() -> Self {
+        Self {
+            b0: 1.0,
+            b1: 0.0,
+            b2: 0.0,
+            a1: 0.0,
+            a2: 0.0,
+            z1: [0.0; 2],
+            z2: [0.0; 2],
+        }
+    }
+
+    fn reset_state(&mut self) {
+        self.z1 = [0.0; 2];
+        self.z2 = [0.0; 2];
+    }
+
+    fn set_normalized(&mut self, b0: f64, b1: f64, b2: f64, a0: f64, a1: f64, a2: f64) {
+        if a0.abs() < 1e-12 || !a0.is_finite() {
+            self.b0 = 1.0;
+            self.b1 = 0.0;
+            self.b2 = 0.0;
+            self.a1 = 0.0;
+            self.a2 = 0.0;
+            return;
+        }
+        self.b0 = b0 / a0;
+        self.b1 = b1 / a0;
+        self.b2 = b2 / a0;
+        self.a1 = a1 / a0;
+        self.a2 = a2 / a0;
+    }
+
+    fn configure_low_shelf(&mut self, freq_hz: f64, gain_db: f64) {
+        if gain_db.abs() < 0.05 {
+            self.set_normalized(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+            return;
+        }
+        let a = 10f64.powf(gain_db / 40.0);
+        let w0 = 2.0 * std::f64::consts::PI * freq_hz / SAMPLE_RATE_F64;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 * 0.5 * std::f64::consts::SQRT_2;
+        let beta = 2.0 * a.sqrt() * alpha;
+        let b0 = a * ((a + 1.0) - (a - 1.0) * cos_w0 + beta);
+        let b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w0);
+        let b2 = a * ((a + 1.0) - (a - 1.0) * cos_w0 - beta);
+        let a0 = (a + 1.0) + (a - 1.0) * cos_w0 + beta;
+        let a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cos_w0);
+        let a2 = (a + 1.0) + (a - 1.0) * cos_w0 - beta;
+        self.set_normalized(b0, b1, b2, a0, a1, a2);
+    }
+
+    fn configure_peaking(&mut self, freq_hz: f64, q: f64, gain_db: f64) {
+        if gain_db.abs() < 0.05 {
+            self.set_normalized(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+            return;
+        }
+        let a = 10f64.powf(gain_db / 40.0);
+        let w0 = 2.0 * std::f64::consts::PI * freq_hz / SAMPLE_RATE_F64;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / (2.0 * q);
+        let b0 = 1.0 + alpha * a;
+        let b1 = -2.0 * cos_w0;
+        let b2 = 1.0 - alpha * a;
+        let a0 = 1.0 + alpha / a;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha / a;
+        self.set_normalized(b0, b1, b2, a0, a1, a2);
+    }
+
+    fn configure_high_shelf(&mut self, freq_hz: f64, gain_db: f64) {
+        if gain_db.abs() < 0.05 {
+            self.set_normalized(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+            return;
+        }
+        let a = 10f64.powf(gain_db / 40.0);
+        let w0 = 2.0 * std::f64::consts::PI * freq_hz / SAMPLE_RATE_F64;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 * 0.5 * std::f64::consts::SQRT_2;
+        let beta = 2.0 * a.sqrt() * alpha;
+        let b0 = a * ((a + 1.0) + (a - 1.0) * cos_w0 + beta);
+        let b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0);
+        let b2 = a * ((a + 1.0) + (a - 1.0) * cos_w0 - beta);
+        let a0 = (a + 1.0) - (a - 1.0) * cos_w0 + beta;
+        let a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cos_w0);
+        let a2 = (a + 1.0) - (a - 1.0) * cos_w0 - beta;
+        self.set_normalized(b0, b1, b2, a0, a1, a2);
+    }
+
+    #[inline]
+    fn process_sample(&mut self, ch: usize, input: f64) -> f64 {
+        let y = self.b0 * input + self.z1[ch];
+        self.z1[ch] = self.b1 * input - self.a1 * y + self.z2[ch];
+        self.z2[ch] = self.b2 * input - self.a2 * y;
+        if y.is_finite() {
+            y
+        } else {
+            self.z1[ch] = 0.0;
+            self.z2[ch] = 0.0;
+            input
+        }
+    }
+}
+
+struct ThreeBandEq {
+    low: StereoBiquad,
+    mid: StereoBiquad,
+    high: StereoBiquad,
+}
+
+impl ThreeBandEq {
+    fn new(cfg: &MixerConfig) -> Self {
+        let mut eq = Self {
+            low: StereoBiquad::unity(),
+            mid: StereoBiquad::unity(),
+            high: StereoBiquad::unity(),
+        };
+        eq.reconfigure(cfg);
+        eq
+    }
+
+    fn reconfigure(&mut self, cfg: &MixerConfig) {
+        self.low.configure_low_shelf(EQ_LOW_FREQ_HZ, cfg.eq_low_db as f64);
+        self.mid.configure_peaking(EQ_MID_FREQ_HZ, 1.0, cfg.eq_mid_db as f64);
+        self.high.configure_high_shelf(EQ_HIGH_FREQ_HZ, cfg.eq_high_db as f64);
+    }
+
+    fn reset_state(&mut self) {
+        self.low.reset_state();
+        self.mid.reset_state();
+        self.high.reset_state();
+    }
+
+    #[inline]
+    fn process_sample(&mut self, ch: usize, input: f32) -> f32 {
+        let x = input as f64;
+        let y1 = self.low.process_sample(ch, x);
+        let y2 = self.mid.process_sample(ch, y1);
+        let y3 = self.high.process_sample(ch, y2);
+        y3 as f32
+    }
+}
+
+struct MeterState {
+    left_rms_db: f32,
+    right_rms_db: f32,
+    left_peak_db: f32,
+    right_peak_db: f32,
+    limiter_gr_db: f32,
+    last_updated: Option<Instant>,
+}
+
+impl Default for MeterState {
+    fn default() -> Self {
+        Self {
+            left_rms_db: -120.0,
+            right_rms_db: -120.0,
+            left_peak_db: -120.0,
+            right_peak_db: -120.0,
+            limiter_gr_db: 0.0,
+            last_updated: None,
+        }
+    }
+}
+
+#[inline]
+fn linear_to_dbfs(val: f32) -> f32 {
+    if !val.is_finite() || val <= 1e-6 {
+        -120.0
+    } else {
+        (20.0 * val.log10()).clamp(-120.0, 0.0)
+    }
+}
+
+#[inline]
+fn float_to_i16_clamped(val: f32) -> i16 {
+    if !val.is_finite() {
+        return 0;
+    }
+    (val.clamp(-1.0, 1.0) * (i16::MAX as f32)).round() as i16
 }
 
 struct ActiveOverlay {
@@ -86,6 +367,9 @@ struct MixerInner {
     last_dj_rms_db: f32,
     dj_ring: VecDeque<i16>,
     overlays: Vec<ActiveOverlay>,
+    eq: ThreeBandEq,
+    limiter_gain: f32,
+    meters: MeterState,
 }
 
 #[derive(Clone)]
@@ -101,14 +385,19 @@ impl Default for AudioMixer {
 
 impl AudioMixer {
     pub fn new(config: MixerConfig) -> Self {
+        let clamped = config.clamped();
+        let eq = ThreeBandEq::new(&clamped);
         Self {
             inner: Arc::new(Mutex::new(MixerInner {
-                config: config.clamped(),
+                config: clamped,
                 current_duck_gain: 1.0,
                 last_voice_active: None,
                 last_dj_rms_db: -120.0,
                 dj_ring: VecDeque::new(),
                 overlays: Vec::new(),
+                eq,
+                limiter_gain: 1.0,
+                meters: MeterState::default(),
             })),
         }
     }
@@ -120,8 +409,16 @@ impl AudioMixer {
     pub fn set_config(&self, config: MixerConfig) -> MixerConfig {
         let clamped = config.clamped();
         let mut guard = self.inner.lock().expect("mixer lock poisoned");
+        let was_eq_enabled = guard.config.eq_enabled;
         if !clamped.dj_mix_into_music {
             guard.dj_ring.clear();
+        }
+        if !clamped.limiter_enabled {
+            guard.limiter_gain = 1.0;
+        }
+        guard.eq.reconfigure(&clamped);
+        if !was_eq_enabled && clamped.eq_enabled {
+            guard.eq.reset_state();
         }
         guard.config = clamped.clone();
         clamped
@@ -139,6 +436,52 @@ impl AudioMixer {
             dj_mix_into_music: guard.config.dj_mix_into_music,
             ducking_active,
             duck_gain: guard.current_duck_gain,
+            eq_enabled: guard.config.eq_enabled,
+            eq_low_db: guard.config.eq_low_db,
+            eq_mid_db: guard.config.eq_mid_db,
+            eq_high_db: guard.config.eq_high_db,
+            limiter_enabled: guard.config.limiter_enabled,
+            limiter_ceiling_db: guard.config.limiter_ceiling_db,
+        }
+    }
+
+    /// Snapshot live post-DSP stereo L/R RMS & Peak dBFS meters and Limiter gain reduction.
+    /// Automatically decays to silence (`-120 dBFS`, `active: false`) when no frames have
+    /// passed through the mixer within the last 350 ms.
+    pub fn meters(&self) -> AudioMetersSnapshot {
+        let guard = self.inner.lock().expect("mixer lock poisoned");
+        let now = Instant::now();
+        let active = guard
+            .meters
+            .last_updated
+            .is_some_and(|ts| now.saturating_duration_since(ts) <= Duration::from_millis(METER_STALE_MS));
+        let overlay_ducking = guard.overlays.iter().any(|ov| ov.duck_music);
+        let ducking_active =
+            (guard.config.auto_duck_enabled || overlay_ducking) && guard.current_duck_gain < 0.99;
+        let duck_gain_db = linear_to_dbfs(guard.current_duck_gain);
+
+        if active {
+            AudioMetersSnapshot {
+                active: true,
+                left_rms_db: guard.meters.left_rms_db,
+                right_rms_db: guard.meters.right_rms_db,
+                left_peak_db: guard.meters.left_peak_db,
+                right_peak_db: guard.meters.right_peak_db,
+                limiter_gr_db: guard.meters.limiter_gr_db,
+                duck_gain_db,
+                ducking_active,
+            }
+        } else {
+            AudioMetersSnapshot {
+                active: false,
+                left_rms_db: -120.0,
+                right_rms_db: -120.0,
+                left_peak_db: -120.0,
+                right_peak_db: -120.0,
+                limiter_gr_db: 0.0,
+                duck_gain_db: 0.0,
+                ducking_active: false,
+            }
         }
     }
 
@@ -266,91 +609,168 @@ impl AudioMixer {
         }
         let sample_count = stereo_frames * 2;
 
-        let (prev_gain, next_gain, dj_samples, overlay_sum) = {
-            let mut guard = self.inner.lock().expect("mixer lock poisoned");
-            let prev = guard.current_duck_gain;
+        let inv_max = 1.0 / (i16::MAX as f32);
+        let mut guard = self.inner.lock().expect("mixer lock poisoned");
+        let prev_gain = guard.current_duck_gain;
 
-            let overlay_ducking = guard.overlays.iter().any(|ov| ov.duck_music);
-            let voice_active = (guard.config.auto_duck_enabled
-                && guard
-                    .last_voice_active
-                    .is_some_and(|ts| now.saturating_duration_since(ts) <= HOLD_DURATION))
-                || overlay_ducking;
+        let overlay_ducking = guard.overlays.iter().any(|ov| ov.duck_music);
+        let voice_active = (guard.config.auto_duck_enabled
+            && guard
+                .last_voice_active
+                .is_some_and(|ts| now.saturating_duration_since(ts) <= HOLD_DURATION))
+            || overlay_ducking;
 
-            let duck_floor = 10f32
-                .powf(guard.config.auto_duck_db / 20.0)
-                .clamp(0.03, 1.0);
-            let target = if voice_active { duck_floor } else { 1.0 };
+        let duck_floor = 10f32
+            .powf(guard.config.auto_duck_db / 20.0)
+            .clamp(0.03, 1.0);
+        let target = if voice_active { duck_floor } else { 1.0 };
 
-            let next = if (target - prev).abs() <= 1e-4 {
-                target
-            } else if target < prev {
-                let step = ((1.0 - duck_floor).max(0.05)) * (frame_duration_ms / ATTACK_MS);
-                (prev - step).max(target)
-            } else {
-                let step = ((1.0 - duck_floor).max(0.05)) * (frame_duration_ms / RELEASE_MS);
-                (prev + step).min(target)
-            };
+        let next_gain = if (target - prev_gain).abs() <= 1e-4 {
+            target
+        } else if target < prev_gain {
+            let step = ((1.0 - duck_floor).max(0.05)) * (frame_duration_ms / ATTACK_MS);
+            (prev_gain - step).max(target)
+        } else {
+            let step = ((1.0 - duck_floor).max(0.05)) * (frame_duration_ms / RELEASE_MS);
+            (prev_gain + step).min(target)
+        };
+        guard.current_duck_gain = next_gain;
 
-            guard.current_duck_gain = next;
-
-            let dj_samples = if guard.config.dj_mix_into_music && !guard.dj_ring.is_empty() {
-                let take = sample_count.min(guard.dj_ring.len());
-                // Keep stereo L/R alignment
-                let aligned_take = take - (take % 2);
-                guard.dj_ring.drain(..aligned_take).collect::<Vec<i16>>()
-            } else {
-                Vec::new()
-            };
-
-            let mut overlay_sum: Vec<f32> = Vec::new();
-            if !guard.overlays.is_empty() {
-                overlay_sum.resize(sample_count, 0.0);
-                let inv_max = 1.0 / (i16::MAX as f32);
-                for ov in &mut guard.overlays {
-                    let avail = ov.samples.len().saturating_sub(ov.cursor);
-                    let take = sample_count.min(avail) & !1;
-                    for i in 0..take {
-                        overlay_sum[i] += (ov.samples[ov.cursor + i] as f32 * inv_max) * ov.gain;
-                    }
-                    ov.cursor += take;
-                }
-                guard.overlays.retain(|ov| ov.cursor + 1 < ov.samples.len());
-            }
-
-            (prev, next, dj_samples, overlay_sum)
+        let dj_samples = if guard.config.dj_mix_into_music && !guard.dj_ring.is_empty() {
+            let take = sample_count.min(guard.dj_ring.len());
+            let aligned_take = take - (take % 2);
+            guard.dj_ring.drain(..aligned_take).collect::<Vec<i16>>()
+        } else {
+            Vec::new()
         };
 
-        let needs_duck = (prev_gain - 1.0).abs() > 1e-4 || (next_gain - 1.0).abs() > 1e-4;
-        if !needs_duck && dj_samples.is_empty() && overlay_sum.is_empty() {
-            return next_gain;
-        }
-
-        let inv_max = 1.0 / (i16::MAX as f32);
-
-        for frame_idx in 0..stereo_frames {
-            let frac = if stereo_frames <= 1 {
-                1.0
-            } else {
-                frame_idx as f32 / (stereo_frames - 1) as f32
-            };
-            let gain = prev_gain + (next_gain - prev_gain) * frac;
-
-            for ch in 0..2 {
-                let s_idx = frame_idx * 2 + ch;
-                let byte_idx = s_idx * 2;
-                let music_sample = i16::from_le_bytes([music_pcm[byte_idx], music_pcm[byte_idx + 1]]);
-                let mut mixed = (music_sample as f32 * inv_max) * gain;
-                if let Some(&dj_sample) = dj_samples.get(s_idx) {
-                    mixed += dj_sample as f32 * inv_max;
+        let mut overlay_sum: Vec<f32> = Vec::new();
+        if !guard.overlays.is_empty() {
+            overlay_sum.resize(sample_count, 0.0);
+            for ov in &mut guard.overlays {
+                let avail = ov.samples.len().saturating_sub(ov.cursor);
+                let take = sample_count.min(avail) & !1;
+                for i in 0..take {
+                    overlay_sum[i] += (ov.samples[ov.cursor + i] as f32 * inv_max) * ov.gain;
                 }
-                if let Some(&ov_sample) = overlay_sum.get(s_idx) {
-                    mixed += ov_sample;
-                }
-                let out = soft_limit_to_i16(mixed);
-                music_pcm[byte_idx..byte_idx + 2].copy_from_slice(&out.to_le_bytes());
+                ov.cursor += take;
             }
+            guard.overlays.retain(|ov| ov.cursor + 1 < ov.samples.len());
         }
+
+        let eq_active = guard.config.eq_is_active();
+        let limiter_enabled = guard.config.limiter_enabled;
+        let limiter_ceiling = 10f32
+            .powf(guard.config.limiter_ceiling_db / 20.0)
+            .clamp(0.45, 0.995);
+        let release_coeff = (-1.0 / (LIMITER_RELEASE_SECS * SAMPLE_RATE_F64 as f32)).exp();
+        let needs_duck = (prev_gain - 1.0).abs() > 1e-4 || (next_gain - 1.0).abs() > 1e-4;
+        let needs_dsp = needs_duck
+            || !dj_samples.is_empty()
+            || !overlay_sum.is_empty()
+            || eq_active
+            || limiter_enabled;
+
+        let mut sum_sq_l = 0.0f64;
+        let mut sum_sq_r = 0.0f64;
+        let mut peak_l = 0.0f32;
+        let mut peak_r = 0.0f32;
+        let mut min_lim_gain = 1.0f32;
+
+        if !needs_dsp {
+            for frame_idx in 0..stereo_frames {
+                let b_l = frame_idx * 4;
+                let b_r = b_l + 2;
+                let l = i16::from_le_bytes([music_pcm[b_l], music_pcm[b_l + 1]]) as f32 * inv_max;
+                let r = i16::from_le_bytes([music_pcm[b_r], music_pcm[b_r + 1]]) as f32 * inv_max;
+                sum_sq_l += (l as f64) * (l as f64);
+                sum_sq_r += (r as f64) * (r as f64);
+                peak_l = peak_l.max(l.abs());
+                peak_r = peak_r.max(r.abs());
+            }
+        } else {
+            let mut lim_gain = guard.limiter_gain;
+            for frame_idx in 0..stereo_frames {
+                let frac = if stereo_frames <= 1 {
+                    1.0
+                } else {
+                    frame_idx as f32 / (stereo_frames - 1) as f32
+                };
+                let duck_gain = prev_gain + (next_gain - prev_gain) * frac;
+
+                let s_idx_l = frame_idx * 2;
+                let s_idx_r = s_idx_l + 1;
+                let b_l = s_idx_l * 2;
+                let b_r = s_idx_r * 2;
+
+                let in_l = i16::from_le_bytes([music_pcm[b_l], music_pcm[b_l + 1]]) as f32 * inv_max;
+                let in_r = i16::from_le_bytes([music_pcm[b_r], music_pcm[b_r + 1]]) as f32 * inv_max;
+
+                let mut l = in_l * duck_gain;
+                let mut r = in_r * duck_gain;
+
+                if let Some(&dj_l) = dj_samples.get(s_idx_l) {
+                    l += dj_l as f32 * inv_max;
+                }
+                if let Some(&dj_r) = dj_samples.get(s_idx_r) {
+                    r += dj_r as f32 * inv_max;
+                }
+                if let Some(&ov_l) = overlay_sum.get(s_idx_l) {
+                    l += ov_l;
+                }
+                if let Some(&ov_r) = overlay_sum.get(s_idx_r) {
+                    r += ov_r;
+                }
+
+                if eq_active {
+                    l = guard.eq.process_sample(0, l);
+                    r = guard.eq.process_sample(1, r);
+                }
+
+                let (out_l_i16, out_r_i16) = if limiter_enabled {
+                    let peak = l.abs().max(r.abs());
+                    let desired = if peak > limiter_ceiling {
+                        limiter_ceiling / peak
+                    } else {
+                        1.0
+                    };
+                    if desired < lim_gain {
+                        lim_gain = desired;
+                    } else {
+                        lim_gain = desired + (lim_gain - desired) * release_coeff;
+                    }
+                    min_lim_gain = min_lim_gain.min(lim_gain);
+                    l *= lim_gain;
+                    r *= lim_gain;
+                    (float_to_i16_clamped(l), float_to_i16_clamped(r))
+                } else {
+                    (soft_limit_to_i16(l), soft_limit_to_i16(r))
+                };
+
+                music_pcm[b_l..b_l + 2].copy_from_slice(&out_l_i16.to_le_bytes());
+                music_pcm[b_r..b_r + 2].copy_from_slice(&out_r_i16.to_le_bytes());
+
+                let ml = out_l_i16 as f32 * inv_max;
+                let mr = out_r_i16 as f32 * inv_max;
+                sum_sq_l += (ml as f64) * (ml as f64);
+                sum_sq_r += (mr as f64) * (mr as f64);
+                peak_l = peak_l.max(ml.abs());
+                peak_r = peak_r.max(mr.abs());
+            }
+            guard.limiter_gain = lim_gain;
+        }
+
+        let inv_n = 1.0 / (stereo_frames as f64);
+        guard.meters.left_rms_db = linear_to_dbfs((sum_sq_l * inv_n).sqrt() as f32);
+        guard.meters.right_rms_db = linear_to_dbfs((sum_sq_r * inv_n).sqrt() as f32);
+        guard.meters.left_peak_db = linear_to_dbfs(peak_l);
+        guard.meters.right_peak_db = linear_to_dbfs(peak_r);
+        guard.meters.limiter_gr_db = if limiter_enabled {
+            linear_to_dbfs(min_lim_gain)
+        } else {
+            0.0
+        };
+        guard.meters.last_updated = Some(now);
 
         next_gain
     }
@@ -446,6 +866,7 @@ mod tests {
             auto_duck_db: -12.0,
             auto_duck_threshold_db: -36.0,
             dj_mix_into_music: false,
+            ..MixerConfig::default()
         });
 
         let t0 = Instant::now();
@@ -509,6 +930,8 @@ mod tests {
             auto_duck_db: -12.0,
             auto_duck_threshold_db: -36.0,
             dj_mix_into_music: true,
+            limiter_enabled: false,
+            ..MixerConfig::default()
         });
 
         let t0 = Instant::now();
@@ -573,6 +996,7 @@ mod tests {
             auto_duck_db: -12.0,
             auto_duck_threshold_db: -36.0,
             dj_mix_into_music: false,
+            ..MixerConfig::default()
         });
 
         let clip = vec![8_000i16; 256 * 2]; // 1 VBAN frame (256 stereo samples)
@@ -603,6 +1027,7 @@ mod tests {
             auto_duck_db: -12.0,
             auto_duck_threshold_db: -36.0,
             dj_mix_into_music: true,
+            ..MixerConfig::default()
         });
         let t0 = Instant::now();
 
@@ -642,6 +1067,7 @@ mod tests {
             auto_duck_db: -12.0,
             auto_duck_threshold_db: -36.0,
             dj_mix_into_music: false,
+            ..MixerConfig::default()
         });
         let t0 = Instant::now();
 
@@ -676,5 +1102,79 @@ mod tests {
             (released_gain - 1.0).abs() < 0.02,
             "music gain should recover to 1.0 after jingle ends, got {released_gain}"
         );
+    }
+
+    fn make_sine_pcm(freq_hz: f32, amp: f32, stereo_frames: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(stereo_frames * 4);
+        for i in 0..stereo_frames {
+            let phase = 2.0 * std::f32::consts::PI * freq_hz * (i as f32) / 48_000.0;
+            let sample = (phase.sin() * amp * (i16::MAX as f32)).round() as i16;
+            let bytes = sample.to_le_bytes();
+            out.extend_from_slice(&bytes);
+            out.extend_from_slice(&bytes);
+        }
+        out
+    }
+
+    #[test]
+    fn three_band_eq_boosts_target_bands_and_peak_limiter_enforces_ceiling_with_vu_meters() {
+        // 1. Low-shelf +9 dB boosts 60 Hz sine significantly while leaving 10 kHz almost unchanged
+        let eq_mixer = AudioMixer::new(MixerConfig {
+            auto_duck_enabled: false,
+            eq_enabled: true,
+            eq_low_db: 9.0,
+            eq_mid_db: 0.0,
+            eq_high_db: 0.0,
+            limiter_enabled: false,
+            ..MixerConfig::default()
+        });
+        let t0 = Instant::now();
+        let mut bass = make_sine_pcm(60.0, 0.25, 2048);
+        let bass_in_db = compute_pcm_rms_db(&bass);
+        eq_mixer.process_music_frame_at(&mut bass, 42.667, t0);
+        let bass_out_db = compute_pcm_rms_db(&bass[2048..]); // steady-state second half
+        assert!(
+            bass_out_db > bass_in_db + 5.5,
+            "low shelf +9 dB should strongly boost 60 Hz ({bass_in_db:.2} -> {bass_out_db:.2})"
+        );
+
+        let mut treble = make_sine_pcm(10_000.0, 0.25, 2048);
+        let treble_in_db = compute_pcm_rms_db(&treble);
+        eq_mixer.process_music_frame_at(&mut treble, 42.667, t0);
+        let treble_out_db = compute_pcm_rms_db(&treble[2048..]);
+        assert!(
+            (treble_out_db - treble_in_db).abs() < 1.0,
+            "low shelf should leave 10 kHz flat ({treble_in_db:.2} -> {treble_out_db:.2})"
+        );
+
+        // 2. Peak limiter at -3.0 dBFS caps hot audio strictly at ceiling and reports negative GR + L/R VU meters
+        let lim_mixer = AudioMixer::new(MixerConfig {
+            auto_duck_enabled: false,
+            eq_enabled: false,
+            limiter_enabled: true,
+            limiter_ceiling_db: -3.0,
+            ..MixerConfig::default()
+        });
+        let ceiling_i16 = (10f32.powf(-3.0 / 20.0) * (i16::MAX as f32)).round() as i16 + 2;
+        let mut hot = make_sine_pcm(440.0, 0.98, 512);
+        lim_mixer.process_music_frame_at(&mut hot, 10.667, Instant::now());
+
+        let max_abs = hot
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| i16::from_le_bytes(*c).saturating_abs())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_abs <= ceiling_i16,
+            "peak limiter at -3 dBFS must cap peaks <= {ceiling_i16}, got {max_abs}"
+        );
+
+        let meters = lim_mixer.meters();
+        assert!(meters.active);
+        assert!(meters.limiter_gr_db < -1.5, "expected negative GR dB, got {}", meters.limiter_gr_db);
+        assert!(meters.left_peak_db <= -2.8 && meters.left_peak_db >= -3.5);
+        assert!((meters.left_rms_db - meters.right_rms_db).abs() < 0.1);
     }
 }

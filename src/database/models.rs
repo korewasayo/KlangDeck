@@ -514,6 +514,26 @@ pub struct RuntimeSettings {
     pub auto_duck_db: f32,
     pub auto_duck_threshold_db: f32,
     pub dj_mix_into_music: bool,
+    #[serde(default)]
+    pub eq_enabled: bool,
+    #[serde(default)]
+    pub eq_low_db: f32,
+    #[serde(default)]
+    pub eq_mid_db: f32,
+    #[serde(default)]
+    pub eq_high_db: f32,
+    #[serde(default = "default_rt_limiter_enabled")]
+    pub limiter_enabled: bool,
+    #[serde(default = "default_rt_limiter_ceiling_db")]
+    pub limiter_ceiling_db: f32,
+}
+
+fn default_rt_limiter_enabled() -> bool {
+    true
+}
+
+fn default_rt_limiter_ceiling_db() -> f32 {
+    -0.5
 }
 
 impl RuntimeSettings {
@@ -531,6 +551,12 @@ impl RuntimeSettings {
             auto_duck_db: cfg.auto_duck_db,
             auto_duck_threshold_db: cfg.auto_duck_threshold_db,
             dj_mix_into_music: cfg.dj_mix_into_music,
+            eq_enabled: false,
+            eq_low_db: 0.0,
+            eq_mid_db: 0.0,
+            eq_high_db: 0.0,
+            limiter_enabled: true,
+            limiter_ceiling_db: -0.5,
         }
         .normalized()
     }
@@ -560,6 +586,26 @@ impl RuntimeSettings {
             self.auto_duck_threshold_db.clamp(-60.0, -6.0)
         } else {
             -36.0
+        };
+        self.eq_low_db = if self.eq_low_db.is_finite() {
+            self.eq_low_db.clamp(-12.0, 12.0)
+        } else {
+            0.0
+        };
+        self.eq_mid_db = if self.eq_mid_db.is_finite() {
+            self.eq_mid_db.clamp(-12.0, 12.0)
+        } else {
+            0.0
+        };
+        self.eq_high_db = if self.eq_high_db.is_finite() {
+            self.eq_high_db.clamp(-12.0, 12.0)
+        } else {
+            0.0
+        };
+        self.limiter_ceiling_db = if self.limiter_ceiling_db.is_finite() {
+            self.limiter_ceiling_db.clamp(-6.0, -0.1)
+        } else {
+            -0.5
         };
         self
     }
@@ -638,6 +684,32 @@ pub async fn load_runtime_settings(
             "rt_dj_mix_into_music" => {
                 settings.dj_mix_into_music = v == "1" || v.eq_ignore_ascii_case("true");
             }
+            "rt_eq_enabled" => {
+                settings.eq_enabled = v == "1" || v.eq_ignore_ascii_case("true");
+            }
+            "rt_eq_low_db" => {
+                if let Ok(n) = v.parse::<f32>() {
+                    settings.eq_low_db = n;
+                }
+            }
+            "rt_eq_mid_db" => {
+                if let Ok(n) = v.parse::<f32>() {
+                    settings.eq_mid_db = n;
+                }
+            }
+            "rt_eq_high_db" => {
+                if let Ok(n) = v.parse::<f32>() {
+                    settings.eq_high_db = n;
+                }
+            }
+            "rt_limiter_enabled" => {
+                settings.limiter_enabled = v == "1" || v.eq_ignore_ascii_case("true");
+            }
+            "rt_limiter_ceiling_db" => {
+                if let Ok(n) = v.parse::<f32>() {
+                    settings.limiter_ceiling_db = n;
+                }
+            }
             _ => {}
         }
     }
@@ -649,7 +721,7 @@ pub async fn save_runtime_settings(
     settings: &RuntimeSettings,
 ) -> Result<RuntimeSettings, sqlx::Error> {
     let clean = settings.clone().normalized();
-    let pairs: [(&str, String); 12] = [
+    let pairs: [(&str, String); 18] = [
         (
             "rt_session_timeout_minutes",
             clean.session_timeout_minutes.to_string(),
@@ -682,6 +754,21 @@ pub async fn save_runtime_settings(
         (
             "rt_dj_mix_into_music",
             if clean.dj_mix_into_music { "1" } else { "0" }.to_string(),
+        ),
+        (
+            "rt_eq_enabled",
+            if clean.eq_enabled { "1" } else { "0" }.to_string(),
+        ),
+        ("rt_eq_low_db", format!("{:.2}", clean.eq_low_db)),
+        ("rt_eq_mid_db", format!("{:.2}", clean.eq_mid_db)),
+        ("rt_eq_high_db", format!("{:.2}", clean.eq_high_db)),
+        (
+            "rt_limiter_enabled",
+            if clean.limiter_enabled { "1" } else { "0" }.to_string(),
+        ),
+        (
+            "rt_limiter_ceiling_db",
+            format!("{:.2}", clean.limiter_ceiling_db),
         ),
     ];
 

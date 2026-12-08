@@ -119,6 +119,12 @@ async fn main() -> anyhow::Result<()> {
         auto_duck_db: rt_settings.auto_duck_db,
         auto_duck_threshold_db: rt_settings.auto_duck_threshold_db,
         dj_mix_into_music: rt_settings.dj_mix_into_music,
+        eq_enabled: rt_settings.eq_enabled,
+        eq_low_db: rt_settings.eq_low_db,
+        eq_mid_db: rt_settings.eq_mid_db,
+        eq_high_db: rt_settings.eq_high_db,
+        limiter_enabled: rt_settings.limiter_enabled,
+        limiter_ceiling_db: rt_settings.limiter_ceiling_db,
     })
     .with_crossfade_secs(rt_settings.crossfade_secs)
     .with_vban_text(cfg.vban_text_enabled, cfg.vban_text_stream_name.clone());
