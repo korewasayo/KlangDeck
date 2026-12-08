@@ -1628,6 +1628,20 @@ impl AudioPlayer {
     /// - If the music player is idle, streams the jingle directly to active music VBAN targets
     ///   using a monotonic `VbanPacer`.
     pub fn trigger_soundboard_file(&self, file_path: &Path, gain: f32) -> Result<usize, String> {
+        self.trigger_soundboard_file_with_duck(file_path, gain, false)
+    }
+
+    /// Trigger a scheduled jingle / Station ID clip with automatic music ducking.
+    pub fn trigger_jingle_file(&self, file_path: &Path, gain: f32) -> Result<usize, String> {
+        self.trigger_soundboard_file_with_duck(file_path, gain, true)
+    }
+
+    fn trigger_soundboard_file_with_duck(
+        &self,
+        file_path: &Path,
+        gain: f32,
+        duck_music: bool,
+    ) -> Result<usize, String> {
         if !file_path.is_file() {
             return Err("Soundboard clip file not found".to_string());
         }
@@ -1672,7 +1686,8 @@ impl AudioPlayer {
         } else {
             1.0
         };
-        self.mixer.trigger_overlay_pcm(samples, safe_gain);
+        self.mixer
+            .trigger_overlay_pcm_with_duck(samples, safe_gain, duck_music);
 
         // If music is actively streaming, its emitter already drains `self.mixer` overlays.
         if self.is_music_actively_streaming() {

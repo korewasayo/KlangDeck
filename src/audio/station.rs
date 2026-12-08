@@ -13,10 +13,12 @@ use tracing::{error, info, warn};
 
 use crate::audio::player::{AudioPlayer, PlaybackEvent};
 use crate::database::automation::{
-    record_play_history, record_request_play_history, PlayHistoryInsert,
+    advance_track_jingles_and_pick_due, is_generic_artist, load_recent_cooldown_sets,
+    pick_due_time_jingle, record_play_history, record_request_play_history,
+    resolve_active_auto_dj_source, DueJingle, PlayHistoryInsert, RecentCooldownSets,
 };
 use crate::database::library::{record_library_play_by_path, MediaLibraryRow};
-use crate::database::models::load_station_rules;
+use crate::database::models::{load_station_rules, StationRules};
 use crate::web::app::AppEvent;
 
 const MAX_AUTO_SKIP_BROKEN: usize = 5;
@@ -139,7 +141,12 @@ pub async fn advance_queue(
             let rules = load_station_rules(db).await;
             if rules.auto_dj_enabled {
                 let avoid_id = current_playing.as_ref().map_or(-1, |c| c.id);
-                if let Some(auto_id) = try_start_auto_dj(db, player, events, avoid_id).await? {
+                if let Some(auto_id) =
+                    try_start_auto_dj(db, player, events, avoid_id, &rules).await?
+                {
+                    if current_playing.is_some() {
+                        maybe_trigger_track_jingle(db, player).await;
+                    }
                     return Ok(Some(auto_id));
                 }
             }
@@ -178,6 +185,9 @@ pub async fn advance_queue(
             let _ = events.send(AppEvent::QueueUpdated);
             let _ = events.send(AppEvent::PlayerUpdated);
             refresh_preload(db, player).await;
+            if current_playing.is_some() {
+                maybe_trigger_track_jingle(db, player).await;
+            }
             return Ok(Some(next.id));
         }
 
@@ -208,13 +218,105 @@ pub async fn advance_queue(
     Ok(None)
 }
 
+fn spawn_jingle_playback(player: AudioPlayer, jingle: DueJingle) {
+    tokio::task::spawn_blocking(move || {
+        match player.trigger_jingle_file(std::path::Path::new(&jingle.file_path), jingle.gain) {
+            Ok(_) => info!(
+                "📣 Scheduled jingle '{}' triggered with auto-ducking.",
+                jingle.name
+            ),
+            Err(err) => warn!("Scheduled jingle '{}' failed: {err}", jingle.name),
+        }
+    });
+}
+
+async fn maybe_trigger_track_jingle(db: &SqlitePool, player: &AudioPlayer) {
+    if let Ok(Some(jingle)) = advance_track_jingles_and_pick_due(db).await {
+        spawn_jingle_playback(player.clone(), jingle);
+    }
+}
+
+/// Rank Auto-DJ library candidates across 4 repeat-guard relaxation tiers:
+/// 1. Distinct from just-finished track + outside track cooldown + outside artist cooldown
+/// 2. Distinct from just-finished track + outside track cooldown
+/// 3. Distinct from just-finished track
+/// 4. Any playable file
+fn rank_auto_dj_candidates(
+    candidates: Vec<MediaLibraryRow>,
+    avoid_path: Option<&str>,
+    cooldowns: &RecentCooldownSets,
+) -> Vec<MediaLibraryRow> {
+    let mut tier1 = Vec::new();
+    let mut tier2 = Vec::new();
+    let mut tier3 = Vec::new();
+    let mut tier4 = Vec::new();
+
+    for row in candidates {
+        let same_as_prev = avoid_path.is_some_and(|p| p == row.mp3_path);
+        let track_cool = cooldowns.library_ids.contains(&row.id)
+            || cooldowns
+                .titles_lower
+                .contains(&row.title.trim().to_ascii_lowercase());
+        let artist_cool = !is_generic_artist(&row.artist)
+            && cooldowns
+                .artists_lower
+                .contains(&row.artist.trim().to_ascii_lowercase());
+
+        if !same_as_prev && !track_cool && !artist_cool {
+            tier1.push(row);
+        } else if !same_as_prev && !track_cool {
+            tier2.push(row);
+        } else if !same_as_prev {
+            tier3.push(row);
+        } else {
+            tier4.push(row);
+        }
+    }
+
+    tier1.extend(tier2);
+    tier1.extend(tier3);
+    tier1.extend(tier4);
+    tier1
+}
+
+async fn fetch_auto_dj_pool(
+    db: &SqlitePool,
+    playlist_id: Option<i64>,
+) -> Result<Vec<MediaLibraryRow>, sqlx::Error> {
+    if let Some(pid) = playlist_id {
+        sqlx::query_as(
+            "SELECT l.id, l.title, l.artist, l.mp3_path, l.file_sha256, l.canonical_source_url, \
+                    l.file_size_bytes, l.duration_seconds, l.loudness_lufs, l.thumbnail_url, \
+                    l.source_type, l.play_count, l.last_played_at, l.created_at \
+             FROM media_library l \
+             INNER JOIN library_playlist_items pi ON pi.library_id = l.id \
+             WHERE pi.playlist_id = ? AND l.mp3_path != '' \
+             ORDER BY COALESCE(l.last_played_at, '') ASC, RANDOM() LIMIT 64",
+        )
+        .bind(pid)
+        .fetch_all(db)
+        .await
+    } else {
+        sqlx::query_as(
+            "SELECT id, title, artist, mp3_path, file_sha256, canonical_source_url, \
+                    file_size_bytes, duration_seconds, loudness_lufs, thumbnail_url, \
+                    source_type, play_count, last_played_at, created_at \
+             FROM media_library \
+             WHERE mp3_path != '' \
+             ORDER BY COALESCE(last_played_at, '') ASC, RANDOM() LIMIT 64",
+        )
+        .fetch_all(db)
+        .await
+    }
+}
+
 async fn try_start_auto_dj(
     db: &SqlitePool,
     player: &AudioPlayer,
     events: &broadcast::Sender<AppEvent>,
     avoid_id: i64,
+    rules: &StationRules,
 ) -> Result<Option<i64>, StationAdvanceError> {
-    // 1. Prefer playing a track from the curated Media Library (avoiding the just-finished path).
     let avoid_path: Option<String> = if avoid_id >= 0 {
         sqlx::query_scalar("SELECT mp3_path FROM music_requests WHERE id = ?")
             .bind(avoid_id)
@@ -227,80 +329,82 @@ async fn try_start_auto_dj(
         None
     };
 
-    let mut lib_candidates: Vec<MediaLibraryRow> = sqlx::query_as(
-        "SELECT id, title, artist, mp3_path, file_sha256, canonical_source_url, \
-                file_size_bytes, duration_seconds, loudness_lufs, thumbnail_url, \
-                source_type, play_count, last_played_at, created_at \
-         FROM media_library \
-         WHERE mp3_path != '' AND (? IS NULL OR mp3_path != ?) \
-         ORDER BY COALESCE(last_played_at, '') ASC, RANDOM() LIMIT 5",
-    )
-    .bind(avoid_path.as_deref())
-    .bind(avoid_path.as_deref())
-    .fetch_all(db)
-    .await
-    .map_err(StationAdvanceError::Db)?;
+    let active_source =
+        resolve_active_auto_dj_source(db, rules.auto_dj_playlist_id, chrono::Local::now()).await;
+    let cooldowns = load_recent_cooldown_sets(db, rules).await;
 
-    if lib_candidates.is_empty() && avoid_path.is_some() {
-        lib_candidates = sqlx::query_as(
-            "SELECT id, title, artist, mp3_path, file_sha256, canonical_source_url, \
-                    file_size_bytes, duration_seconds, loudness_lufs, thumbnail_url, \
-                    source_type, play_count, last_played_at, created_at \
-             FROM media_library \
-             WHERE mp3_path != '' \
-             ORDER BY RANDOM() LIMIT 3",
-        )
-        .fetch_all(db)
-        .await
-        .map_err(StationAdvanceError::Db)?;
-    }
-
-    for lib in lib_candidates {
-        if !std::path::Path::new(&lib.mp3_path).is_file() {
-            continue;
-        }
-        if player.play_with_loudness(&lib.mp3_path, 0.0, lib.loudness_lufs) {
-            let inserted = sqlx::query(
-                "INSERT INTO music_requests \
-                 (user_id, title, artist, status, mp3_path, duration_seconds, source_type, \
-                  thumbnail_url, loudness_lufs, dedication, library_id) \
-                 VALUES (NULL, ?, ?, 'playing', ?, ?, 'text_request', ?, ?, 'Auto-DJ', ?)",
-            )
-            .bind(&lib.title)
-            .bind(&lib.artist)
-            .bind(&lib.mp3_path)
-            .bind(lib.duration_seconds)
-            .bind(&lib.thumbnail_url)
-            .bind(lib.loudness_lufs)
-            .bind(lib.id)
-            .execute(db)
+    // 1. Try the active scheduled / default playlist first, then gracefully fall back
+    // to the full Media Library if the playlist has no playable files on disk.
+    let mut pools: Vec<(Option<String>, Vec<MediaLibraryRow>)> = Vec::new();
+    if let Some(pid) = active_source.playlist_id {
+        let scoped = fetch_auto_dj_pool(db, Some(pid))
             .await
             .map_err(StationAdvanceError::Db)?;
-            let req_id = inserted.last_insert_rowid();
-            record_library_play_by_path(db, &lib.mp3_path).await;
-            let _ = record_play_history(
-                db,
-                PlayHistoryInsert {
-                    request_id: Some(req_id),
-                    library_id: Some(lib.id),
-                    title: &lib.title,
-                    artist: &lib.artist,
-                    source_type: "auto_dj",
-                    requested_by: None,
-                    duration_seconds: lib.duration_seconds,
-                    play_origin: "auto_dj",
-                    playlist_name: None,
-                },
-            )
-            .await;
-            player.send_now_playing_text(&lib.title, &lib.artist);
-            let _ = events.send(AppEvent::QueueUpdated);
-            let _ = events.send(AppEvent::PlayerUpdated);
-            info!(
-                "🤖 Auto-DJ playing Media Library track {} ('{}') as request {}.",
-                lib.id, lib.title, req_id
-            );
-            return Ok(Some(req_id));
+        if !scoped.is_empty() {
+            pools.push((active_source.playlist_name.clone(), scoped));
+        }
+    }
+    let all_lib = fetch_auto_dj_pool(db, None)
+        .await
+        .map_err(StationAdvanceError::Db)?;
+    if !all_lib.is_empty() {
+        pools.push((None, all_lib));
+    }
+
+    for (playlist_label, raw_candidates) in pools {
+        let ranked = rank_auto_dj_candidates(raw_candidates, avoid_path.as_deref(), &cooldowns);
+        for lib in ranked {
+            if !std::path::Path::new(&lib.mp3_path).is_file() {
+                continue;
+            }
+            if player.play_with_loudness(&lib.mp3_path, 0.0, lib.loudness_lufs) {
+                let dedication = match &playlist_label {
+                    Some(pl_name) => format!("Auto-DJ · {pl_name}"),
+                    None => "Auto-DJ".to_string(),
+                };
+                let inserted = sqlx::query(
+                    "INSERT INTO music_requests \
+                     (user_id, title, artist, status, mp3_path, duration_seconds, source_type, \
+                      thumbnail_url, loudness_lufs, dedication, library_id) \
+                     VALUES (NULL, ?, ?, 'playing', ?, ?, 'text_request', ?, ?, ?, ?)",
+                )
+                .bind(&lib.title)
+                .bind(&lib.artist)
+                .bind(&lib.mp3_path)
+                .bind(lib.duration_seconds)
+                .bind(&lib.thumbnail_url)
+                .bind(lib.loudness_lufs)
+                .bind(&dedication)
+                .bind(lib.id)
+                .execute(db)
+                .await
+                .map_err(StationAdvanceError::Db)?;
+                let req_id = inserted.last_insert_rowid();
+                record_library_play_by_path(db, &lib.mp3_path).await;
+                let _ = record_play_history(
+                    db,
+                    PlayHistoryInsert {
+                        request_id: Some(req_id),
+                        library_id: Some(lib.id),
+                        title: &lib.title,
+                        artist: &lib.artist,
+                        source_type: "auto_dj",
+                        requested_by: None,
+                        duration_seconds: lib.duration_seconds,
+                        play_origin: "auto_dj",
+                        playlist_name: playlist_label.as_deref(),
+                    },
+                )
+                .await;
+                player.send_now_playing_text(&lib.title, &lib.artist);
+                let _ = events.send(AppEvent::QueueUpdated);
+                let _ = events.send(AppEvent::PlayerUpdated);
+                info!(
+                    "🤖 Auto-DJ ({}) playing Media Library track {} ('{}') as request {}.",
+                    dedication, lib.id, lib.title, req_id
+                );
+                return Ok(Some(req_id));
+            }
         }
     }
 
@@ -451,6 +555,7 @@ pub async fn record_auto_transition(
     let _ = events.send(AppEvent::QueueUpdated);
     let _ = events.send(AppEvent::PlayerUpdated);
     refresh_preload(db, player).await;
+    maybe_trigger_track_jingle(db, player).await;
     Ok(true)
 }
 
@@ -536,10 +641,22 @@ pub fn spawn_station_task(
 ) -> JoinHandle<()> {
     let mut playback_rx = player.subscribe_events();
     let mut app_events_rx = events.subscribe();
+    let mut jingle_tick = tokio::time::interval(std::time::Duration::from_secs(30));
+    jingle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     tokio::spawn(async move {
+        // Consume immediate initial tick so startup doesn't fire prematurely before audio starts.
+        jingle_tick.tick().await;
         loop {
             tokio::select! {
+                _ = jingle_tick.tick() => {
+                    let st = player.get_status();
+                    if st.is_playing && !st.is_paused {
+                        if let Ok(Some(jingle)) = pick_due_time_jingle(&db).await {
+                            spawn_jingle_playback(player.clone(), jingle);
+                        }
+                    }
+                }
                 ev = playback_rx.recv() => match ev {
                     Ok(PlaybackEvent::Finished { generation }) => {
                         match advance_queue(
@@ -889,5 +1006,44 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(remaining_votes, 0);
+    }
+
+    #[test]
+    fn auto_dj_candidate_ranking_prefers_non_cooldown_tracks_and_artists() {
+        let make_row = |id: i64, title: &str, artist: &str, path: &str| MediaLibraryRow {
+            id,
+            title: title.to_string(),
+            artist: artist.to_string(),
+            mp3_path: path.to_string(),
+            file_sha256: None,
+            canonical_source_url: None,
+            file_size_bytes: 1024,
+            duration_seconds: 180.0,
+            loudness_lufs: None,
+            thumbnail_url: String::new(),
+            source_type: "upload".to_string(),
+            play_count: 0,
+            last_played_at: None,
+            created_at: String::new(),
+        };
+
+        let mut cooldowns = RecentCooldownSets {
+            library_ids: std::collections::HashSet::new(),
+            titles_lower: std::collections::HashSet::new(),
+            artists_lower: std::collections::HashSet::new(),
+        };
+        cooldowns.library_ids.insert(2);
+        cooldowns.artists_lower.insert("daft punk".to_string());
+
+        let candidates = vec![
+            make_row(1, "Prev Track", "Other", "/a.mp3"),        // tier 4 (same as avoid_path)
+            make_row(2, "Recent Track", "Clean", "/b.mp3"),      // tier 3 (track cooldown)
+            make_row(3, "Same Artist", "Daft Punk", "/c.mp3"),   // tier 2 (artist cooldown)
+            make_row(4, "Fresh Track", "Fresh Artist", "/d.mp3"),// tier 1 (clean!)
+        ];
+
+        let ranked = rank_auto_dj_candidates(candidates, Some("/a.mp3"), &cooldowns);
+        let ids: Vec<i64> = ranked.iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![4, 3, 2, 1]);
     }
 }

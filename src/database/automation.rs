@@ -1,7 +1,10 @@
 //! Station automation persistence: repeat cooldowns, play history, playlists,
 //! Auto-DJ time-slot schedules, and scheduled jingles.
 
+use chrono::{DateTime, Datelike, Local, Timelike, Weekday};
+use serde::Serialize;
 use sqlx::{FromRow, SqlitePool};
+use std::collections::HashSet;
 
 use crate::database::models::StationRules;
 
@@ -256,6 +259,334 @@ pub async fn mark_request_history_skipped(pool: &SqlitePool, request_id: i64) {
     .await;
 }
 
+// ============================================================================
+// Auto-DJ Time-Slot Schedules & Active Playlist Resolution
+// ============================================================================
+
+const CANONICAL_DAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+
+fn weekday_code(day: Weekday) -> &'static str {
+    match day {
+        Weekday::Mon => "mon",
+        Weekday::Tue => "tue",
+        Weekday::Wed => "wed",
+        Weekday::Thu => "thu",
+        Weekday::Fri => "fri",
+        Weekday::Sat => "sat",
+        Weekday::Sun => "sun",
+    }
+}
+
+/// Parse strictly formatted 24-hour `"HH:MM"` into minutes since midnight (`0..=1439`).
+pub fn parse_hhmm(raw: &str) -> Option<u16> {
+    let trimmed = raw.trim();
+    let (h_str, m_str) = trimmed.split_once(':')?;
+    if h_str.len() != 2 || m_str.len() != 2 {
+        return None;
+    }
+    let h: u16 = h_str.parse().ok()?;
+    let m: u16 = m_str.parse().ok()?;
+    if h > 23 || m > 59 {
+        return None;
+    }
+    Some(h * 60 + m)
+}
+
+/// Check whether a schedule row matches a given local weekday & minute-of-day.
+/// Supports overnight windows (e.g. `22:00`–`02:00`, where the post-midnight portion
+/// matches the previous weekday in `days_of_week`).
+pub fn schedule_matches_local_time(
+    days_of_week: &str,
+    start_time: &str,
+    end_time: &str,
+    weekday: Weekday,
+    minute_of_day: u16,
+) -> bool {
+    let Some(start) = parse_hhmm(start_time) else {
+        return false;
+    };
+    let Some(end) = parse_hhmm(end_time) else {
+        return false;
+    };
+
+    let active_days: HashSet<String> = days_of_week
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| CANONICAL_DAYS.contains(&s.as_str()))
+        .collect();
+    if active_days.is_empty() {
+        return false;
+    }
+
+    let today = weekday_code(weekday);
+    if start == end {
+        return active_days.contains(today);
+    }
+    if start < end {
+        active_days.contains(today) && minute_of_day >= start && minute_of_day < end
+    } else {
+        // Overnight wrap: [start, 24:00) on listed weekday, or [00:00, end) on the following morning.
+        let prev_day = weekday_code(weekday.pred());
+        (active_days.contains(today) && minute_of_day >= start)
+            || (active_days.contains(prev_day) && minute_of_day < end)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ActiveAutoDjSource {
+    pub mode: String,
+    pub playlist_id: Option<i64>,
+    pub playlist_name: Option<String>,
+    pub schedule_id: Option<i64>,
+    pub schedule_name: Option<String>,
+}
+
+#[derive(FromRow)]
+struct EnabledScheduleRow {
+    id: i64,
+    name: String,
+    playlist_id: i64,
+    playlist_name: String,
+    days_of_week: String,
+    start_time: String,
+    end_time: String,
+}
+
+/// Resolve which playlist Auto-DJ should pull from at `now`:
+/// 1. Highest-priority enabled `auto_dj_schedules` row matching `now`.
+/// 2. Configured `fallback_playlist_id` from `StationRules`.
+/// 3. Full Media Library (`playlist_id = None`).
+pub async fn resolve_active_auto_dj_source(
+    pool: &SqlitePool,
+    fallback_playlist_id: Option<i64>,
+    now: DateTime<Local>,
+) -> ActiveAutoDjSource {
+    let schedules: Vec<EnabledScheduleRow> = sqlx::query_as(
+        "SELECT s.id, s.name, s.playlist_id, p.name AS playlist_name, \
+                s.days_of_week, s.start_time, s.end_time \
+         FROM auto_dj_schedules s \
+         INNER JOIN library_playlists p ON p.id = s.playlist_id \
+         WHERE s.enabled = 1 \
+         ORDER BY s.priority DESC, s.id ASC",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default();
+
+    let weekday = now.weekday();
+    let minute_of_day = (now.hour() * 60 + now.minute()) as u16;
+    for sched in schedules {
+        if schedule_matches_local_time(
+            &sched.days_of_week,
+            &sched.start_time,
+            &sched.end_time,
+            weekday,
+            minute_of_day,
+        ) {
+            return ActiveAutoDjSource {
+                mode: "scheduled".to_string(),
+                playlist_id: Some(sched.playlist_id),
+                playlist_name: Some(sched.playlist_name),
+                schedule_id: Some(sched.id),
+                schedule_name: Some(sched.name),
+            };
+        }
+    }
+
+    if let Some(pid) = fallback_playlist_id.filter(|id| *id > 0) {
+        if let Ok(Some(name)) =
+            sqlx::query_scalar::<_, String>("SELECT name FROM library_playlists WHERE id = ?")
+                .bind(pid)
+                .fetch_optional(pool)
+                .await
+        {
+            return ActiveAutoDjSource {
+                mode: "default_playlist".to_string(),
+                playlist_id: Some(pid),
+                playlist_name: Some(name),
+                schedule_id: None,
+                schedule_name: None,
+            };
+        }
+    }
+
+    ActiveAutoDjSource {
+        mode: "all_library".to_string(),
+        playlist_id: None,
+        playlist_name: None,
+        schedule_id: None,
+        schedule_name: None,
+    }
+}
+
+/// Recent playback sets used by Auto-DJ to avoid repeating tracks or artists within cooldown windows.
+pub struct RecentCooldownSets {
+    pub library_ids: HashSet<i64>,
+    pub titles_lower: HashSet<String>,
+    pub artists_lower: HashSet<String>,
+}
+
+pub async fn load_recent_cooldown_sets(
+    pool: &SqlitePool,
+    rules: &StationRules,
+) -> RecentCooldownSets {
+    let mut library_ids = HashSet::new();
+    let mut titles_lower = HashSet::new();
+    let mut artists_lower = HashSet::new();
+
+    if rules.duplicate_window_minutes > 0 {
+        let win = format!("-{} minutes", rules.duplicate_window_minutes);
+        let rows: Vec<(Option<i64>, String)> = sqlx::query_as(
+            "SELECT library_id, title FROM play_history \
+             WHERE datetime(played_at) >= datetime('now', ?)",
+        )
+        .bind(&win)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
+        for (lib_id, title) in rows {
+            if let Some(id) = lib_id {
+                library_ids.insert(id);
+            }
+            let norm = title.trim().to_ascii_lowercase();
+            if !norm.is_empty() {
+                titles_lower.insert(norm);
+            }
+        }
+    }
+
+    if rules.artist_cooldown_minutes > 0 {
+        let win = format!("-{} minutes", rules.artist_cooldown_minutes);
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT artist FROM play_history \
+             WHERE datetime(played_at) >= datetime('now', ?)",
+        )
+        .bind(&win)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default();
+        for artist in rows {
+            if !is_generic_artist(&artist) {
+                artists_lower.insert(artist.trim().to_ascii_lowercase());
+            }
+        }
+    }
+
+    RecentCooldownSets {
+        library_ids,
+        titles_lower,
+        artists_lower,
+    }
+}
+
+// ============================================================================
+// Scheduled Jingles / Station IDs Evaluation
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct DueJingle {
+    pub name: String,
+    pub file_path: String,
+    pub gain: f32,
+}
+
+#[derive(FromRow)]
+struct DueJingleRow {
+    id: i64,
+    name: String,
+    file_path: String,
+    gain: f64,
+}
+
+/// Increment track counters for all enabled track-cadence jingle schedules and
+/// return at most one due jingle (resetting its counter & `last_triggered_at`).
+pub async fn advance_track_jingles_and_pick_due(
+    pool: &SqlitePool,
+) -> Result<Option<DueJingle>, sqlx::Error> {
+    sqlx::query(
+        "UPDATE jingle_schedules \
+         SET tracks_since_trigger = tracks_since_trigger + 1 \
+         WHERE enabled = 1 AND every_n_tracks > 0",
+    )
+    .execute(pool)
+    .await?;
+
+    let due: Option<DueJingleRow> = sqlx::query_as(
+        "SELECT j.id, j.name, c.file_path, j.gain \
+         FROM jingle_schedules j \
+         INNER JOIN soundboard_clips c ON c.id = j.clip_id \
+         WHERE j.enabled = 1 \
+           AND j.every_n_tracks > 0 \
+           AND j.tracks_since_trigger >= j.every_n_tracks \
+         ORDER BY j.id ASC LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?;
+
+    if let Some(row) = due {
+        sqlx::query(
+            "UPDATE jingle_schedules \
+             SET tracks_since_trigger = 0, last_triggered_at = datetime('now') \
+             WHERE id = ?",
+        )
+        .bind(row.id)
+        .execute(pool)
+        .await?;
+        let gain = if row.gain.is_finite() {
+            (row.gain as f32).clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        return Ok(Some(DueJingle {
+            name: row.name,
+            file_path: row.file_path,
+            gain,
+        }));
+    }
+
+    Ok(None)
+}
+
+/// Pick at most one enabled time-interval jingle whose `every_n_minutes` interval
+/// has elapsed since `last_triggered_at` (or `created_at` on first run).
+pub async fn pick_due_time_jingle(pool: &SqlitePool) -> Result<Option<DueJingle>, sqlx::Error> {
+    let due: Option<DueJingleRow> = sqlx::query_as(
+        "SELECT j.id, j.name, c.file_path, j.gain \
+         FROM jingle_schedules j \
+         INNER JOIN soundboard_clips c ON c.id = j.clip_id \
+         WHERE j.enabled = 1 \
+           AND j.every_n_minutes > 0 \
+           AND datetime(COALESCE(j.last_triggered_at, j.created_at)) \
+               <= datetime('now', '-' || j.every_n_minutes || ' minutes') \
+         ORDER BY j.id ASC LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?;
+
+    if let Some(row) = due {
+        sqlx::query(
+            "UPDATE jingle_schedules \
+             SET tracks_since_trigger = 0, last_triggered_at = datetime('now') \
+             WHERE id = ?",
+        )
+        .bind(row.id)
+        .execute(pool)
+        .await?;
+        let gain = if row.gain.is_finite() {
+            (row.gain as f32).clamp(0.0, 2.0)
+        } else {
+            1.0
+        };
+        return Ok(Some(DueJingle {
+            name: row.name,
+            file_path: row.file_path,
+            gain,
+        }));
+    }
+
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,6 +682,149 @@ mod tests {
                 .await
                 .unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn schedule_matching_handles_same_day_overnight_and_24h_slots() {
+        // Normal same-day window: Mon/Wed 18:00-22:00
+        assert!(schedule_matches_local_time(
+            "mon,wed",
+            "18:00",
+            "22:00",
+            Weekday::Mon,
+            18 * 60
+        ));
+        assert!(schedule_matches_local_time(
+            "mon,wed",
+            "18:00",
+            "22:00",
+            Weekday::Wed,
+            21 * 60 + 59
+        ));
+        assert!(!schedule_matches_local_time(
+            "mon,wed",
+            "18:00",
+            "22:00",
+            Weekday::Mon,
+            22 * 60
+        ));
+        assert!(!schedule_matches_local_time(
+            "mon,wed",
+            "18:00",
+            "22:00",
+            Weekday::Tue,
+            19 * 60
+        ));
+
+        // Overnight wrap: Fri 22:00-02:00 continues into early Sat 01:30
+        assert!(schedule_matches_local_time(
+            "fri",
+            "22:00",
+            "02:00",
+            Weekday::Fri,
+            23 * 60 + 15
+        ));
+        assert!(schedule_matches_local_time(
+            "fri",
+            "22:00",
+            "02:00",
+            Weekday::Sat,
+            60 + 30
+        ));
+        assert!(!schedule_matches_local_time(
+            "fri",
+            "22:00",
+            "02:00",
+            Weekday::Sat,
+            2 * 60
+        ));
+        assert!(!schedule_matches_local_time(
+            "fri",
+            "22:00",
+            "02:00",
+            Weekday::Thu,
+            23 * 60
+        ));
+
+        // 24-hour slot when start == end
+        assert!(schedule_matches_local_time(
+            "sun",
+            "00:00",
+            "00:00",
+            Weekday::Sun,
+            12 * 60
+        ));
+        assert!(!schedule_matches_local_time(
+            "sun",
+            "00:00",
+            "00:00",
+            Weekday::Mon,
+            12 * 60
+        ));
+    }
+
+    #[tokio::test]
+    async fn track_and_time_jingle_schedules_trigger_and_reset_accurately() {
+        let pool = connect_in_memory().await.unwrap();
+        init_db(&pool).await.unwrap();
+
+        let clip_id: i64 = sqlx::query(
+            "INSERT INTO soundboard_clips (name, emoji, file_path, duration_seconds, gain) \
+             VALUES ('Station ID', '📻', '/tmp/id.mp3', 4.0, 1.1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap()
+        .last_insert_rowid();
+
+        sqlx::query(
+            "INSERT INTO jingle_schedules (name, clip_id, every_n_tracks, every_n_minutes, gain, enabled) \
+             VALUES ('Every 3 Tracks', ?, 3, 0, 0.9, 1)",
+        )
+        .bind(clip_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        assert!(advance_track_jingles_and_pick_due(&pool)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(advance_track_jingles_and_pick_due(&pool)
+            .await
+            .unwrap()
+            .is_none());
+        let due = advance_track_jingles_and_pick_due(&pool)
+            .await
+            .unwrap()
+            .expect("3rd track must trigger jingle");
+        assert_eq!(due.name, "Every 3 Tracks");
+        assert!((due.gain - 0.9).abs() < 1e-5);
+
+        // Counter reset -> next call does not trigger
+        assert!(advance_track_jingles_and_pick_due(&pool)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Time-based jingle created 20 minutes ago with 15-minute cadence triggers once
+        sqlx::query(
+            "INSERT INTO jingle_schedules (name, clip_id, every_n_tracks, every_n_minutes, gain, enabled, created_at) \
+             VALUES ('Every 15m', ?, 0, 15, 1.0, 1, datetime('now', '-20 minutes'))",
+        )
+        .bind(clip_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let time_due = pick_due_time_jingle(&pool)
+            .await
+            .unwrap()
+            .expect("15m jingle created 20m ago must trigger");
+        assert_eq!(time_due.name, "Every 15m");
+        assert!(
+            pick_due_time_jingle(&pool).await.unwrap().is_none(),
+            "time jingle must not fire twice within the same minute"
         );
     }
 }

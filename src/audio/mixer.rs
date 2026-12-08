@@ -76,6 +76,7 @@ struct ActiveOverlay {
     samples: Vec<i16>,
     cursor: usize,
     gain: f32,
+    duck_music: bool,
 }
 
 struct MixerInner {
@@ -128,7 +129,9 @@ impl AudioMixer {
 
     pub fn status(&self) -> MixerStatus {
         let guard = self.inner.lock().expect("mixer lock poisoned");
-        let ducking_active = guard.config.auto_duck_enabled && guard.current_duck_gain < 0.99;
+        let overlay_ducking = guard.overlays.iter().any(|ov| ov.duck_music);
+        let ducking_active =
+            (guard.config.auto_duck_enabled || overlay_ducking) && guard.current_duck_gain < 0.99;
         MixerStatus {
             auto_duck_enabled: guard.config.auto_duck_enabled,
             auto_duck_db: guard.config.auto_duck_db,
@@ -193,7 +196,19 @@ impl AudioMixer {
 
     /// Queue a decoded stereo 48 kHz `s16le` soundboard/jingle clip (`Vec<i16>`)
     /// to be summed smoothly over the active music bus.
-    pub fn trigger_overlay_pcm(&self, mut samples: Vec<i16>, gain: f32) -> usize {
+    #[cfg(test)]
+    pub fn trigger_overlay_pcm(&self, samples: Vec<i16>, gain: f32) -> usize {
+        self.trigger_overlay_pcm_with_duck(samples, gain, false)
+    }
+
+    /// Queue a decoded soundboard/jingle clip with optional smooth music auto-ducking
+    /// for the exact duration of the overlay (ideal for Station IDs & scheduled jingles).
+    pub fn trigger_overlay_pcm_with_duck(
+        &self,
+        mut samples: Vec<i16>,
+        gain: f32,
+        duck_music: bool,
+    ) -> usize {
         if samples.len() < 2 {
             return 0;
         }
@@ -213,6 +228,7 @@ impl AudioMixer {
             samples,
             cursor: 0,
             gain: safe_gain,
+            duck_music,
         });
         guard.overlays.len()
     }
@@ -254,10 +270,12 @@ impl AudioMixer {
             let mut guard = self.inner.lock().expect("mixer lock poisoned");
             let prev = guard.current_duck_gain;
 
-            let voice_active = guard.config.auto_duck_enabled
+            let overlay_ducking = guard.overlays.iter().any(|ov| ov.duck_music);
+            let voice_active = (guard.config.auto_duck_enabled
                 && guard
                     .last_voice_active
-                    .is_some_and(|ts| now.saturating_duration_since(ts) <= HOLD_DURATION);
+                    .is_some_and(|ts| now.saturating_duration_since(ts) <= HOLD_DURATION))
+                || overlay_ducking;
 
             let duck_floor = 10f32
                 .powf(guard.config.auto_duck_db / 20.0)
@@ -615,5 +633,48 @@ mod tests {
             assert!(guard.dj_ring.len() <= MAX_DJ_RING_SAMPLES);
             assert_eq!(guard.dj_ring.len() % 2, 0);
         }
+    }
+
+    #[test]
+    fn ducked_jingle_overlay_attenuates_music_and_releases_when_finished() {
+        let mixer = AudioMixer::new(MixerConfig {
+            auto_duck_enabled: false,
+            auto_duck_db: -12.0,
+            auto_duck_threshold_db: -36.0,
+            dj_mix_into_music: false,
+        });
+        let t0 = Instant::now();
+
+        // Trigger a ducked jingle lasting ~20 frames (512 samples/frame * 20 = 10240 samples)
+        mixer.trigger_overlay_pcm_with_duck(vec![1_000i16; 10_240], 1.0, true);
+        let mut frame = vec![0u8; 1024]; // 256 stereo frames = 512 samples = ~5.333 ms
+        let mut min_gain = 1.0f32;
+        for i in 0..20 {
+            let g = mixer.process_music_frame_at(
+                &mut frame,
+                5.333,
+                t0 + Duration::from_millis((i * 5) as u64),
+            );
+            min_gain = min_gain.min(g);
+        }
+        assert!(
+            min_gain < 0.35,
+            "ducked jingle should smoothly attenuate music toward -12 dB (~0.25), got {min_gain}"
+        );
+        assert_eq!(mixer.active_overlay_count(), 0);
+
+        // After the jingle finishes, music gain should smoothly release back to 1.0
+        let mut released_gain = min_gain;
+        for i in 0..140 {
+            released_gain = mixer.process_music_frame_at(
+                &mut frame,
+                5.333,
+                t0 + Duration::from_millis(120 + (i * 5) as u64),
+            );
+        }
+        assert!(
+            (released_gain - 1.0).abs() < 0.02,
+            "music gain should recover to 1.0 after jingle ends, got {released_gain}"
+        );
     }
 }
