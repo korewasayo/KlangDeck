@@ -36,7 +36,8 @@ use crate::audio::metadata_enricher::{
 use crate::audio::mixer::MixerConfig;
 use crate::audio::station::{advance_queue, StationAdvanceError};
 use crate::database::automation::{
-    check_request_cooldowns, mark_request_history_skipped, record_request_play_history,
+    check_request_cooldowns, get_library_playlist_memberships, mark_request_history_skipped,
+    record_request_play_history,
 };
 use crate::database::library::{
     enforce_library_disk_quota, find_library_by_source_url, get_library_usage,
@@ -193,6 +194,7 @@ struct StationRulesPatch {
 #[derive(Deserialize)]
 struct AdminLibraryQuery {
     q: Option<String>,
+    playlist_id: Option<i64>,
     limit: Option<i64>,
     offset: Option<i64>,
 }
@@ -3404,53 +3406,87 @@ async fn admin_list_library(
 
     let limit = params.limit.unwrap_or(100).clamp(1, 500);
     let offset = params.offset.unwrap_or(0).max(0);
-    let query_text = params.q.unwrap_or_default().trim().to_string();
+    let playlist_id = params.playlist_id.filter(|id| *id > 0);
+    let pattern = params
+        .q
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("%{}%", s.to_lowercase()));
 
-    let (items, filtered_total): (Vec<MediaLibraryRow>, i64) = if query_text.is_empty() {
+    let (items, filtered_total): (Vec<MediaLibraryRow>, i64) = if let Some(pid) = playlist_id {
         let rows: Vec<MediaLibraryRow> = sqlx::query_as(
-            "SELECT id, title, artist, mp3_path, file_sha256, canonical_source_url, \
-                    file_size_bytes, duration_seconds, loudness_lufs, thumbnail_url, \
-                    source_type, play_count, last_played_at, created_at \
-             FROM media_library \
-             ORDER BY play_count DESC, id DESC LIMIT ? OFFSET ?",
+            "SELECT l.id, l.title, l.artist, l.mp3_path, l.file_sha256, l.canonical_source_url, \
+                    l.file_size_bytes, l.duration_seconds, l.loudness_lufs, l.thumbnail_url, \
+                    l.source_type, l.play_count, l.last_played_at, l.created_at \
+             FROM media_library l \
+             INNER JOIN library_playlist_items pi ON pi.library_id = l.id \
+             WHERE pi.playlist_id = ?1 \
+               AND (?2 IS NULL OR LOWER(l.title) LIKE ?2 OR LOWER(l.artist) LIKE ?2) \
+             ORDER BY l.play_count DESC, l.id DESC LIMIT ?3 OFFSET ?4",
         )
-        .bind(limit)
-        .bind(offset)
-        .fetch_all(&state.db)
-        .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
-        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media_library")
-            .fetch_one(&state.db)
-            .await
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-        (rows, total)
-    } else {
-        let pattern = format!("%{}%", query_text.to_lowercase());
-        let rows: Vec<MediaLibraryRow> = sqlx::query_as(
-            "SELECT id, title, artist, mp3_path, file_sha256, canonical_source_url, \
-                    file_size_bytes, duration_seconds, loudness_lufs, thumbnail_url, \
-                    source_type, play_count, last_played_at, created_at \
-             FROM media_library \
-             WHERE LOWER(title) LIKE ? OR LOWER(artist) LIKE ? \
-             ORDER BY play_count DESC, id DESC LIMIT ? OFFSET ?",
-        )
-        .bind(&pattern)
-        .bind(&pattern)
+        .bind(pid)
+        .bind(pattern.as_deref())
         .bind(limit)
         .bind(offset)
         .fetch_all(&state.db)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
         let total: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM media_library WHERE LOWER(title) LIKE ? OR LOWER(artist) LIKE ?",
+            "SELECT COUNT(*) FROM media_library l \
+             INNER JOIN library_playlist_items pi ON pi.library_id = l.id \
+             WHERE pi.playlist_id = ?1 \
+               AND (?2 IS NULL OR LOWER(l.title) LIKE ?2 OR LOWER(l.artist) LIKE ?2)",
         )
-        .bind(&pattern)
-        .bind(&pattern)
+        .bind(pid)
+        .bind(pattern.as_deref())
+        .fetch_one(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+        (rows, total)
+    } else {
+        let rows: Vec<MediaLibraryRow> = sqlx::query_as(
+            "SELECT id, title, artist, mp3_path, file_sha256, canonical_source_url, \
+                    file_size_bytes, duration_seconds, loudness_lufs, thumbnail_url, \
+                    source_type, play_count, last_played_at, created_at \
+             FROM media_library \
+             WHERE (?1 IS NULL OR LOWER(title) LIKE ?1 OR LOWER(artist) LIKE ?1) \
+             ORDER BY play_count DESC, id DESC LIMIT ?2 OFFSET ?3",
+        )
+        .bind(pattern.as_deref())
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&state.db)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM media_library \
+             WHERE (?1 IS NULL OR LOWER(title) LIKE ?1 OR LOWER(artist) LIKE ?1)",
+        )
+        .bind(pattern.as_deref())
         .fetch_one(&state.db)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
         (rows, total)
     };
+
+    #[derive(Serialize)]
+    struct LibraryItemWithPlaylists {
+        #[serde(flatten)]
+        row: MediaLibraryRow,
+        playlist_ids: Vec<i64>,
+    }
+
+    let memberships = get_library_playlist_memberships(&state.db)
+        .await
+        .unwrap_or_default();
+    let enriched_items: Vec<LibraryItemWithPlaylists> = items
+        .into_iter()
+        .map(|row| {
+            let playlist_ids = memberships.get(&row.id).cloned().unwrap_or_default();
+            LibraryItemWithPlaylists { row, playlist_ids }
+        })
+        .collect();
 
     let (total_tracks, total_bytes) = get_library_usage(&state.db)
         .await
@@ -3458,7 +3494,7 @@ async fn admin_list_library(
     let rules = load_station_rules(&state.db).await;
 
     Ok(Json(json!({
-        "items": items,
+        "items": enriched_items,
         "total": filtered_total,
         "total_tracks": total_tracks,
         "total_bytes": total_bytes,

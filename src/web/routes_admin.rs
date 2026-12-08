@@ -1009,7 +1009,7 @@ struct RevokeOtherSessionsPayload {
 }
 
 /// Escape an RFC 4180 CSV cell and neutralize spreadsheet formula injection (`=`, `+`, `-`, `@`, `\t`, `\r`).
-fn csv_escape_cell(raw: &str) -> String {
+pub(crate) fn csv_escape_cell(raw: &str) -> String {
     let needs_formula_guard = raw
         .chars()
         .next()

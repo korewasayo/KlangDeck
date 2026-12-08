@@ -33,8 +33,8 @@ use crate::security::rbac::{
 use crate::security::tokens::get_session_user;
 use crate::vban_engine::VbanEngine;
 use crate::web::{
-    openapi, routes_admin, routes_auth, routes_dj, routes_links, routes_requests,
-    routes_soundboard, routes_vban,
+    openapi, routes_admin, routes_auth, routes_automation, routes_dj, routes_links,
+    routes_requests, routes_soundboard, routes_vban,
 };
 use crate::web::routes_dj::DjCoordinator;
 
@@ -409,6 +409,7 @@ pub fn create_application(state: Arc<AppState>) -> Router {
         .merge(routes_links::router())
         .merge(routes_vban::router())
         .merge(routes_requests::router())
+        .merge(routes_automation::router())
         .merge(routes_soundboard::router())
         .merge(routes_dj::router())
         .merge(openapi::router());

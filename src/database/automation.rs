@@ -4,7 +4,7 @@
 use chrono::{DateTime, Datelike, Local, Timelike, Weekday};
 use serde::Serialize;
 use sqlx::{FromRow, SqlitePool};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::database::models::StationRules;
 
@@ -290,6 +290,57 @@ pub fn parse_hhmm(raw: &str) -> Option<u16> {
         return None;
     }
     Some(h * 60 + m)
+}
+
+/// Validate and normalize a 24-hour `"HH:MM"` timestamp string.
+pub fn normalize_hhmm(raw: &str) -> Result<String, String> {
+    let mins = parse_hhmm(raw)
+        .ok_or_else(|| format!("Invalid time '{raw}'; expected 24-hour HH:MM (e.g. 18:00)"))?;
+    Ok(format!("{:02}:{:02}", mins / 60, mins % 60))
+}
+
+/// Validate and canonicalize a comma-separated list of weekday abbreviations (`mon..sun`).
+pub fn normalize_days_of_week(raw: &str) -> Result<String, String> {
+    let mut picked: HashSet<&'static str> = HashSet::new();
+    for token in raw.split(',') {
+        let norm = token.trim().to_ascii_lowercase();
+        if norm.is_empty() {
+            continue;
+        }
+        let matched = CANONICAL_DAYS
+            .iter()
+            .copied()
+            .find(|d| *d == norm.as_str())
+            .ok_or_else(|| {
+                format!("Invalid day '{token}'; expected comma-separated mon,tue,wed,thu,fri,sat,sun")
+            })?;
+        picked.insert(matched);
+    }
+    if picked.is_empty() {
+        return Err("At least one weekday must be selected".to_string());
+    }
+    let ordered: Vec<&str> = CANONICAL_DAYS
+        .iter()
+        .copied()
+        .filter(|d| picked.contains(d))
+        .collect();
+    Ok(ordered.join(","))
+}
+
+/// Return a map of `library_id -> Vec<playlist_id>` for tagging Media Library rows in admin views.
+pub async fn get_library_playlist_memberships(
+    pool: &SqlitePool,
+) -> Result<HashMap<i64, Vec<i64>>, sqlx::Error> {
+    let rows: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT library_id, playlist_id FROM library_playlist_items ORDER BY playlist_id ASC",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut map: HashMap<i64, Vec<i64>> = HashMap::new();
+    for (library_id, playlist_id) in rows {
+        map.entry(library_id).or_default().push(playlist_id);
+    }
+    Ok(map)
 }
 
 /// Check whether a schedule row matches a given local weekday & minute-of-day.
